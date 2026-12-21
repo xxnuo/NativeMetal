@@ -98,9 +98,9 @@ fn main() {
 
         let sentinel: u64 = 0xdecafbad_12345678;
         let mut pb = PushBuf::with_capacity(64);
-        gpfifo::semaphore_release_64(&mut pb, SUBCH_COPY, sem_bo.gpu_va + 32, 0x1111_2222_3333_4444, false);
+        gpfifo::semaphore_release_64(&mut pb, SUBCH_3D, sem_bo.gpu_va + 32, 0x1111_2222_3333_4444, false);
         pb.set_object(SUBCH_COPY, sess.classes.copy);
-        gpfifo::semaphore_release_64(&mut pb, SUBCH_COPY, sem_bo.gpu_va + 40, 0x5555_6666_7777_8888, false);
+        gpfifo::semaphore_release_64(&mut pb, SUBCH_3D, sem_bo.gpu_va + 40, 0x5555_6666_7777_8888, false);
         ce::copy_linear(&mut pb, src_bo.gpu_va, dst_bo.gpu_va, 16384, true);
         ce::fill_u32(&mut pb, fill_bo.gpu_va, 4096, 0x5A5A_C3C3, true);
         ce::semaphore_release_64(&mut pb, sem_bo.gpu_va, sentinel);
@@ -185,7 +185,7 @@ fn main() {
         qmd_bo.write_u32_slice(0, &qmd);
 
         let mut pb = PushBuf::with_capacity(96);
-        gpfifo::semaphore_release_64(&mut pb, SUBCH_COMPUTE, sem_bo.gpu_va + 32, 0xAAAA_BBBB_CCCC_DDDD, false);
+        gpfifo::semaphore_release_64(&mut pb, SUBCH_3D, sem_bo.gpu_va + 32, 0xAAAA_BBBB_CCCC_DDDD, false);
         pb.set_object(SUBCH_COMPUTE, sess.classes.compute);
         compute::semaphore_release_32(&mut pb, sem_bo.gpu_va + 16, 0x0000_0001);
         compute::init_compute(&mut pb, 8, 7, 16);
@@ -236,19 +236,21 @@ fn main() {
         let fs_sph = fs::read(dir.join("tri_fs.sph")).expect("read tri_fs.sph");
         let fs_sass = fs::read(dir.join("tri_fs.sass")).expect("read tri_fs.sass");
 
-        let ch = sess.open_channel(1024, sess.classes.eng3d).expect("open 3D channel");
         let mut pb_bo = sess.alloc_bo(65536, true).expect("alloc pb");
         let mut sem_bo = sess.alloc_bo(4096, true).expect("alloc sem");
         let mut prog_bo = sess.alloc_bo(65536, true).expect("alloc prog");
         let mut vb_bo = sess.alloc_bo(4096, true).expect("alloc vb");
+        let ch = sess.open_channel(1024, sess.classes.eng3d).expect("open 3D channel");
 
-        // Align VS at +0x0, FS at +0x1000 (each holds 80B SPH followed immediately by SASS).
+        // SPHV4 (SM >= 73) is 128 bytes (32 dwords); pad 80B fixture headers if needed.
         let vs_off = 0usize;
         let fs_off = 0x1000usize;
+        let sph_bytes = sess.classes.sph_size_b as usize;
+        assert!(vs_sph.len() <= sph_bytes && fs_sph.len() <= sph_bytes);
         prog_bo.write_bytes(vs_off, &vs_sph);
-        prog_bo.write_bytes(vs_off + vs_sph.len(), &vs_sass);
+        prog_bo.write_bytes(vs_off + sph_bytes, &vs_sass);
         prog_bo.write_bytes(fs_off, &fs_sph);
-        prog_bo.write_bytes(fs_off + fs_sph.len(), &fs_sass);
+        prog_bo.write_bytes(fs_off + sph_bytes, &fs_sass);
 
         // Fullscreen triangle (3 vertices * 2 vec4<f32> = 96 bytes): pos(xyzw), color(rgba)
         let verts: [f32; 24] = [
@@ -273,27 +275,58 @@ fn main() {
             let mut pb = PushBuf::with_capacity(128);
             pb.set_object(SUBCH_3D, sess.classes.eng3d);
             g3d::init_minimal_state(&mut pb, 8, 7);
+            pb.mthd1(SUBCH_3D, 0x0d68, 0x3FFF); // SET_STATISTICS_COUNTER: enable all
+            pb.mthd1(SUBCH_3D, 0x194c, 0); // SET_WINDOW_CLIP_ENABLE = FALSE
+            pb.mthd1(SUBCH_3D, 0x1510, 0); // SET_USER_CLIP_ENABLE = 0
+            pb.mthd1(SUBCH_3D, 0x1940, 0); // SET_USER_CLIP_OP = 0
+            pb.mthd1(SUBCH_3D, 0x0740, 0); // SET_RASTER_INPUT = stream 0
+            pb.mthd1(SUBCH_3D, 0x1948, 0); // SET_PRIMITIVE_TOPOLOGY_CONTROL = USE_TOPOLOGY_IN_BEGIN
+            pb.mthd1(SUBCH_3D, 0x12d4, 0x1d01); // SET_SHADE_MODE = OGL_SMOOTH
+            pb.mthd1(SUBCH_3D, 0x1968, 0); // SET_ZCULL = DISABLE
+            pb.mthd1(SUBCH_3D, 0x1590, 0x3f); // SET_ACTIVE_ZCULL_REGION = disabled
+            pb.mthd1(SUBCH_3D, 0x196c, 0); // SET_ZCULL_BOUNDS = 0
+            pb.mthd1(SUBCH_3D, 0x0210, 0); // SET_API_MANDATED_EARLY_Z = FALSE
+            pb.mthd1(SUBCH_3D, 0x0f1c, 0); // SET_POST_Z_PS_IMASK = FALSE
+            pb.mthd1(SUBCH_3D, 0x02cc, 0); // SET_VARIABLE_PIXEL_RATE_SHADING_TABLE_SELECT = const 0
+            pb.mthd1(SUBCH_3D, 0x02d0, 0x3f); // SET_ROOT_TABLE_PREFETCH
+            pb.inc(SUBCH_3D, 0x0360, &[0x2016_4010, 0x20]); // SET_SUBTILING_PERF_KNOB_A/B
+            pb.mthd1(SUBCH_3D, 0x0f90, 1); // SET_SINGLE_CT_WRITE_CONTROL = TRUE
+            pb.mthd1(SUBCH_3D, 0x135c, 0); // SET_SINGLE_ROP_CONTROL = FALSE
+            pb.mthd1(SUBCH_3D, 0x0300, 0); // SET_PS_OUTPUT_SAMPLE_MASK_USAGE = FALSE
+            pb.mthd1(SUBCH_3D, 0x113c, 0); // SET_FILL_VIA_TRIANGLE = DISABLED
+            pb.mthd1(SUBCH_3D, 0x02ec, 0); // SET_RASTER_BOUNDING_BOX = BBOX
+            pb.mthd1(SUBCH_3D, 0x1558, 1); // SET_RENDER_ENABLE_C = TRUE
             pb.mthd1(SUBCH_3D, 0x077c, 0xFF00_0000); // SET_SHADER_LOCAL_MEMORY_WINDOW
-            pb.inc(SUBCH_3D, 0x0f84, &[(vb_bo.gpu_va >> 32) as u32, vb_bo.gpu_va as u32]); // SET_VERTEX_STREAM_SUBSTITUTE_A/B
+            pb.inc(SUBCH_3D, 0x0f84, &[(vb_bo.gpu_va >> 32) as u32, vb_bo.gpu_va as u32]);
+            pb.mthd1(SUBCH_3D, 0x15d0, 0); // SET_ANTI_ALIAS = 1X1
+            pb.inc(SUBCH_3D, 0x11e0, &[0x8888_8888; 4]); // SET_ANTI_ALIAS_SAMPLE_POSITIONS = center
+            pb.inc(SUBCH_3D, 0x0fbc, &[0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF]); // SET_SAMPLE_MASK_X0_Y0..X1_Y1
+            pb.mthd1(SUBCH_3D, 0x197c, 0); // SET_CLIP_ID_TEST = FALSE
+            pb.mthd1(SUBCH_3D, 0x0754, 1); // SET_HYBRID_ANTI_ALIAS_CONTROL = 1 pass
+            pb.mthd1(SUBCH_3D, 0x1138, 1); // SET_POST_PS_INITIAL_COVERAGE = TRUE
+            pb.mthd1(SUBCH_3D, 0x153c, 0); // SET_ANTI_ALIAS_ALPHA_CONTROL = 0
+            pb.mthd1(SUBCH_3D, 0x1534, 1); // SET_ANTI_ALIAS_ENABLE = TRUE
+            pb.mthd1(SUBCH_3D, 0x0dac, 0x1b02); // SET_FRONT_POLYGON_MODE = FILL
+            pb.mthd1(SUBCH_3D, 0x0db0, 0x1b02); // SET_BACK_POLYGON_MODE = FILL
+            pb.mthd1(SUBCH_3D, 0x1514, 1); // SET_ZPASS_PIXEL_COUNT = TRUE
             g3d::set_color_target_pitch(&mut pb, 0, rt_bo.gpu_va, pitch, h, hw_fmt);
-            // Fix surface clip horizontal in pixels (not pitch/4 for RGBA16F!)
             pb.mthd1(SUBCH_3D, g3d::SET_SURFACE_CLIP_HORIZONTAL, w << 16);
             g3d::set_viewport_full(&mut pb, w, h);
+            pb.mthd1(SUBCH_3D, g3d::SET_SCISSOR_ENABLE_BASE, 0);
+            pb.mthd1(SUBCH_3D, g3d::SET_VIEWPORT_CLIP_CONTROL, 1 | (1 << 3) | (1 << 4) | (2 << 16));
             g3d::clear_color_target(&mut pb, [0.0, 0.0, 0.0, 1.0]);
             g3d::bind_pipeline_shader(&mut pb, g3d::SHADER_SLOT_VS, prog_bo.gpu_va + vs_off as u64, 24);
             g3d::bind_pipeline_shader(&mut pb, g3d::SHADER_SLOT_FS, prog_bo.gpu_va + fs_off as u64, 24);
             g3d::bind_vertex_stream_vec4(&mut pb, 0, vb_bo.gpu_va, 32);
+            g3d::set_vertex_stream_size(&mut pb, 0, 96);
             g3d::set_vertex_attrib_f32x4(&mut pb, 0, 0, 0);
             g3d::set_vertex_attrib_f32x4(&mut pb, 1, 0, 16);
             g3d::draw_arrays(&mut pb, g3d::BEGIN_OP_TRIANGLES, 0, 3);
+            pb.mthd1(SUBCH_3D, 0x0110, 0); // WFI
             g3d::semaphore_release_32(&mut pb, sem_bo.gpu_va, sem_val);
 
-            let wait_res = ch.submit_and_wait_sem32(&mut pb_bo, &pb, &mut sem_bo, 0, sem_val, timeout);
-            if let Err(e) = wait_res {
-                let raw = rt_bo.as_slice();
-                let mid = (32 * pitch + 32 * bpp) as usize;
-                panic!("test_ga10b_render_3d_air {label} failed: {e} | ch={} rt_mid={:02x?}", ch.hw_channel_id, &raw[mid..mid + bpp as usize]);
-            }
+            ch.submit_and_wait_sem32(&mut pb_bo, &pb, &mut sem_bo, 0, sem_val, timeout)
+                .unwrap_or_else(|e| panic!("test_ga10b_render_3d_air {label} failed: {e}"));
 
             let raw = rt_bo.as_slice();
             let mut lit = 0usize;

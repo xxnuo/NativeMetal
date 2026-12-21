@@ -59,7 +59,7 @@ impl NvClassTable {
             compute: AMPERE_COMPUTE_A,
             copy: AMPERE_DMA_COPY_A,
             qmd_size_b: 256,
-            sph_size_b: 80,
+            sph_size_b: 128, // SPHV4 (sm >= 73)
         }
     }
 
@@ -72,7 +72,7 @@ impl NvClassTable {
             compute: AMPERE_COMPUTE_B,
             copy: AMPERE_DMA_COPY_B,
             qmd_size_b: 256,
-            sph_size_b: 80,
+            sph_size_b: 128, // SPHV4 (sm >= 73)
         }
     }
 
@@ -579,11 +579,29 @@ pub mod g3d {
     pub fn init_minimal_state(pb: &mut PushBuf, spa_major: u32, spa_minor: u32) {
         pb.mthd1(SUBCH_3D, SET_SPA_VERSION, (spa_major << 8) | spa_minor);
         pb.mthd1(SUBCH_3D, SET_SHADER_EXCEPTIONS, 0);
+        pb.mthd1(SUBCH_3D, 0x037c, 1); // SET_RASTER_ENABLE = TRUE
+        pb.mthd1(SUBCH_3D, 0x1918, 0); // OGL_SET_CULL = DISABLE
+        pb.mthd1(SUBCH_3D, 0x0fac, 1); // SET_CT_MRT_ENABLE = TRUE
+        pb.mthd1(SUBCH_3D, 0x13ac, 0); // SET_WINDOW_ORIGIN = UPPER_LEFT
+        pb.inc(SUBCH_3D, 0x0df8, &[0, 0]); // SET_WINDOW_OFFSET_X/Y = 0
+        pb.mthd1(SUBCH_3D, 0x15e4, 1); // SET_EDGE_FLAG = TRUE
+        pb.mthd1(SUBCH_3D, 0x12e4, 0); // SET_BLEND_STATE_PER_TARGET = FALSE
+        pb.mthd1(SUBCH_3D, 0x1360, 0); // SET_BLEND_ENABLE(0) = FALSE
+        pb.mthd1(SUBCH_3D, 0x19c4, 0); // SET_LOGIC_OP = FALSE
+        pb.mthd1(SUBCH_3D, 0x1924, 0); // SET_VIEWPORT_PIXEL = HALF_INTEGERS
         pb.mthd1(SUBCH_3D, SET_DEPTH_TEST, 0);
         pb.mthd1(SUBCH_3D, SET_ALPHA_TEST, 0);
         pb.mthd1(SUBCH_3D, SET_STENCIL_TEST, 0);
         pb.mthd1(SUBCH_3D, SET_ANTI_ALIAS_ENABLE, 0);
+        for slot in [0u32, 2, 3, 4] {
+            pb.mthd1(SUBCH_3D, SET_PIPELINE_SHADER_BASE + slot * 64, slot << 4);
+        }
         pb.mthd1(SUBCH_3D, INVALIDATE_SHADER_CACHES_NO_WFI, (1 << 0) | (1 << 4) | (1 << 12));
+    }
+
+    pub fn set_vertex_stream_size(pb: &mut PushBuf, stream: u32, size_bytes: u64) {
+        let base = 0x0600 + stream * 8; // NVC797_SET_VERTEX_STREAM_SIZE_A/B
+        pb.inc(SUBCH_3D, base, &[(size_bytes >> 32) as u32, size_bytes as u32]);
     }
 
     pub fn clear_color_target(pb: &mut PushBuf, rgba: [f32; 4]) {
@@ -605,7 +623,10 @@ pub mod g3d {
         let base = SET_PIPELINE_SHADER_BASE + slot * 64;
         pb.mthd1(SUBCH_3D, base, 1 | (slot << 4));
         pb.mthd1(SUBCH_3D, base + 0x0c, num_gprs & 0x1FF);
+        let group = if slot == SHADER_SLOT_FS { BIND_GROUP_FS } else { BIND_GROUP_VS };
+        pb.mthd1(SUBCH_3D, base + 0x10, group); // SET_PIPELINE_BINDING
         pb.inc(SUBCH_3D, base + 0x14, &[(sph_plus_sass_va >> 32) as u32, sph_plus_sass_va as u32]);
+        pb.mthd1(SUBCH_3D, base + 0x1c, 1); // SET_PIPELINE_PROGRAM_PREFETCH (1 x 256B block)
     }
 
     pub fn bind_cbuf(pb: &mut PushBuf, group: u32, cbuf_idx: u32, va: u64, size_bytes: u32) {

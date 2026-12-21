@@ -193,7 +193,7 @@ bool fill_nv_device_info(uint32_t chip_id,
             info.max_warps_per_mp = 48;
             info.max_smem_per_wg_kb = 164;
             info.qmd_size_b = 256;
-            info.sph_size_b = 80;
+            info.sph_size_b = 128; // SPHV4 (sm >= 73): 32 dwords per Mesa nak/sph.rs
 #ifdef NM_AIR_HAS_NAK
             dev.device_id = 0x017b;
             std::snprintf(dev.device_name, sizeof(dev.device_name), "GA10B");

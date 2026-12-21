@@ -32,7 +32,7 @@ typedef struct NmNakTargetInfo {
     uint32_t max_warps_per_mp;
     uint32_t max_smem_per_wg_kb;
     uint32_t qmd_size_b;
-    uint32_t sph_size_b; /* 80 for SPH v3 (SM70..89), 128 for SPH v4 (SM90+) */
+    uint32_t sph_size_b; /* 80 for SPH v3 (SM < 73), 128 for SPH v4 (SM >= 73, incl. GA10B SM87 & GB10B) */
 } NmNakTargetInfo;
 
 typedef struct NmNakShaderMeta {

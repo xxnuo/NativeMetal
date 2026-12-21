@@ -329,7 +329,7 @@ impl NvgpuSession {
             compute: chars.compute_class,
             copy: chars.dma_copy_class,
             qmd_size_b: 256,
-            sph_size_b: 80,
+            sph_size_b: 128,
         };
 
         Ok(Self {
