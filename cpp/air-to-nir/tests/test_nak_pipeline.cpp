@@ -128,7 +128,8 @@ AirEntryPointMeta build_cs(ModBuilder &b) {
     const uint32_t tf32 = b.t_float();
     const uint32_t tptr = b.t_ptr(tf32, 1);
     const uint32_t fnt = b.t_fn(tv, {tptr, tptr, ti32});
-    const uint32_t c_bias = b.add_const_float(tf32, 2.0f);
+    const uint32_t c_two = b.add_const_float(tf32, 2.0f);
+    const uint32_t c_one = b.add_const_float(tf32, 1.0f);
     const uint32_t fidx = b.add_func("vec_add_cs", fnt);
     b.begin_func_body(fidx);
 
@@ -143,8 +144,12 @@ AirEntryPointMeta build_cs(ModBuilder &b) {
     AirInst ld; ld.kind = InstKind::Load; ld.type_id = tf32; ld.alignment = 4; ld.operands = {p0};
     const uint32_t v0 = b.emit(fidx, 0, ld);
 
+    AirInst mul; mul.kind = InstKind::BinOp; mul.opcode = 2; /* FMUL */ mul.type_id = tf32;
+    mul.operands = {v0, c_two};
+    const uint32_t prod = b.emit(fidx, 0, mul);
+
     AirInst add; add.kind = InstKind::BinOp; add.opcode = 0; /* FADD */ add.type_id = tf32;
-    add.operands = {v0, c_bias};
+    add.operands = {prod, c_one};
     const uint32_t sum = b.emit(fidx, 0, add);
 
     AirInst gep1; gep1.kind = InstKind::Gep; gep1.type_id = tptr; gep1.aux_type_id = tf32;

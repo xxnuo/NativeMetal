@@ -363,7 +363,12 @@ pub mod compute {
     pub const SET_SHADER_LOCAL_MEMORY_A: u32 = 0x0790;
     pub const SET_SHADER_LOCAL_MEMORY_WINDOW_A: u32 = 0x07b0;
     pub const INVALIDATE_SHADER_CACHES_NO_WFI: u32 = 0x1698;
-    pub const SET_REPORT_SEMAPHORE_A: u32 = 0x1b00;
+    // Ampere NVC7C0 (`clc7c0.h`) report semaphore block (`0x0158..0x0168`).
+    pub const SET_REPORT_SEMAPHORE_PAYLOAD_LOWER: u32 = 0x0158;
+    pub const SET_REPORT_SEMAPHORE_PAYLOAD_UPPER: u32 = 0x015c;
+    pub const SET_REPORT_SEMAPHORE_ADDRESS_LOWER: u32 = 0x0160;
+    pub const SET_REPORT_SEMAPHORE_ADDRESS_UPPER: u32 = 0x0164;
+    pub const REPORT_SEMAPHORE_EXECUTE: u32 = 0x0168;
 
     pub const PCAS2_INVALIDATE_COPY_SCHEDULE: u32 = 3;
 
@@ -434,32 +439,27 @@ pub mod compute {
         }
     }
 
-    pub fn init_compute(pb: &mut PushBuf, spa_major: u32, spa_minor: u32, max_sm_count: u32) {
-        pb.mthd1(SUBCH_COMPUTE, SET_SPA_VERSION, (spa_major << 8) | spa_minor);
-        pb.mthd1(SUBCH_COMPUTE, SET_SHADER_LOCAL_MEMORY_NON_THROTTLED_A, 0);
-        pb.mthd1(SUBCH_COMPUTE, SET_SHADER_LOCAL_MEMORY_NON_THROTTLED_A + 4, 0x100);
-        pb.mthd1(SUBCH_COMPUTE, SET_SHADER_LOCAL_MEMORY_NON_THROTTLED_A + 8, max_sm_count & 0x1FF);
-        pb.mthd1(SUBCH_COMPUTE, SET_SHADER_SHARED_MEMORY_WINDOW_A, 0);
-        pb.mthd1(SUBCH_COMPUTE, SET_SHADER_SHARED_MEMORY_WINDOW_A + 4, 0xFE00_0000);
-        pb.mthd1(SUBCH_COMPUTE, SET_SHADER_LOCAL_MEMORY_WINDOW_A, 0);
-        pb.mthd1(SUBCH_COMPUTE, SET_SHADER_LOCAL_MEMORY_WINDOW_A + 4, 0xFF00_0000);
-        pb.mthd1(SUBCH_COMPUTE, SET_CWD_REF_COUNTER, 0);
+    pub fn init_compute(pb: &mut PushBuf, _spa_major: u32, _spa_minor: u32, _max_sm_count: u32) {
+        // Match Mesa NAK hw_runner.rs exactly for Volta+/Ampere NVC7C0.
+        pb.inc(SUBCH_COMPUTE, SET_SHADER_SHARED_MEMORY_WINDOW_A, &[0, 0xFE00_0000]);
+        pb.inc(SUBCH_COMPUTE, SET_SHADER_LOCAL_MEMORY_WINDOW_A, &[0, 0xFF00_0000]);
+        pb.immd(SUBCH_COMPUTE, 0x0298, 0); // INVALIDATE_SKED_CACHES
     }
 
     pub fn dispatch_qmd(pb: &mut PushBuf, qmd_va: u64) {
         assert_eq!(qmd_va & 0xFF, 0, "QMD address must be 256B aligned");
         pb.mthd1(SUBCH_COMPUTE, INVALIDATE_SHADER_CACHES_NO_WFI, (1 << 0) | (1 << 4) | (1 << 12));
         pb.mthd1(SUBCH_COMPUTE, SEND_PCAS_A, (qmd_va >> 8) as u32);
-        pb.mthd1(SUBCH_COMPUTE, SEND_SIGNALING_PCAS2_B, PCAS2_INVALIDATE_COPY_SCHEDULE);
+        pb.immd(SUBCH_COMPUTE, SEND_SIGNALING_PCAS2_B, PCAS2_INVALIDATE_COPY_SCHEDULE);
         pb.mthd1(SUBCH_COMPUTE, WAIT_FOR_IDLE, 0);
     }
 
     pub fn semaphore_release_32(pb: &mut PushBuf, sem_va: u64, value: u32) {
-        // OPERATION=RELEASE(0), FLUSH_DISABLE=FALSE(0), STRUCTURE_SIZE=ONE_WORD(1<<28), AWAKEN=1<<20
+        // NVC7C0_REPORT_SEMAPHORE_EXECUTE: OPERATION=RELEASE(0), AWAKEN=bit 2, STRUCTURE_SIZE=ONE_WORD(1<<3)
         pb.inc(
             SUBCH_COMPUTE,
-            SET_REPORT_SEMAPHORE_A,
-            &[(sem_va >> 32) as u32, sem_va as u32, value, (1 << 28) | (1 << 20)],
+            SET_REPORT_SEMAPHORE_PAYLOAD_LOWER,
+            &[value, 0, sem_va as u32, (sem_va >> 32) as u32, (1 << 2) | (1 << 3)],
         );
     }
 }
@@ -492,7 +492,12 @@ pub mod g3d {
     pub const SET_VIEWPORT_CLIP_CONTROL: u32 = 0x193c;
     pub const CLEAR_SURFACE: u32 = 0x19d0;
     pub const SET_CT_WRITE_BASE: u32 = 0x1a00;
-    pub const SET_REPORT_SEMAPHORE_A: u32 = 0x1b00;
+    // Ampere NVC797 (`clc797.h`) report semaphore block (`0x0158..0x0168`).
+    pub const SET_REPORT_SEMAPHORE_PAYLOAD_LOWER: u32 = 0x0158;
+    pub const SET_REPORT_SEMAPHORE_PAYLOAD_UPPER: u32 = 0x015c;
+    pub const SET_REPORT_SEMAPHORE_ADDRESS_LOWER: u32 = 0x0160;
+    pub const SET_REPORT_SEMAPHORE_ADDRESS_UPPER: u32 = 0x0164;
+    pub const REPORT_SEMAPHORE_EXECUTE: u32 = 0x0168;
     pub const SET_VERTEX_STREAM_A_FORMAT_BASE: u32 = 0x1c00;
     pub const SET_PIPELINE_SHADER_BASE: u32 = 0x2000;
     pub const SET_CONSTANT_BUFFER_SELECTOR_A: u32 = 0x2380;
@@ -509,6 +514,7 @@ pub mod g3d {
 
     pub const BEGIN_OP_TRIANGLES: u32 = 4;
     pub const DRAW_VERTEX_ARRAY_BEGIN_END_A: u32 = 0x0270;
+    pub const SET_INSTANCE_COUNT: u32 = 0x0220;
 
     pub fn set_color_target_pitch(
         pb: &mut PushBuf,
@@ -631,17 +637,25 @@ pub mod g3d {
     }
 
     pub fn draw_arrays(pb: &mut PushBuf, topology: u32, first_vertex: u32, vertex_count: u32) {
+        pb.mthd1(SUBCH_3D, SET_INSTANCE_COUNT, 1);
         pb.mthd1(SUBCH_3D, BEGIN, topology);
-        pb.inc(SUBCH_3D, DRAW_VERTEX_ARRAY_BEGIN_END_A, &[first_vertex, vertex_count]);
+        pb.inc(SUBCH_3D, SET_VERTEX_ARRAY_START, &[first_vertex, vertex_count]);
         pb.mthd1(SUBCH_3D, END, 0);
     }
 
     pub fn semaphore_release_32(pb: &mut PushBuf, sem_va: u64, value: u32) {
-        // PIPELINE_LOCATION=ALL(0xF<<12), STRUCTURE_SIZE=ONE_WORD(1<<28), AWAKEN=1<<20
+        // NVC797_REPORT_SEMAPHORE_EXECUTE: OPERATION=RELEASE(0), PIPELINE_LOCATION=ALL(0xF<<2),
+        // AWAKEN=bit 6, STRUCTURE_SIZE=ONE_WORD(1<<13).
         pb.inc(
             SUBCH_3D,
-            SET_REPORT_SEMAPHORE_A,
-            &[(sem_va >> 32) as u32, sem_va as u32, value, (0xF << 12) | (1 << 20) | (1 << 28)],
+            SET_REPORT_SEMAPHORE_PAYLOAD_LOWER,
+            &[
+                value,
+                0,
+                sem_va as u32,
+                (sem_va >> 32) as u32,
+                (0xF << 2) | (1 << 6) | (1 << 13),
+            ],
         );
     }
 }

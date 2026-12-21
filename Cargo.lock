@@ -11,6 +11,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "backend-linux-nvgpu"
+version = "0.1.0"
+dependencies = [
+ "pushbuf-nvidia",
+]
+
+[[package]]
 name = "backend-xnu-adreno"
 version = "0.1.0"
 dependencies = [
@@ -45,6 +52,10 @@ dependencies = [
  "metal-plan",
  "native-metal-schema",
 ]
+
+[[package]]
+name = "pushbuf-nvidia"
+version = "0.1.0"
 
 [[package]]
 name = "runner-tablet"

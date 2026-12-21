@@ -1,0 +1,9 @@
+[package]
+name = "backend-linux-nvgpu"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Linux Orin GA10B nvmap/nvgpu backend and live silicon smoke tests"
+
+[dependencies]
+pushbuf-nvidia = { path = "../pushbuf-nvidia" }
