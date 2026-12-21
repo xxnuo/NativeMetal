@@ -30,10 +30,12 @@
 #include "compiler/nir/nir.h"
 #include "compiler/nir/nir_builder.h"
 #include "compiler/nir/nir_control_flow.h"
+#ifndef NM_AIR_NO_IR3
 #include "freedreno/common/freedreno_dev_info.h"
 #include "freedreno/ir3/ir3_compiler.h"
 #include "freedreno/ir3/ir3_nir.h"
 #include "freedreno/ir3/ir3_shader.h"
+#endif
 #include "util/ralloc.h"
 static_assert(sizeof(nir_instr_type) == 1, "ENUM_PACKED mismatch with Mesa libnir.a!");
 #endif
@@ -48,10 +50,17 @@ struct NirBuildOutput {
     LoweredReflectionMeta meta;
 };
 
+NirBuildOutput lower_air_to_nir_opts(const nir_shader_compiler_options *nir_opts,
+                                     const AirModule &mod,
+                                     const AirEntryPointMeta &entry,
+                                     const LoweringOptions &opts);
+
+#ifndef NM_AIR_NO_IR3
 NirBuildOutput lower_air_to_nir(struct ir3_compiler *compiler,
                                 const AirModule &mod,
                                 const AirEntryPointMeta &entry,
                                 const LoweringOptions &opts);
+#endif
 #endif
 
 } // namespace nm::air

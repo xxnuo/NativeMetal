@@ -246,7 +246,7 @@ std::string json_escape_ident(const std::string &s) {
 
 struct NmAirCompiler {
     uint32_t chip_id = 0;
-#ifdef NM_AIR_HAS_MESA
+#if defined(NM_AIR_HAS_MESA) && !defined(NM_AIR_NO_IR3)
     struct fd_dev_id dev_id{};
     struct fd_dev_info dev_info{};
     struct fd_dev_info dev_info_gfx{};
@@ -273,7 +273,7 @@ NmAirStatus nm_air_compiler_create(uint32_t chip_id, NmAirCompiler **out_compile
     if (!ctx) return NM_AIR_ERR_OUT_OF_MEMORY;
     ctx->chip_id = chip_id;
 
-#ifdef NM_AIR_HAS_MESA
+#if defined(NM_AIR_HAS_MESA) && !defined(NM_AIR_NO_IR3)
     ctx->dev_id.chip_id = chip_id;
     const struct fd_dev_info *info = fd_dev_info_raw(&ctx->dev_id);
     if (!info || fd_dev_gen(&ctx->dev_id) != 7) {
@@ -427,7 +427,7 @@ NmAirStatus nm_air_compiler_create(uint32_t chip_id, NmAirCompiler **out_compile
 
 void nm_air_compiler_destroy(NmAirCompiler *compiler) {
     if (!compiler) return;
-#ifdef NM_AIR_HAS_MESA
+#if defined(NM_AIR_HAS_MESA) && !defined(NM_AIR_NO_IR3)
     glsl_type_singleton_decref();
     if (compiler->ir3_nosalu_safe) ir3_compiler_destroy(compiler->ir3_nosalu_safe);
     if (compiler->ir3_nosalu) ir3_compiler_destroy(compiler->ir3_nosalu);
@@ -441,7 +441,7 @@ void nm_air_compiler_destroy(NmAirCompiler *compiler) {
 
 int nm_air_compiler_has_mesa_backend(const NmAirCompiler *compiler) {
     if (!compiler) return 0;
-#ifdef NM_AIR_HAS_MESA
+#if defined(NM_AIR_HAS_MESA) && !defined(NM_AIR_NO_IR3)
     return compiler->ir3 != nullptr ? 1 : 0;
 #else
     return 0;
@@ -2603,7 +2603,7 @@ NmAirStatus nm_air_compile(NmAirCompiler *compiler,
         }
     }
 
-#ifdef NM_AIR_HAS_MESA
+#if defined(NM_AIR_HAS_MESA) && !defined(NM_AIR_NO_IR3)
     const bool use_gfx_preamble =
         compiler->ir3_gfx != nullptr &&
         (entry->stage == nm::air::AirStage::Vertex || entry->stage == nm::air::AirStage::Fragment);

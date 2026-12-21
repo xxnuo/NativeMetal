@@ -486,11 +486,11 @@ static bool collect_ptr_active_bases(const PointerRef &p,
 
 class AirToNirLowerer {
 public:
-    AirToNirLowerer(struct ir3_compiler *compiler,
+    AirToNirLowerer(const nir_shader_compiler_options *nir_opts,
                     const AirModule &mod,
                     const AirEntryPointMeta &entry,
                     const LoweringOptions &opts)
-        : compiler_(compiler), cur_mod_(&mod), entry_(entry), opts_(opts),
+        : nir_opts_(nir_opts), cur_mod_(&mod), entry_(entry), opts_(opts),
           cur_func_constants_(&opts.func_constants) {}
 
     NirBuildOutput run() {
@@ -509,7 +509,7 @@ public:
         if (entry_.stage == AirStage::Vertex) stage = MESA_SHADER_VERTEX;
         else if (entry_.stage == AirStage::Fragment) stage = MESA_SHADER_FRAGMENT;
 
-        b_ = nir_builder_init_simple_shader(stage, ir3_get_compiler_options(compiler_),
+        b_ = nir_builder_init_simple_shader(stage, nir_opts_,
                                             "%s", entry_.func_name.c_str());
         b_.shader->info.internal = false;
         b_.shader->info.use_legacy_math_rules = false;
@@ -708,7 +708,7 @@ public:
     }
 
 private:
-    struct ir3_compiler *compiler_;
+    const nir_shader_compiler_options *nir_opts_;
     const AirModule *cur_mod_;
     const AirEntryPointMeta &entry_;
     const LoweringOptions &opts_;
@@ -2917,15 +2917,25 @@ private:
     }
 
     nir_def *make_bindless_handle(uint32_t desc_set, uint32_t desc_slot) {
+#ifndef NM_AIR_NO_IR3
         struct _nir_bindless_resource_ir3_indices idx{};
         idx.desc_set = desc_set;
         return _nir_build_bindless_resource_ir3(&b_, 32, nir_imm_int(&b_, static_cast<int>(desc_slot)), idx);
+#else
+        (void)desc_set;
+        return nir_imm_int(&b_, static_cast<int>(desc_slot));
+#endif
     }
 
     nir_def *make_bindless_handle_dynamic(uint32_t desc_set, nir_def *desc_slot) {
+#ifndef NM_AIR_NO_IR3
         struct _nir_bindless_resource_ir3_indices idx{};
         idx.desc_set = desc_set;
         return _nir_build_bindless_resource_ir3(&b_, 32, as_u32(desc_slot), idx);
+#else
+        (void)desc_set;
+        return as_u32(desc_slot);
+#endif
     }
 
     static bool legacy_v34_mode() {
@@ -10900,7 +10910,7 @@ private:
         if (entry_.stage == AirStage::Vertex) stage = MESA_SHADER_VERTEX;
         else if (entry_.stage == AirStage::Fragment) stage = MESA_SHADER_FRAGMENT;
 
-        b_ = nir_builder_init_simple_shader(stage, ir3_get_compiler_options(compiler_),
+        b_ = nir_builder_init_simple_shader(stage, nir_opts_,
                                             "%s", root_graph.symbol_name.c_str());
         b_.shader->info.internal = false;
         b_.shader->info.use_legacy_math_rules = false;
@@ -15603,13 +15613,22 @@ private:
 
 } // namespace
 
+NirBuildOutput lower_air_to_nir_opts(const nir_shader_compiler_options *nir_opts,
+                                     const AirModule &mod,
+                                     const AirEntryPointMeta &entry,
+                                     const LoweringOptions &opts) {
+    AirToNirLowerer lowerer(nir_opts, mod, entry, opts);
+    return lowerer.run();
+}
+
+#ifndef NM_AIR_NO_IR3
 NirBuildOutput lower_air_to_nir(struct ir3_compiler *compiler,
                                 const AirModule &mod,
                                 const AirEntryPointMeta &entry,
                                 const LoweringOptions &opts) {
-    AirToNirLowerer lowerer(compiler, mod, entry, opts);
-    return lowerer.run();
+    return lower_air_to_nir_opts(ir3_get_compiler_options(compiler), mod, entry, opts);
 }
+#endif
 
 #endif // NM_AIR_HAS_MESA
 
