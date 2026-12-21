@@ -1,0 +1,8 @@
+[package]
+name = "pushbuf-nvidia"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "NVIDIA GPFIFO pushbuffer encoder (NVC66F/NVC6B5/NVC6C0/NVC697 + GA10B/GB10B class dispatch)"
+
+[dependencies]

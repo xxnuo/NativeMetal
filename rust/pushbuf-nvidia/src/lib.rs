@@ -1,0 +1,721 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+//! Authentic NVIDIA GPFIFO pushbuffer method stream encoder derived from pinned
+//! Mesa `85fda3b36405` `src/nouveau/headers/nvidia/classes/`.
+//!
+//! Covers:
+//! - `NVC56F`/`NVC66F`/`NVC76F`/`NVCA6F` GPFIFO host & method headers
+//! - `NVC6B5`/`NVC7B5`/`NVCAB5` Copy Engine (linear copy, pattern fill, 64-bit semaphore)
+//! - `NVC6C0`/`NVC7C0`/`NVCDC0`/`NVCEC0` Compute Engine & QMD v03.00 patcher
+//! - `NVC697`/`NVC797`/`NVCD97`/`NVCE97` 3D Engine (color target, viewport, shaders, clear, draw, semaphore)
+//! - Cross-generation class dispatch for Orin `GA10B` (`0x17b`, SM87) and Thor `GB10B` (`0x1ab` SM100, `0x1b0` SM120)
+
+pub const SUBCH_3D: u32 = 0;
+pub const SUBCH_COMPUTE: u32 = 1;
+pub const SUBCH_I2M: u32 = 2;
+pub const SUBCH_2D: u32 = 3;
+pub const SUBCH_COPY: u32 = 4;
+
+// Hardware chip IDs matching NativeMetal `air_to_nir_cabi.h`
+pub const CHIP_GA10B: u32 = 0x0000_017b;
+pub const CHIP_GB10B_SM100: u32 = 0x0000_01ab;
+pub const CHIP_GB10B_SM120: u32 = 0x0000_01b0;
+
+// Hardware classes (`linux-nvgpu/include/nvgpu/class.h` & `open-gpu-kernel-modules/g_allclasses.h`)
+pub const AMPERE_A: u32 = 0xC697;
+pub const AMPERE_B: u32 = 0xC797;
+pub const AMPERE_COMPUTE_A: u32 = 0xC6C0;
+pub const AMPERE_COMPUTE_B: u32 = 0xC7C0;
+pub const AMPERE_DMA_COPY_A: u32 = 0xC6B5;
+pub const AMPERE_DMA_COPY_B: u32 = 0xC7B5;
+pub const AMPERE_CHANNEL_GPFIFO_A: u32 = 0xC56F;
+pub const AMPERE_CHANNEL_GPFIFO_B: u32 = 0xC76F;
+
+pub const BLACKWELL_A: u32 = 0xCD97;
+pub const BLACKWELL_B: u32 = 0xCE97;
+pub const BLACKWELL_COMPUTE_A: u32 = 0xCDC0;
+pub const BLACKWELL_COMPUTE_B: u32 = 0xCEC0;
+pub const BLACKWELL_DMA_COPY_B: u32 = 0xCAB5;
+pub const BLACKWELL_CHANNEL_GPFIFO_B: u32 = 0xCA6F;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NvClassTable {
+    pub chip_id: u32,
+    pub sm: u32,
+    pub gpfifo: u32,
+    pub eng3d: u32,
+    pub compute: u32,
+    pub copy: u32,
+    pub qmd_size_b: u32,
+    pub sph_size_b: u32,
+}
+
+impl NvClassTable {
+    pub const fn ampere_a() -> Self {
+        Self {
+            chip_id: 0x0000_0170,
+            sm: 80,
+            gpfifo: AMPERE_CHANNEL_GPFIFO_A,
+            eng3d: AMPERE_A,
+            compute: AMPERE_COMPUTE_A,
+            copy: AMPERE_DMA_COPY_A,
+            qmd_size_b: 256,
+            sph_size_b: 80,
+        }
+    }
+
+    pub const fn ga10b() -> Self {
+        Self {
+            chip_id: CHIP_GA10B,
+            sm: 87,
+            gpfifo: AMPERE_CHANNEL_GPFIFO_B,
+            eng3d: AMPERE_B,
+            compute: AMPERE_COMPUTE_B,
+            copy: AMPERE_DMA_COPY_B,
+            qmd_size_b: 256,
+            sph_size_b: 80,
+        }
+    }
+
+    pub const fn gb10b_sm100() -> Self {
+        Self {
+            chip_id: CHIP_GB10B_SM100,
+            sm: 100,
+            gpfifo: BLACKWELL_CHANNEL_GPFIFO_B,
+            eng3d: BLACKWELL_A,
+            compute: BLACKWELL_COMPUTE_A,
+            copy: BLACKWELL_DMA_COPY_B,
+            qmd_size_b: 384,
+            sph_size_b: 128,
+        }
+    }
+
+    pub const fn gb10b_sm120() -> Self {
+        Self {
+            chip_id: CHIP_GB10B_SM120,
+            sm: 120,
+            gpfifo: BLACKWELL_CHANNEL_GPFIFO_B,
+            eng3d: BLACKWELL_B,
+            compute: BLACKWELL_COMPUTE_B,
+            copy: BLACKWELL_DMA_COPY_B,
+            qmd_size_b: 384,
+            sph_size_b: 128,
+        }
+    }
+
+    pub const fn for_chip(chip_id: u32) -> Option<Self> {
+        match chip_id {
+            0x0000_0170 => Some(Self::ampere_a()),
+            CHIP_GA10B => Some(Self::ga10b()),
+            CHIP_GB10B_SM100 => Some(Self::gb10b_sm100()),
+            CHIP_GB10B_SM120 => Some(Self::gb10b_sm120()),
+            _ => None,
+        }
+    }
+}
+
+/// `NV906F_DMA_SEC_OP_*` method header encodings (`cl906f.h`).
+#[inline]
+pub const fn mthd_hdr_inc(subch: u32, mthd: u32, count: u32) -> u32 {
+    (1u32 << 29) | ((count & 0x1FFF) << 16) | ((subch & 0x7) << 13) | ((mthd >> 2) & 0x0FFF)
+}
+
+#[inline]
+pub const fn mthd_hdr_non_inc(subch: u32, mthd: u32, count: u32) -> u32 {
+    (3u32 << 29) | ((count & 0x1FFF) << 16) | ((subch & 0x7) << 13) | ((mthd >> 2) & 0x0FFF)
+}
+
+#[inline]
+pub const fn mthd_hdr_immd(subch: u32, mthd: u32, val13: u32) -> u32 {
+    (4u32 << 29) | ((val13 & 0x1FFF) << 16) | ((subch & 0x7) << 13) | ((mthd >> 2) & 0x0FFF)
+}
+
+#[inline]
+pub const fn mthd_hdr_one_inc(subch: u32, mthd: u32, count: u32) -> u32 {
+    (5u32 << 29) | ((count & 0x1FFF) << 16) | ((subch & 0x7) << 13) | ((mthd >> 2) & 0x0FFF)
+}
+
+/// `NVC56F_GP_ENTRY0`/`GP_ENTRY1` 64-bit GPFIFO entry (`clc56f.h`).
+#[inline]
+pub const fn encode_gpfifo_entry(pb_va: u64, pb_dwords: u32, sync_wait: bool) -> (u32, u32) {
+    let entry0 = (pb_va as u32) & 0xFFFF_FFFC;
+    let hi = ((pb_va >> 32) as u32) & 0xFF;
+    let len_bits = (pb_dwords & 0x001F_FFFF) << 10;
+    let sync_bit = if sync_wait { 1u32 << 31 } else { 0 };
+    (entry0, hi | len_bits | sync_bit)
+}
+
+/// Bounded NVIDIA pushbuffer command stream builder.
+#[derive(Debug, Clone, Default)]
+pub struct PushBuf {
+    words: Vec<u32>,
+}
+
+impl PushBuf {
+    pub fn new() -> Self {
+        Self { words: Vec::new() }
+    }
+
+    pub fn with_capacity(dwords: usize) -> Self {
+        Self { words: Vec::with_capacity(dwords) }
+    }
+
+    pub fn words(&self) -> &[u32] {
+        &self.words
+    }
+
+    pub fn into_words(self) -> Vec<u32> {
+        self.words
+    }
+
+    pub fn len_dwords(&self) -> usize {
+        self.words.len()
+    }
+
+    pub fn inc(&mut self, subch: u32, mthd: u32, data: &[u32]) {
+        assert!(!data.is_empty() && data.len() <= 0x1FFF);
+        self.words.push(mthd_hdr_inc(subch, mthd, data.len() as u32));
+        self.words.extend_from_slice(data);
+    }
+
+    pub fn mthd1(&mut self, subch: u32, mthd: u32, val: u32) {
+        self.words.push(mthd_hdr_inc(subch, mthd, 1));
+        self.words.push(val);
+    }
+
+    pub fn non_inc(&mut self, subch: u32, mthd: u32, data: &[u32]) {
+        assert!(!data.is_empty() && data.len() <= 0x1FFF);
+        self.words.push(mthd_hdr_non_inc(subch, mthd, data.len() as u32));
+        self.words.extend_from_slice(data);
+    }
+
+    pub fn one_inc(&mut self, subch: u32, mthd: u32, data: &[u32]) {
+        assert!(!data.is_empty() && data.len() <= 0x1FFF);
+        self.words.push(mthd_hdr_one_inc(subch, mthd, data.len() as u32));
+        self.words.extend_from_slice(data);
+    }
+
+    pub fn immd(&mut self, subch: u32, mthd: u32, val13: u32) {
+        self.words.push(mthd_hdr_immd(subch, mthd, val13));
+    }
+
+    pub fn set_object(&mut self, subch: u32, class_id: u32) {
+        self.mthd1(subch, 0x0000, class_id);
+    }
+
+    pub fn nop(&mut self, count: usize) {
+        for _ in 0..count {
+            self.words.push(0);
+        }
+    }
+}
+
+/// `NVC56F`/`NVC66F`/`NVC76F` GPFIFO host methods (`clc56f.h`).
+pub mod gpfifo {
+    use super::*;
+    pub const SEM_ADDR_LO: u32 = 0x005c;
+    pub const SEM_ADDR_HI: u32 = 0x0060;
+    pub const SEM_PAYLOAD_LO: u32 = 0x0064;
+    pub const SEM_PAYLOAD_HI: u32 = 0x0068;
+    pub const SEM_EXECUTE: u32 = 0x006c;
+    pub const WFI: u32 = 0x0078;
+
+    pub const SEM_OP_ACQUIRE: u32 = 0;
+    pub const SEM_OP_RELEASE: u32 = 1;
+    pub const SEM_OP_ACQ_STRICT_GEQ: u32 = 2;
+    pub const SEM_RELEASE_WFI_EN: u32 = 1 << 20;
+    pub const SEM_PAYLOAD_SIZE_64BIT: u32 = 1 << 24;
+
+    pub fn semaphore_release_64(pb: &mut PushBuf, subch: u32, va: u64, payload: u64, wfi: bool) {
+        assert_eq!(va & 7, 0, "64-bit semaphore VA must be 8B aligned");
+        pb.inc(
+            subch,
+            SEM_ADDR_LO,
+            &[
+                va as u32,
+                (va >> 32) as u32,
+                payload as u32,
+                (payload >> 32) as u32,
+                SEM_OP_RELEASE | SEM_PAYLOAD_SIZE_64BIT | if wfi { SEM_RELEASE_WFI_EN } else { 0 },
+            ],
+        );
+    }
+
+    pub fn semaphore_acquire_geq_64(pb: &mut PushBuf, subch: u32, va: u64, payload: u64) {
+        assert_eq!(va & 7, 0, "64-bit semaphore VA must be 8B aligned");
+        pb.inc(
+            subch,
+            SEM_ADDR_LO,
+            &[
+                va as u32,
+                (va >> 32) as u32,
+                payload as u32,
+                (payload >> 32) as u32,
+                SEM_OP_ACQ_STRICT_GEQ | SEM_PAYLOAD_SIZE_64BIT,
+            ],
+        );
+    }
+}
+
+/// `NVC6B5`/`NVC7B5`/`NVCAB5` Copy Engine (`clc6b5.h`).
+pub mod ce {
+    use super::*;
+    pub const SET_SEMAPHORE_A: u32 = 0x0240;
+    pub const SET_SEMAPHORE_B: u32 = 0x0244;
+    pub const SET_SEMAPHORE_PAYLOAD: u32 = 0x0248;
+    pub const LAUNCH_DMA: u32 = 0x0300;
+    pub const OFFSET_IN_UPPER: u32 = 0x0400;
+    pub const OFFSET_IN_LOWER: u32 = 0x0404;
+    pub const OFFSET_OUT_UPPER: u32 = 0x0408;
+    pub const OFFSET_OUT_LOWER: u32 = 0x040c;
+    pub const PITCH_IN: u32 = 0x0410;
+    pub const PITCH_OUT: u32 = 0x0414;
+    pub const LINE_LENGTH_IN: u32 = 0x0418;
+    pub const LINE_COUNT: u32 = 0x041c;
+    pub const SET_REMAP_CONST_A: u32 = 0x0700;
+    pub const SET_REMAP_COMPONENTS: u32 = 0x0708;
+
+    pub const XFER_NONE: u32 = 0;
+    pub const XFER_NON_PIPELINED: u32 = 2;
+    pub const FLUSH_ENABLE: u32 = 1 << 2;
+    pub const SEM_NONE: u32 = 0 << 3;
+    pub const SEM_RELEASE_ONE_WORD: u32 = 1 << 3;
+    pub const SRC_PITCH: u32 = 1 << 7;
+    pub const DST_PITCH: u32 = 1 << 8;
+    pub const REMAP_ENABLE: u32 = 1 << 10;
+
+    /// Linear DMA copy (`src_va` -> `dst_va`, `len_bytes`).
+    pub fn copy_linear(pb: &mut PushBuf, src_va: u64, dst_va: u64, len_bytes: u32, flush: bool) {
+        pb.inc(
+            SUBCH_COPY,
+            OFFSET_IN_UPPER,
+            &[
+                (src_va >> 32) as u32,
+                src_va as u32,
+                (dst_va >> 32) as u32,
+                dst_va as u32,
+                len_bytes,
+                len_bytes,
+                len_bytes,
+                1,
+            ],
+        );
+        let dma = XFER_NON_PIPELINED | SRC_PITCH | DST_PITCH | if flush { FLUSH_ENABLE } else { 0 };
+        pb.mthd1(SUBCH_COPY, LAUNCH_DMA, dma);
+    }
+
+    /// 32-bit constant pattern fill via CE REMAP_CONST_A (`len_bytes` must be multiple of 4).
+    pub fn fill_u32(pb: &mut PushBuf, dst_va: u64, len_bytes: u32, pattern: u32, flush: bool) {
+        assert_eq!(len_bytes & 3, 0, "fill_u32 length must be multiple of 4");
+        let count_words = len_bytes / 4;
+        pb.mthd1(SUBCH_COPY, SET_REMAP_CONST_A, pattern);
+        // DST_X = CONST_A (4), DST_Y/Z/W = NO_WRITE (6), COMPONENT_SIZE = FOUR (3), NUM_DST=1 (0)
+        let remap = 4u32 | (6u32 << 4) | (6u32 << 8) | (6u32 << 12) | (3u32 << 16);
+        pb.mthd1(SUBCH_COPY, SET_REMAP_COMPONENTS, remap);
+        pb.inc(
+            SUBCH_COPY,
+            OFFSET_OUT_UPPER,
+            &[
+                (dst_va >> 32) as u32,
+                dst_va as u32,
+                len_bytes,
+                len_bytes,
+                count_words,
+                1,
+            ],
+        );
+        let dma = XFER_NON_PIPELINED
+            | SRC_PITCH
+            | DST_PITCH
+            | REMAP_ENABLE
+            | if flush { FLUSH_ENABLE } else { 0 };
+        pb.mthd1(SUBCH_COPY, LAUNCH_DMA, dma);
+    }
+
+    /// Release a 32-bit CE semaphore payload with FLUSH_ENABLE (call twice for 64-bit fence).
+    pub fn semaphore_release_32(pb: &mut PushBuf, sem_va: u64, value: u32) {
+        pb.inc(
+            SUBCH_COPY,
+            SET_SEMAPHORE_A,
+            &[(sem_va >> 32) as u32, sem_va as u32, value],
+        );
+        pb.mthd1(SUBCH_COPY, LAUNCH_DMA, XFER_NONE | FLUSH_ENABLE | SEM_RELEASE_ONE_WORD);
+    }
+
+    /// Release a 64-bit fence value across two consecutive 32-bit flushed CE releases.
+    pub fn semaphore_release_64(pb: &mut PushBuf, sem_va: u64, value: u64) {
+        assert_eq!(sem_va & 7, 0);
+        semaphore_release_32(pb, sem_va + 4, (value >> 32) as u32);
+        semaphore_release_32(pb, sem_va, value as u32);
+    }
+}
+
+/// `NVC6C0`/`NVC7C0` Compute Engine & QMD v03.00 (`clc6c0.h`, `clc6c0qmd.h`).
+pub mod compute {
+    use super::*;
+    pub const WAIT_FOR_IDLE: u32 = 0x0110;
+    pub const SET_CWD_REF_COUNTER: u32 = 0x0248;
+    pub const SET_SHADER_SHARED_MEMORY_WINDOW_A: u32 = 0x02a0;
+    pub const SEND_PCAS_A: u32 = 0x02b4;
+    pub const SEND_SIGNALING_PCAS_B: u32 = 0x02bc;
+    pub const SEND_SIGNALING_PCAS2_B: u32 = 0x02c0;
+    pub const SET_SHADER_LOCAL_MEMORY_NON_THROTTLED_A: u32 = 0x02e4;
+    pub const SET_SPA_VERSION: u32 = 0x0310;
+    pub const SET_SHADER_LOCAL_MEMORY_A: u32 = 0x0790;
+    pub const SET_SHADER_LOCAL_MEMORY_WINDOW_A: u32 = 0x07b0;
+    pub const INVALIDATE_SHADER_CACHES_NO_WFI: u32 = 0x1698;
+    pub const SET_REPORT_SEMAPHORE_A: u32 = 0x1b00;
+
+    pub const PCAS2_INVALIDATE_COPY_SCHEDULE: u32 = 3;
+
+    #[inline]
+    fn set_bits(words: &mut [u32], lo: usize, hi: usize, val: u32) {
+        let mut bit = lo;
+        let mut rem = val;
+        while bit <= hi {
+            let w = bit / 32;
+            let b = bit % 32;
+            let take = (hi - bit + 1).min(32 - b);
+            let mask = if take == 32 { u32::MAX } else { (1u32 << take) - 1 };
+            words[w] = (words[w] & !(mask << b)) | ((rem & mask) << b);
+            rem = if take == 32 { 0 } else { rem >> take };
+            bit += take;
+        }
+    }
+
+    #[inline]
+    pub fn get_bits(words: &[u32], lo: usize, hi: usize) -> u32 {
+        let mut bit = lo;
+        let mut out = 0u32;
+        let mut shift = 0usize;
+        while bit <= hi {
+            let w = bit / 32;
+            let b = bit % 32;
+            let take = (hi - bit + 1).min(32 - b);
+            let mask = if take == 32 { u32::MAX } else { (1u32 << take) - 1 };
+            out |= ((words[w] >> b) & mask) << shift;
+            shift += take;
+            bit += take;
+        }
+        out
+    }
+
+    /// Patch a QMD v03.00 template (64 dwords = 256 bytes, `clc6c0qmd.h`) for live launch.
+    pub fn qmd3_patch_launch(
+        qmd: &mut [u32; 64],
+        prog_va: u64,
+        grid: [u32; 3],
+        cb0_va: u64,
+        cb0_size_bytes: u32,
+        release_sem_va: Option<(u64, u64)>,
+    ) {
+        assert_eq!(cb0_size_bytes & 0xF, 0, "QMD cbuf size must be 16B aligned");
+        set_bits(qmd, 1536, 1567, prog_va as u32);
+        set_bits(qmd, 1568, 1584, (prog_va >> 32) as u32);
+
+        set_bits(qmd, 384, 415, grid[0]);
+        set_bits(qmd, 416, 431, grid[1]);
+        set_bits(qmd, 448, 463, grid[2]);
+
+        set_bits(qmd, 640, 640, 1); // CONSTANT_BUFFER_VALID(0)
+        set_bits(qmd, 1024, 1055, cb0_va as u32);
+        set_bits(qmd, 1056, 1072, (cb0_va >> 32) as u32);
+        set_bits(qmd, 1075, 1087, cb0_size_bytes >> 4);
+
+        if let Some((sem_va, sem_val)) = release_sem_va {
+            assert_eq!(sem_va & 7, 0);
+            set_bits(qmd, 768, 799, sem_va as u32);
+            set_bits(qmd, 800, 807, (sem_va >> 32) as u32);
+            set_bits(qmd, 819, 819, 1); // FE_SYSMEMBAR
+            set_bits(qmd, 823, 823, 1); // RELEASE0_ENABLE
+            set_bits(qmd, 829, 829, 1); // PAYLOAD64B
+            set_bits(qmd, 830, 831, 2); // STRUCTURE_SIZE = TWO_WORDS
+            set_bits(qmd, 832, 863, sem_val as u32);
+            set_bits(qmd, 864, 895, (sem_val >> 32) as u32);
+        }
+    }
+
+    pub fn init_compute(pb: &mut PushBuf, spa_major: u32, spa_minor: u32, max_sm_count: u32) {
+        pb.mthd1(SUBCH_COMPUTE, SET_SPA_VERSION, (spa_major << 8) | spa_minor);
+        pb.mthd1(SUBCH_COMPUTE, SET_SHADER_LOCAL_MEMORY_NON_THROTTLED_A, 0);
+        pb.mthd1(SUBCH_COMPUTE, SET_SHADER_LOCAL_MEMORY_NON_THROTTLED_A + 4, 0x100);
+        pb.mthd1(SUBCH_COMPUTE, SET_SHADER_LOCAL_MEMORY_NON_THROTTLED_A + 8, max_sm_count & 0x1FF);
+        pb.mthd1(SUBCH_COMPUTE, SET_SHADER_SHARED_MEMORY_WINDOW_A, 0);
+        pb.mthd1(SUBCH_COMPUTE, SET_SHADER_SHARED_MEMORY_WINDOW_A + 4, 0xFE00_0000);
+        pb.mthd1(SUBCH_COMPUTE, SET_SHADER_LOCAL_MEMORY_WINDOW_A, 0);
+        pb.mthd1(SUBCH_COMPUTE, SET_SHADER_LOCAL_MEMORY_WINDOW_A + 4, 0xFF00_0000);
+        pb.mthd1(SUBCH_COMPUTE, SET_CWD_REF_COUNTER, 0);
+    }
+
+    pub fn dispatch_qmd(pb: &mut PushBuf, qmd_va: u64) {
+        assert_eq!(qmd_va & 0xFF, 0, "QMD address must be 256B aligned");
+        pb.mthd1(SUBCH_COMPUTE, INVALIDATE_SHADER_CACHES_NO_WFI, (1 << 0) | (1 << 4) | (1 << 12));
+        pb.mthd1(SUBCH_COMPUTE, SEND_PCAS_A, (qmd_va >> 8) as u32);
+        pb.mthd1(SUBCH_COMPUTE, SEND_SIGNALING_PCAS2_B, PCAS2_INVALIDATE_COPY_SCHEDULE);
+        pb.mthd1(SUBCH_COMPUTE, WAIT_FOR_IDLE, 0);
+    }
+
+    pub fn semaphore_release_32(pb: &mut PushBuf, sem_va: u64, value: u32) {
+        // OPERATION=RELEASE(0), FLUSH_DISABLE=FALSE(0), STRUCTURE_SIZE=ONE_WORD(1<<28), AWAKEN=1<<20
+        pb.inc(
+            SUBCH_COMPUTE,
+            SET_REPORT_SEMAPHORE_A,
+            &[(sem_va >> 32) as u32, sem_va as u32, value, (1 << 28) | (1 << 20)],
+        );
+    }
+}
+
+/// `NVC697`/`NVC797` 3D Engine (`clc697.h`).
+pub mod g3d {
+    use super::*;
+    pub const SET_SPA_VERSION: u32 = 0x0310;
+    pub const SET_SHADER_LOCAL_MEMORY_A: u32 = 0x0790;
+    pub const SET_COLOR_TARGET_A_BASE: u32 = 0x0800;
+    pub const SET_VIEWPORT_SCALE_X_BASE: u32 = 0x0a00;
+    pub const SET_VIEWPORT_CLIP_H_BASE: u32 = 0x0c00;
+    pub const SET_VERTEX_ARRAY_START: u32 = 0x0d74;
+    pub const SET_COLOR_CLEAR_VALUE_BASE: u32 = 0x0d80;
+    pub const INVALIDATE_SHADER_CACHES_NO_WFI: u32 = 0x0da4;
+    pub const SET_SCISSOR_ENABLE_BASE: u32 = 0x0e00;
+    pub const SET_SURFACE_CLIP_HORIZONTAL: u32 = 0x0ff4;
+    pub const SET_SURFACE_CLIP_VERTICAL: u32 = 0x0ff8;
+    pub const SET_VERTEX_ATTRIBUTE_A_BASE: u32 = 0x1160;
+    pub const SET_CT_SELECT: u32 = 0x121c;
+    pub const SET_DEPTH_TEST: u32 = 0x12cc;
+    pub const SET_ALPHA_TEST: u32 = 0x12ec;
+    pub const SET_STENCIL_TEST: u32 = 0x1380;
+    pub const SET_SHADER_EXCEPTIONS: u32 = 0x1528;
+    pub const SET_ANTI_ALIAS_ENABLE: u32 = 0x1534;
+    pub const SET_ZT_SELECT: u32 = 0x1538;
+    pub const END: u32 = 0x1614;
+    pub const BEGIN: u32 = 0x1618;
+    pub const SET_VIEWPORT_SCALE_OFFSET: u32 = 0x192c;
+    pub const SET_VIEWPORT_CLIP_CONTROL: u32 = 0x193c;
+    pub const CLEAR_SURFACE: u32 = 0x19d0;
+    pub const SET_CT_WRITE_BASE: u32 = 0x1a00;
+    pub const SET_REPORT_SEMAPHORE_A: u32 = 0x1b00;
+    pub const SET_VERTEX_STREAM_A_FORMAT_BASE: u32 = 0x1c00;
+    pub const SET_PIPELINE_SHADER_BASE: u32 = 0x2000;
+    pub const SET_CONSTANT_BUFFER_SELECTOR_A: u32 = 0x2380;
+    pub const BIND_GROUP_CONSTANT_BUFFER_BASE: u32 = 0x2410;
+
+    pub const FMT_BGRA8_UNORM: u32 = 0xCF; // NVC697_SET_COLOR_TARGET_FORMAT_V_A8R8G8B8
+    pub const FMT_RGBA8_UNORM: u32 = 0xD5; // NVC697_SET_COLOR_TARGET_FORMAT_V_A8B8G8R8
+    pub const FMT_RGBA16F: u32 = 0xCA; // NVC697_SET_COLOR_TARGET_FORMAT_V_RF16_GF16_BF16_AF16
+
+    pub const SHADER_SLOT_VS: u32 = 1; // VERTEX_B
+    pub const SHADER_SLOT_FS: u32 = 5; // PIXEL
+    pub const BIND_GROUP_VS: u32 = 0;
+    pub const BIND_GROUP_FS: u32 = 4;
+
+    pub const BEGIN_OP_TRIANGLES: u32 = 4;
+    pub const DRAW_VERTEX_ARRAY_BEGIN_END_A: u32 = 0x0270;
+
+    pub fn set_color_target_pitch(
+        pb: &mut PushBuf,
+        rt_idx: u32,
+        va: u64,
+        pitch_bytes: u32,
+        height: u32,
+        hw_fmt: u32,
+    ) {
+        let base = SET_COLOR_TARGET_A_BASE + rt_idx * 64;
+        pb.inc(
+            SUBCH_3D,
+            base,
+            &[
+                (va >> 32) as u32,
+                va as u32,
+                pitch_bytes,
+                height,
+                hw_fmt,
+                1 << 12, // MEMORY_LAYOUT_PITCH
+                1,       // THIRD_DIMENSION
+                0,       // ARRAY_PITCH
+            ],
+        );
+        pb.mthd1(SUBCH_3D, SET_CT_SELECT, 1 | (rt_idx << 4));
+        pb.mthd1(SUBCH_3D, SET_CT_WRITE_BASE + rt_idx * 4, 1 | (1 << 4) | (1 << 8) | (1 << 12));
+        pb.mthd1(SUBCH_3D, SET_ZT_SELECT, 0);
+        pb.mthd1(SUBCH_3D, SET_SURFACE_CLIP_HORIZONTAL, (pitch_bytes / 4) << 16);
+        pb.mthd1(SUBCH_3D, SET_SURFACE_CLIP_VERTICAL, height << 16);
+    }
+
+    pub fn set_viewport_full(pb: &mut PushBuf, width: u32, height: u32) {
+        let hw = (width as f32) * 0.5;
+        let hh = (height as f32) * 0.5;
+        pb.mthd1(SUBCH_3D, SET_VIEWPORT_SCALE_OFFSET, 1);
+        pb.inc(
+            SUBCH_3D,
+            SET_VIEWPORT_SCALE_X_BASE,
+            &[
+                hw.to_bits(),
+                hh.to_bits(),
+                0.5f32.to_bits(),
+                hw.to_bits(),
+                hh.to_bits(),
+                0.5f32.to_bits(),
+            ],
+        );
+        pb.inc(
+            SUBCH_3D,
+            SET_VIEWPORT_CLIP_H_BASE,
+            &[
+                width << 16,
+                height << 16,
+                0.0f32.to_bits(),
+                1.0f32.to_bits(),
+            ],
+        );
+        pb.mthd1(SUBCH_3D, SET_VIEWPORT_CLIP_CONTROL, 1 | (2 << 16));
+        pb.inc(SUBCH_3D, SET_SCISSOR_ENABLE_BASE, &[1, width << 16, height << 16]);
+    }
+
+    pub fn init_minimal_state(pb: &mut PushBuf, spa_major: u32, spa_minor: u32) {
+        pb.mthd1(SUBCH_3D, SET_SPA_VERSION, (spa_major << 8) | spa_minor);
+        pb.mthd1(SUBCH_3D, SET_SHADER_EXCEPTIONS, 0);
+        pb.mthd1(SUBCH_3D, SET_DEPTH_TEST, 0);
+        pb.mthd1(SUBCH_3D, SET_ALPHA_TEST, 0);
+        pb.mthd1(SUBCH_3D, SET_STENCIL_TEST, 0);
+        pb.mthd1(SUBCH_3D, SET_ANTI_ALIAS_ENABLE, 0);
+        pb.mthd1(SUBCH_3D, INVALIDATE_SHADER_CACHES_NO_WFI, (1 << 0) | (1 << 4) | (1 << 12));
+    }
+
+    pub fn clear_color_target(pb: &mut PushBuf, rgba: [f32; 4]) {
+        pb.inc(
+            SUBCH_3D,
+            SET_COLOR_CLEAR_VALUE_BASE,
+            &[
+                rgba[0].to_bits(),
+                rgba[1].to_bits(),
+                rgba[2].to_bits(),
+                rgba[3].to_bits(),
+            ],
+        );
+        // R|G|B|A enable bits = 2..5
+        pb.mthd1(SUBCH_3D, CLEAR_SURFACE, (1 << 2) | (1 << 3) | (1 << 4) | (1 << 5));
+    }
+
+    pub fn bind_pipeline_shader(pb: &mut PushBuf, slot: u32, sph_plus_sass_va: u64, num_gprs: u32) {
+        let base = SET_PIPELINE_SHADER_BASE + slot * 64;
+        pb.mthd1(SUBCH_3D, base, 1 | (slot << 4));
+        pb.mthd1(SUBCH_3D, base + 0x0c, num_gprs & 0x1FF);
+        pb.inc(SUBCH_3D, base + 0x14, &[(sph_plus_sass_va >> 32) as u32, sph_plus_sass_va as u32]);
+    }
+
+    pub fn bind_cbuf(pb: &mut PushBuf, group: u32, cbuf_idx: u32, va: u64, size_bytes: u32) {
+        pb.inc(
+            SUBCH_3D,
+            SET_CONSTANT_BUFFER_SELECTOR_A,
+            &[size_bytes, (va >> 32) as u32, va as u32],
+        );
+        pb.mthd1(
+            SUBCH_3D,
+            BIND_GROUP_CONSTANT_BUFFER_BASE + group * 32,
+            1 | ((cbuf_idx & 0x1F) << 4),
+        );
+    }
+
+    pub fn bind_vertex_stream_vec4(pb: &mut PushBuf, stream: u32, va: u64, stride_bytes: u32) {
+        let base = SET_VERTEX_STREAM_A_FORMAT_BASE + stream * 16;
+        pb.inc(
+            SUBCH_3D,
+            base,
+            &[(stride_bytes & 0xFFF) | (1 << 12), (va >> 32) as u32, va as u32, 0],
+        );
+    }
+
+    pub fn set_vertex_attrib_f32x4(pb: &mut PushBuf, attr_idx: u32, stream: u32, offset_bytes: u32) {
+        // R32_G32_B32_A32 = 1, NUM_FLOAT = 7
+        let val = (stream & 0x1F) | ((offset_bytes & 0x3FFF) << 7) | (1u32 << 21) | (7u32 << 27);
+        pb.mthd1(SUBCH_3D, SET_VERTEX_ATTRIBUTE_A_BASE + attr_idx * 4, val);
+    }
+
+    pub fn draw_arrays(pb: &mut PushBuf, topology: u32, first_vertex: u32, vertex_count: u32) {
+        pb.mthd1(SUBCH_3D, BEGIN, topology);
+        pb.inc(SUBCH_3D, DRAW_VERTEX_ARRAY_BEGIN_END_A, &[first_vertex, vertex_count]);
+        pb.mthd1(SUBCH_3D, END, 0);
+    }
+
+    pub fn semaphore_release_32(pb: &mut PushBuf, sem_va: u64, value: u32) {
+        // PIPELINE_LOCATION=ALL(0xF<<12), STRUCTURE_SIZE=ONE_WORD(1<<28), AWAKEN=1<<20
+        pb.inc(
+            SUBCH_3D,
+            SET_REPORT_SEMAPHORE_A,
+            &[(sem_va >> 32) as u32, sem_va as u32, value, (0xF << 12) | (1 << 20) | (1 << 28)],
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn class_table_dispatch() {
+        let ga = NvClassTable::for_chip(CHIP_GA10B).unwrap();
+        assert_eq!((ga.sm, ga.eng3d, ga.compute, ga.copy, ga.gpfifo), (87, 0xC797, 0xC7C0, 0xC7B5, 0xC76F));
+        let gb100 = NvClassTable::for_chip(CHIP_GB10B_SM100).unwrap();
+        assert_eq!((gb100.sm, gb100.eng3d, gb100.compute, gb100.copy, gb100.gpfifo), (100, 0xCD97, 0xCDC0, 0xCAB5, 0xCA6F));
+        let gb120 = NvClassTable::for_chip(CHIP_GB10B_SM120).unwrap();
+        assert_eq!((gb120.sm, gb120.eng3d, gb120.compute, gb120.copy, gb120.gpfifo), (120, 0xCE97, 0xCEC0, 0xCAB5, 0xCA6F));
+        assert!(NvClassTable::for_chip(0x1234).is_none());
+    }
+
+    #[test]
+    fn gpfifo_headers_and_ce_encoding() {
+        let h = mthd_hdr_inc(SUBCH_COPY, ce::OFFSET_IN_UPPER, 8);
+        assert_eq!(h >> 29, 1);
+        assert_eq!((h >> 16) & 0x1FFF, 8);
+        assert_eq!((h >> 13) & 0x7, SUBCH_COPY);
+        assert_eq!((h & 0xFFF) << 2, ce::OFFSET_IN_UPPER);
+
+        let (e0, e1) = encode_gpfifo_entry(0x0000_0021_0000_1000, 64, true);
+        assert_eq!(e0, 0x0000_1000);
+        assert_eq!(e1 & 0xFF, 0x21);
+        assert_eq!((e1 >> 10) & 0x001F_FFFF, 64);
+        assert_eq!(e1 >> 31, 1);
+
+        let mut pb = PushBuf::new();
+        pb.set_object(SUBCH_COPY, NvClassTable::ga10b().copy);
+        ce::copy_linear(&mut pb, 0x1000_0000, 0x2000_0000, 4096, true);
+        ce::fill_u32(&mut pb, 0x2000_0000, 256, 0xDEAD_BEEF, true);
+        ce::semaphore_release_64(&mut pb, 0x3000_0000, 0x0123_4567_89AB_CDEF);
+        assert!(pb.len_dwords() >= 28);
+    }
+
+    #[test]
+    fn qmd3_and_3d_encoding() {
+        let mut qmd = [0u32; 64];
+        compute::qmd3_patch_launch(
+            &mut qmd,
+            0x0000_0002_0000_1000,
+            [4, 2, 1],
+            0x0000_0002_0000_2000,
+            1024,
+            Some((0x0000_0002_0000_3000, 0x1122_3344_5566_7788)),
+        );
+        assert_eq!(compute::get_bits(&qmd, 384, 415), 4);
+        assert_eq!(compute::get_bits(&qmd, 416, 431), 2);
+        assert_eq!(compute::get_bits(&qmd, 448, 463), 1);
+        assert_eq!(compute::get_bits(&qmd, 1536, 1567), 0x0000_1000);
+        assert_eq!(compute::get_bits(&qmd, 1568, 1584), 2);
+        assert_eq!(compute::get_bits(&qmd, 640, 640), 1);
+        assert_eq!(compute::get_bits(&qmd, 1075, 1087), 1024 >> 4);
+        assert_eq!(compute::get_bits(&qmd, 832, 863), 0x5566_7788);
+        assert_eq!(compute::get_bits(&qmd, 864, 895), 0x1122_3344);
+
+        let mut pb = PushBuf::new();
+        let cls = NvClassTable::ga10b();
+        pb.set_object(SUBCH_3D, cls.eng3d);
+        g3d::init_minimal_state(&mut pb, 8, 7);
+        g3d::set_color_target_pitch(&mut pb, 0, 0x4000_0000, 256, 64, g3d::FMT_BGRA8_UNORM);
+        g3d::set_viewport_full(&mut pb, 64, 64);
+        g3d::clear_color_target(&mut pb, [0.0, 0.0, 0.0, 1.0]);
+        g3d::bind_pipeline_shader(&mut pb, g3d::SHADER_SLOT_VS, 0x5000_0000, 16);
+        g3d::bind_pipeline_shader(&mut pb, g3d::SHADER_SLOT_FS, 0x5000_1000, 16);
+        g3d::bind_cbuf(&mut pb, g3d::BIND_GROUP_VS, 0, 0x5000_2000, 1024);
+        g3d::draw_arrays(&mut pb, g3d::BEGIN_OP_TRIANGLES, 0, 3);
+        g3d::semaphore_release_32(&mut pb, 0x3000_0000, 42);
+        assert!(pb.len_dwords() > 50);
+    }
+}

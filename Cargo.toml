@@ -4,6 +4,7 @@ members = [
     "schema/rust",
     "rust/metal-plan",
     "rust/backend-linux-msm",
+    "rust/pushbuf-nvidia",
     "rust/backend-xnu-adreno",
     "rust/runner-tablet",
     "rust/harness-host",
