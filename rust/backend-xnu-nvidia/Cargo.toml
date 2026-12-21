@@ -1,0 +1,9 @@
+[package]
+name = "backend-xnu-nvidia"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "macOS/XNU NativeNvidiaABI v1 + NativeGOPWire v1 backend for Orin GA10B / Thor GB10B"
+
+[dependencies]
+pushbuf-nvidia = { path = "../pushbuf-nvidia" }
