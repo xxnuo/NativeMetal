@@ -19,10 +19,10 @@
 #include <vector>
 
 #ifdef NM_AIR_HAS_NAK
-extern "C" {
 #include "nouveau/compiler/nak.h"
 #include "nouveau/headers/nv_device_info.h"
 
+extern "C" {
 /* Satisfy libnak.a's sample-info / printf cbuf layout symbols without pulling in libnvk.a. */
 const struct nak_constant_offset_info nak_const_offsets_base = {
     .sample_info_cb = 0,
