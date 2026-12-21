@@ -191,8 +191,13 @@ pub mod iokit {
 
         fn import_iosurface(&mut self, desc: &IosurfaceImportDesc) -> Result<u32, XnuNvidiaError> {
             // Allocate a matching coherent/user-visible BO until kernel IOSurface direct import selector lands.
-            let mut req = NativeNvidiaAllocBoReq {
-                hdr: NativeNvidiaHeader::new(NNV_SEL_ALLOC_BO, core::mem::size_of::<NativeNvidiaAllocBoReq>()),
+            let req = NativeNvidiaAllocBoReq {
+                hdr: NativeNvidiaHeader {
+                    abi_version: NATIVE_NV_ABI_VERSION,
+                    selector: NNV_SEL_ALLOC_BO,
+                    struct_size: core::mem::size_of::<NativeNvidiaAllocBoReq>() as u32,
+                    flags: desc.surface_id,
+                },
                 size_bytes: desc.alloc_size.max((desc.bytes_per_row as u64) * (desc.height as u64)),
                 mem_flags: NNV_MEM_FLAG_COHERENT | NNV_MEM_FLAG_USER_VISIBLE,
                 align_bytes: NNV_PAGE_SIZE_16K_XNU,
@@ -202,7 +207,6 @@ pub mod iokit {
             if resp.status != NNV_OK {
                 return Err(XnuNvidiaError::AbiStatus(resp.status));
             }
-            req.hdr.flags = desc.surface_id;
             Ok(resp.bo_handle)
         }
 

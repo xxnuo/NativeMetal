@@ -1,0 +1,13 @@
+[package]
+name = "native-nvidia-metal-ffi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Thin C FFI staticlib bridging ObjC++ NativeNvidiaMetal.bundle to backend-xnu-nvidia + pushbuf-nvidia"
+
+[lib]
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+backend-xnu-nvidia = { path = "../backend-xnu-nvidia" }
+pushbuf-nvidia = { path = "../pushbuf-nvidia" }

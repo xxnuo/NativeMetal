@@ -26,6 +26,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "backend-xnu-nvidia"
+version = "0.1.0"
+dependencies = [
+ "pushbuf-nvidia",
+]
+
+[[package]]
 name = "harness-host"
 version = "0.1.0"
 dependencies = [
@@ -51,6 +58,14 @@ dependencies = [
  "backend-xnu-adreno",
  "metal-plan",
  "native-metal-schema",
+]
+
+[[package]]
+name = "native-nvidia-metal-ffi"
+version = "0.1.0"
+dependencies = [
+ "backend-xnu-nvidia",
+ "pushbuf-nvidia",
 ]
 
 [[package]]

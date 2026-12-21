@@ -8,6 +8,7 @@ members = [
     "rust/backend-linux-nvgpu",
     "rust/backend-xnu-adreno",
     "rust/backend-xnu-nvidia",
+    "rust/native-nvidia-metal-ffi",
     "rust/runner-tablet",
     "rust/harness-host",
     "rust/native-metal-v2-ffi",
