@@ -20,7 +20,7 @@ use backend_xnu_nvidia::transport::iokit::IoKitNvidiaTransport;
 use backend_xnu_nvidia::transport::IosurfaceImportDesc;
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 use backend_xnu_nvidia::{NvidiaXnuDevice, XnuNvidiaError};
-use pushbuf_nvidia::{ce, compute, encode_gpfifo_entry, g3d, PushBuf, SUBCH_3D, SUBCH_COMPUTE, SUBCH_COPY};
+use pushbuf_nvidia::{ce, compute, encode_gpfifo_entry, g3d, tex, PushBuf, SUBCH_3D, SUBCH_COMPUTE, SUBCH_COPY};
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -795,6 +795,26 @@ pub struct NnvVertexAttribDesc {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct NnvColorTargetDesc {
+    pub va: u64,
+    pub pitch_bytes: u32,
+    pub width: u32,
+    pub height: u32,
+    pub hw_fmt: u32,
+    pub write_mask: u32,
+    pub do_clear: i32,
+    pub clear_rgba: [f32; 4],
+    pub blend_enable: i32,
+    pub blend_color_op: u32,
+    pub blend_src_rgb: u32,
+    pub blend_dst_rgb: u32,
+    pub blend_alpha_op: u32,
+    pub blend_src_a: u32,
+    pub blend_dst_a: u32,
+}
+
+#[repr(C)]
 #[derive(Clone, Copy)]
 pub struct NnvDraw3dParams {
     pub class_3d: u32,
@@ -853,6 +873,16 @@ pub struct NnvDraw3dParams {
     pub instance_count: u32,
     pub base_vertex: i32,
     pub base_instance: u32,
+    pub rt_count: u32,
+    pub cull_mode: u32,
+    pub front_face_ccw: u32,
+    pub reserved_mrt: u32,
+    pub blend_const: [f32; 4],
+    pub rts: [NnvColorTargetDesc; 8],
+    pub tic_pool_va: u64,
+    pub tsc_pool_va: u64,
+    pub tic_max_index: u32,
+    pub tsc_max_index: u32,
 }
 
 #[unsafe(no_mangle)]
@@ -872,6 +902,9 @@ pub extern "C" fn nnv_ffi_encode_3d_draw_ex_and_sem64(
     let mut pb = PushBuf::new();
     pb.set_object(SUBCH_3D, p.class_3d);
     g3d::init_minimal_state(&mut pb, 8, 7);
+    if p.tic_pool_va != 0 && p.tsc_pool_va != 0 && (p.tic_pool_va & 0xFFF) == 0 && (p.tsc_pool_va & 0xFFF) == 0 {
+        g3d::bind_tex_pools(&mut pb, p.tic_pool_va, p.tic_max_index, p.tsc_pool_va, p.tsc_max_index);
+    }
     if p.slm_va != 0 && p.slm_total_bytes > 0 {
         g3d::set_shader_local_memory(
             &mut pb,
@@ -883,8 +916,64 @@ pub extern "C" fn nnv_ffi_encode_3d_draw_ex_and_sem64(
     if p.zero_va != 0 {
         g3d::set_vertex_stream_substitute(&mut pb, p.zero_va);
     }
-    g3d::set_color_target_pitch_wh(&mut pb, 0, p.rt_va, p.pitch_bytes, p.width, p.height, p.hw_fmt);
-    g3d::set_color_write_mask(&mut pb, 0, if p.color_write_mask == 0 { 0xF } else { p.color_write_mask });
+    g3d::set_blend_const(&mut pb, p.blend_const);
+    g3d::set_cull_and_winding(&mut pb, p.cull_mode, p.front_face_ccw != 0);
+    if p.rt_count > 0 {
+        let rt_cnt = (p.rt_count as usize).min(8);
+        g3d::set_blend_per_target_enable(&mut pb, true);
+        g3d::set_single_ct_write_control(&mut pb, false);
+        pb.mthd1(SUBCH_3D, g3d::SET_ZT_SELECT, 0);
+        pb.mthd1(SUBCH_3D, g3d::SET_SURFACE_CLIP_HORIZONTAL, p.width << 16);
+        pb.mthd1(SUBCH_3D, g3d::SET_SURFACE_CLIP_VERTICAL, p.height << 16);
+        for i in 0..8usize {
+            if i < rt_cnt && p.rts[i].va != 0 && p.rts[i].hw_fmt != 0 {
+                let rt = &p.rts[i];
+                let rw = if rt.width > 0 { rt.width } else { p.width };
+                let rh = if rt.height > 0 { rt.height } else { p.height };
+                g3d::set_color_target_slot(&mut pb, i as u32, rt.va, rt.pitch_bytes, rh, rt.hw_fmt);
+                g3d::set_color_write_mask(&mut pb, i as u32, rt.write_mask & 0xF);
+                let ben = rt.blend_enable != 0;
+                g3d::set_blend_enabled(&mut pb, i as u32, ben);
+                if ben {
+                    g3d::set_blend_equations_rt(
+                        &mut pb,
+                        i as u32,
+                        if rt.blend_color_op != 0 { rt.blend_color_op } else { 0x8006 },
+                        if rt.blend_src_rgb != 0 { rt.blend_src_rgb } else { 0x4001 },
+                        if rt.blend_dst_rgb != 0 { rt.blend_dst_rgb } else { 0x4303 },
+                        if rt.blend_alpha_op != 0 { rt.blend_alpha_op } else { 0x8006 },
+                        if rt.blend_src_a != 0 { rt.blend_src_a } else { 0x4001 },
+                        if rt.blend_dst_a != 0 { rt.blend_dst_a } else { 0x4303 },
+                    );
+                }
+                if rt.do_clear != 0 {
+                    g3d::clear_color_target_rt(&mut pb, i as u32, rw, rh, rt.clear_rgba);
+                }
+            } else {
+                g3d::set_color_target_slot(&mut pb, i as u32, 0, 0, 0, 0);
+                g3d::set_blend_enabled(&mut pb, i as u32, false);
+            }
+        }
+        g3d::set_ct_select_identity(&mut pb, rt_cnt as u32);
+    } else {
+        g3d::set_color_target_pitch_wh(&mut pb, 0, p.rt_va, p.pitch_bytes, p.width, p.height, p.hw_fmt);
+        g3d::set_color_write_mask(&mut pb, 0, if p.color_write_mask == 0 { 0xF } else { p.color_write_mask });
+        if p.blend_enable != 0 {
+            g3d::set_blend_enabled(&mut pb, 0, true);
+            g3d::set_blend_equations(
+                &mut pb,
+                if p.blend_color_op != 0 { p.blend_color_op } else { 0x8006 },
+                if p.blend_src_rgb != 0 { p.blend_src_rgb } else { 0x4001 },
+                if p.blend_dst_rgb != 0 { p.blend_dst_rgb } else { 0x4303 },
+                if p.blend_alpha_op != 0 { p.blend_alpha_op } else { 0x8006 },
+                if p.blend_src_a != 0 { p.blend_src_a } else { 0x4001 },
+                if p.blend_dst_a != 0 { p.blend_dst_a } else { 0x4303 },
+            );
+        }
+        if p.do_clear != 0 {
+            g3d::clear_color_target_rect(&mut pb, p.width, p.height, p.clear_rgba);
+        }
+    }
     let vw = if p.vp_w > 0.0 { p.vp_w } else { p.width as f32 };
     let vh = if p.vp_h > 0.0 { p.vp_h } else { p.height as f32 };
     let zf = if p.vp_zfar > p.vp_znear { p.vp_zfar } else { 1.0 };
@@ -892,21 +981,6 @@ pub extern "C" fn nnv_ffi_encode_3d_draw_ex_and_sem64(
     let sw = if p.sc_w > 0 { p.sc_w } else { p.width };
     let sh = if p.sc_h > 0 { p.sc_h } else { p.height };
     g3d::set_scissor(&mut pb, p.sc_x, p.sc_y, sw, sh);
-    if p.blend_enable != 0 {
-        g3d::set_blend_enabled(&mut pb, 0, true);
-        g3d::set_blend_equations(
-            &mut pb,
-            if p.blend_color_op != 0 { p.blend_color_op } else { 0x8006 },
-            if p.blend_src_rgb != 0 { p.blend_src_rgb } else { 0x4001 },
-            if p.blend_dst_rgb != 0 { p.blend_dst_rgb } else { 0x4303 },
-            if p.blend_alpha_op != 0 { p.blend_alpha_op } else { 0x8006 },
-            if p.blend_src_a != 0 { p.blend_src_a } else { 0x4001 },
-            if p.blend_dst_a != 0 { p.blend_dst_a } else { 0x4303 },
-        );
-    }
-    if p.do_clear != 0 {
-        g3d::clear_color_target_rect(&mut pb, p.width, p.height, p.clear_rgba);
-    }
     if p.vs_sph_va != 0 && p.fs_sph_va != 0 && p.elem_count > 0 {
         g3d::bind_pipeline_shader_with_size(&mut pb, g3d::SHADER_SLOT_VS, p.vs_sph_va, p.vs_gprs, p.vs_code_bytes);
         if p.vs_cb0_va != 0 && p.vs_cb0_size > 0 {
@@ -955,6 +1029,7 @@ pub extern "C" fn nnv_ffi_encode_3d_draw_ex_and_sem64(
                 p.base_instance,
             );
         }
+        g3d::invalidate_shader_caches_wfi(&mut pb);
     }
     if p.sem_va != 0 {
         g3d::semaphore_release_64(&mut pb, p.sem_va, p.sem_value);
@@ -1081,7 +1156,7 @@ pub extern "C" fn nnv_ffi_encode_ce_obj_fill_and_sem64(
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn nnv_ffi_patch_and_encode_compute_qmd3(
+pub extern "C" fn nnv_ffi_patch_and_encode_compute_qmd3_ex(
     qmd_words_inout: *mut u32,
     prog_va: u64,
     grid_x: u32,
@@ -1091,8 +1166,15 @@ pub extern "C" fn nnv_ffi_patch_and_encode_compute_qmd3(
     cb0_size_bytes: u32,
     qmd_va: u64,
     class_compute: u32,
+    class_3d: u32,
     slm_va: u64,
+    slm_total_bytes: u64,
+    slm_bytes_per_warp: u32,
     slm_bytes_per_tpc: u32,
+    tic_pool_va: u64,
+    tic_max_index: u32,
+    tsc_pool_va: u64,
+    tsc_max_index: u32,
     sem_va: u64,
     sem_value: u64,
     out_words: *mut u32,
@@ -1116,13 +1198,232 @@ pub extern "C" fn nnv_ffi_patch_and_encode_compute_qmd3(
         sem_opt,
     );
     let mut pb = PushBuf::new();
+    if slm_va != 0
+        && slm_bytes_per_tpc > 0
+        && class_3d != 0
+        && slm_total_bytes > 0
+        && slm_bytes_per_warp > 0
+    {
+        pb.set_object(SUBCH_3D, class_3d);
+        g3d::set_shader_local_memory(&mut pb, slm_va, slm_total_bytes, slm_bytes_per_warp);
+    }
     pb.set_object(SUBCH_COMPUTE, class_compute);
     compute::init_compute(&mut pb, 8, 7, 16);
+    if tic_pool_va != 0 && tsc_pool_va != 0 && (tic_pool_va & 0xFFF) == 0 && (tsc_pool_va & 0xFFF) == 0 {
+        compute::bind_tex_pools(&mut pb, tic_pool_va, tic_max_index, tsc_pool_va, tsc_max_index);
+    }
     if slm_va != 0 && slm_bytes_per_tpc > 0 {
         compute::set_shader_local_memory(&mut pb, slm_va, slm_bytes_per_tpc as u64);
     }
     compute::dispatch_qmd(&mut pb, qmd_va);
     write_pb(&pb, out_words, max_words, out_word_count)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nnv_ffi_patch_and_encode_compute_qmd3(
+    qmd_words_inout: *mut u32,
+    prog_va: u64,
+    grid_x: u32,
+    grid_y: u32,
+    grid_z: u32,
+    cb0_va: u64,
+    cb0_size_bytes: u32,
+    qmd_va: u64,
+    class_compute: u32,
+    slm_va: u64,
+    slm_bytes_per_tpc: u32,
+    tic_pool_va: u64,
+    tic_max_index: u32,
+    tsc_pool_va: u64,
+    tsc_max_index: u32,
+    sem_va: u64,
+    sem_value: u64,
+    out_words: *mut u32,
+    max_words: usize,
+    out_word_count: *mut u32,
+) -> i32 {
+    nnv_ffi_patch_and_encode_compute_qmd3_ex(
+        qmd_words_inout,
+        prog_va,
+        grid_x,
+        grid_y,
+        grid_z,
+        cb0_va,
+        cb0_size_bytes,
+        qmd_va,
+        class_compute,
+        0,
+        slm_va,
+        0,
+        0,
+        slm_bytes_per_tpc,
+        tic_pool_va,
+        tic_max_index,
+        tsc_pool_va,
+        tsc_max_index,
+        sem_va,
+        sem_value,
+        out_words,
+        max_words,
+        out_word_count,
+    )
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct NnvTscParams {
+    pub addr_u: u32,
+    pub addr_v: u32,
+    pub addr_w: u32,
+    pub min_filter: u32,
+    pub mag_filter: u32,
+    pub mip_filter: u32,
+    pub max_anisotropy: u32,
+    pub normalized_coords: u32,
+    pub compare_enable: u32,
+    pub compare_func: u32,
+    pub border_color: u32,
+    pub reserved: u32,
+    pub lod_min_clamp: f32,
+    pub lod_max_clamp: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct NnvTicParams {
+    pub class_3d: u32,
+    pub mtl_pixel_format: u32,
+    pub tex_kind: u32,
+    pub nv_tex_type: u32,
+    pub gpu_va: u64,
+    pub pitch_bytes: u32,
+    pub width: u32,
+    pub height: u32,
+    pub depth_or_layers: u32,
+    pub base_mip: u32,
+    pub num_mips: u32,
+    pub total_image_mips: u32,
+    pub swizzle12: u32,
+    pub sample_count: u32,
+    pub gob_h_log2: u32,
+    pub gob_d_log2: u32,
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nnv_ffi_encode_tsc(params: *const NnvTscParams, out_words8: *mut u32) -> i32 {
+    if params.is_null() || out_words8.is_null() {
+        return NNV_ERR_INVALID_ARG;
+    }
+    let p = unsafe { &*params };
+    let words = tex::encode_tsc(&tex::TscParams {
+        addr_u: p.addr_u,
+        addr_v: p.addr_v,
+        addr_w: p.addr_w,
+        min_filter: p.min_filter,
+        mag_filter: p.mag_filter,
+        mip_filter: p.mip_filter,
+        max_anisotropy: p.max_anisotropy,
+        normalized_coords: p.normalized_coords,
+        compare_enable: p.compare_enable,
+        compare_func: p.compare_func,
+        border_color: p.border_color,
+        lod_min_clamp: p.lod_min_clamp,
+        lod_max_clamp: p.lod_max_clamp,
+    });
+    unsafe {
+        core::ptr::copy_nonoverlapping(words.as_ptr(), out_words8, 8);
+    }
+    NNV_OK
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nnv_ffi_encode_null_tic(
+    class_3d: u32,
+    zero_page_va: u64,
+    out_words8: *mut u32,
+) -> i32 {
+    if out_words8.is_null() || (zero_page_va & 511) != 0 {
+        return NNV_ERR_INVALID_ARG;
+    }
+    let words = tex::encode_null_tic(class_3d, zero_page_va);
+    unsafe {
+        core::ptr::copy_nonoverlapping(words.as_ptr(), out_words8, 8);
+    }
+    NNV_OK
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nnv_ffi_encode_tic(params: *const NnvTicParams, out_words8: *mut u32) -> i32 {
+    if params.is_null() || out_words8.is_null() {
+        return NNV_ERR_INVALID_ARG;
+    }
+    let p = unsafe { &*params };
+    if p.tex_kind == tex::TEX_KIND_2D_PITCH && ((p.gpu_va & 31) != 0 || (p.pitch_bytes & 31) != 0) {
+        return NNV_ERR_INVALID_ARG;
+    }
+    if p.tex_kind == tex::TEX_KIND_BLOCKLINEAR && (p.gpu_va & 511) != 0 {
+        return NNV_ERR_INVALID_ARG;
+    }
+    let words = tex::encode_tic(&tex::TicParams {
+        class_3d: p.class_3d,
+        mtl_pixel_format: p.mtl_pixel_format,
+        tex_kind: p.tex_kind,
+        nv_tex_type: p.nv_tex_type,
+        gpu_va: p.gpu_va,
+        pitch_bytes: p.pitch_bytes,
+        width: p.width,
+        height: p.height,
+        depth_or_layers: p.depth_or_layers,
+        base_mip: p.base_mip,
+        num_mips: p.num_mips,
+        total_image_mips: p.total_image_mips,
+        swizzle12: p.swizzle12,
+        sample_count: p.sample_count,
+        gob_h_log2: p.gob_h_log2,
+        gob_d_log2: p.gob_d_log2,
+    });
+    unsafe {
+        core::ptr::copy_nonoverlapping(words.as_ptr(), out_words8, 8);
+    }
+    NNV_OK
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nnv_ffi_gob_level_size_bytes(
+    width_bytes: u32,
+    height_rows: u32,
+    depth_slices: u32,
+) -> u64 {
+    tex::gob_level_size_bytes(width_bytes, height_rows, depth_slices)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nnv_ffi_pack_gob_turing_2d(
+    src_linear: *const u8,
+    src_row_pitch: u32,
+    width_bytes: u32,
+    height_rows: u32,
+    dst_gob: *mut u8,
+    dst_bytes: usize,
+) -> i32 {
+    if src_linear.is_null() || dst_gob.is_null() || width_bytes == 0 || height_rows == 0 {
+        return NNV_ERR_INVALID_ARG;
+    }
+    let pitch = src_row_pitch as usize;
+    let wb = width_bytes as usize;
+    let hr = height_rows as usize;
+    if pitch < wb {
+        return NNV_ERR_INVALID_ARG;
+    }
+    let need = tex::gob_level_size_bytes(width_bytes, height_rows, 1) as usize;
+    if dst_bytes < need {
+        return NNV_ERR_INVALID_ARG;
+    }
+    let src_len = (hr - 1) * pitch + wb;
+    let src_slice = unsafe { core::slice::from_raw_parts(src_linear, src_len) };
+    let dst_slice = unsafe { core::slice::from_raw_parts_mut(dst_gob, need) };
+    tex::pack_gob_turing_2d(src_slice, pitch, wb, hr, dst_slice);
+    NNV_OK
 }
 
 #[unsafe(no_mangle)]

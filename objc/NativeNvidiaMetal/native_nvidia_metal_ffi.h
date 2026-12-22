@@ -233,6 +233,24 @@ typedef struct NnvVertexAttribDesc {
     uint32_t packed_format;
 } NnvVertexAttribDesc;
 
+typedef struct NnvColorTargetDesc {
+    uint64_t va;
+    uint32_t pitch_bytes;
+    uint32_t width;
+    uint32_t height;
+    uint32_t hw_fmt;
+    uint32_t write_mask;
+    int32_t do_clear;
+    float clear_rgba[4];
+    int32_t blend_enable;
+    uint32_t blend_color_op;
+    uint32_t blend_src_rgb;
+    uint32_t blend_dst_rgb;
+    uint32_t blend_alpha_op;
+    uint32_t blend_src_a;
+    uint32_t blend_dst_a;
+} NnvColorTargetDesc;
+
 typedef struct NnvDraw3dParams {
     uint32_t class_3d;
     uint32_t hw_fmt;
@@ -290,6 +308,16 @@ typedef struct NnvDraw3dParams {
     uint32_t instance_count;
     int32_t base_vertex;
     uint32_t base_instance;
+    uint32_t rt_count;
+    uint32_t cull_mode;
+    uint32_t front_face_ccw;
+    uint32_t reserved_mrt;
+    float blend_const[4];
+    NnvColorTargetDesc rts[8];
+    uint64_t tic_pool_va;
+    uint64_t tsc_pool_va;
+    uint32_t tic_max_index;
+    uint32_t tsc_max_index;
 } NnvDraw3dParams;
 
 int32_t nnv_ffi_encode_3d_draw_ex_and_sem64(
@@ -344,6 +372,30 @@ int32_t nnv_ffi_encode_ce_obj_fill_and_sem64(
     uint64_t sem_va,
     uint64_t sem_value,
     uint32_t *out_word_count);
+int32_t nnv_ffi_patch_and_encode_compute_qmd3_ex(
+    uint32_t *qmd_words_inout,
+    uint64_t prog_va,
+    uint32_t grid_x,
+    uint32_t grid_y,
+    uint32_t grid_z,
+    uint64_t cb0_va,
+    uint32_t cb0_size_bytes,
+    uint64_t qmd_va,
+    uint32_t class_compute,
+    uint32_t class_3d,
+    uint64_t slm_va,
+    uint64_t slm_total_bytes,
+    uint32_t slm_bytes_per_warp,
+    uint32_t slm_bytes_per_tpc,
+    uint64_t tic_pool_va,
+    uint32_t tic_max_index,
+    uint64_t tsc_pool_va,
+    uint32_t tsc_max_index,
+    uint64_t sem_va,
+    uint64_t sem_value,
+    uint32_t *out_words,
+    size_t max_words,
+    uint32_t *out_word_count);
 int32_t nnv_ffi_patch_and_encode_compute_qmd3(
     uint32_t *qmd_words_inout,
     uint64_t prog_va,
@@ -356,11 +408,81 @@ int32_t nnv_ffi_patch_and_encode_compute_qmd3(
     uint32_t class_compute,
     uint64_t slm_va,
     uint32_t slm_bytes_per_tpc,
+    uint64_t tic_pool_va,
+    uint32_t tic_max_index,
+    uint64_t tsc_pool_va,
+    uint32_t tsc_max_index,
     uint64_t sem_va,
     uint64_t sem_value,
     uint32_t *out_words,
     size_t max_words,
     uint32_t *out_word_count);
+
+#define NNV_TEX_KIND_1D_BUFFER   0U
+#define NNV_TEX_KIND_2D_PITCH    1U
+#define NNV_TEX_KIND_BLOCKLINEAR 2U
+
+#define NNV_NV_TEX_TYPE_ONE_D          0U
+#define NNV_NV_TEX_TYPE_TWO_D          1U
+#define NNV_NV_TEX_TYPE_THREE_D        2U
+#define NNV_NV_TEX_TYPE_CUBEMAP        3U
+#define NNV_NV_TEX_TYPE_ONE_D_ARRAY    4U
+#define NNV_NV_TEX_TYPE_TWO_D_ARRAY    5U
+#define NNV_NV_TEX_TYPE_ONE_D_BUFFER   6U
+#define NNV_NV_TEX_TYPE_TWO_D_NO_MIP   7U
+#define NNV_NV_TEX_TYPE_CUBEMAP_ARRAY  8U
+
+#define NNV_MEM_FLAG_PTE_KIND_SHIFT 8U
+#define NNV_MEM_FLAG_PTE_KIND(k)    (((uint32_t)(k) & 0xFFU) << NNV_MEM_FLAG_PTE_KIND_SHIFT)
+#define NNV_PTE_KIND_GENERIC_MEMORY 0x06U
+
+typedef struct NnvTscParams {
+    uint32_t addr_u;
+    uint32_t addr_v;
+    uint32_t addr_w;
+    uint32_t min_filter;
+    uint32_t mag_filter;
+    uint32_t mip_filter;
+    uint32_t max_anisotropy;
+    uint32_t normalized_coords;
+    uint32_t compare_enable;
+    uint32_t compare_func;
+    uint32_t border_color;
+    uint32_t reserved;
+    float    lod_min_clamp;
+    float    lod_max_clamp;
+} NnvTscParams;
+
+typedef struct NnvTicParams {
+    uint32_t class_3d;
+    uint32_t mtl_pixel_format;
+    uint32_t tex_kind;
+    uint32_t nv_tex_type;
+    uint64_t gpu_va;
+    uint32_t pitch_bytes;
+    uint32_t width;
+    uint32_t height;
+    uint32_t depth_or_layers;
+    uint32_t base_mip;
+    uint32_t num_mips;
+    uint32_t total_image_mips;
+    uint32_t swizzle12;
+    uint32_t sample_count;
+    uint32_t gob_h_log2;
+    uint32_t gob_d_log2;
+} NnvTicParams;
+
+int32_t nnv_ffi_encode_tsc(const NnvTscParams *params, uint32_t *out_words8);
+int32_t nnv_ffi_encode_null_tic(uint32_t class_3d, uint64_t zero_page_va, uint32_t *out_words8);
+int32_t nnv_ffi_encode_tic(const NnvTicParams *params, uint32_t *out_words8);
+uint64_t nnv_ffi_gob_level_size_bytes(uint32_t width_bytes, uint32_t height_rows, uint32_t depth_slices);
+int32_t nnv_ffi_pack_gob_turing_2d(
+    const uint8_t *src_linear,
+    uint32_t src_row_pitch,
+    uint32_t width_bytes,
+    uint32_t height_rows,
+    uint8_t *dst_gob,
+    size_t dst_bytes);
 
 int32_t nnv_ffi_present_bgra8(
     NnvDeviceHandle *dev,

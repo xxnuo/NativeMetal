@@ -16,16 +16,21 @@ extern "C" {
 #define NM_NAK_CACHE_MAGIC          UINT32_C(0x4B4E4D4E) /* "NMNK" LE */
 #define NM_NAK_MAX_SPH_DWORDS       UINT32_C(32)
 #define NM_NAK_MAX_QMD_DWORDS       UINT32_C(96)
-#define NM_NAK_CB0_MAX_BUF_SLOTS        UINT32_C(32)
-#define NM_NAK_CB0_NUM_WG_OFFSET        UINT32_C(512)  /* vec3<u32> num_workgroups (dword 128..130) */
-#define NM_NAK_CB0_TEX_OFFSET           UINT32_C(528)  /* 128 x 16B texture descriptors (dword 132..643) */
-#define NM_NAK_CB0_MAX_TEX_SLOTS        UINT32_C(128)
-#define NM_NAK_CB0_FB_FETCH_OFFSET      UINT32_C(2576) /* 8 x 16B [[color(0..7)]] FB-fetch descriptors (dword 644..675) */
-#define NM_NAK_CB0_MAX_FB_FETCH_SLOTS   UINT32_C(8)
-#define NM_NAK_CB0_WG_SIZE_OFFSET       UINT32_C(2704) /* vec3<u32> workgroup_size (dword 676..678) */
-#define NM_NAK_CB0_SAMPLER_OFFSET       UINT32_C(2720) /* 16 x u32 sampler flags (dword 680..695, bit31=valid) */
-#define NM_NAK_CB0_IMAGEBLOCK_OFFSET    UINT32_C(2784) /* vec3<u32> [width, height, dyn_shared_base] (dword 696..698) */
-#define NM_NAK_CB0_ROOT_SIZE_BYTES      UINT32_C(4096)
+#define NM_NAK_CB0_MAX_BUF_SLOTS            UINT32_C(32)
+#define NM_NAK_CB0_NUM_WG_OFFSET            UINT32_C(512)  /* vec3<u32> num_workgroups (dword 128..131) */
+#define NM_NAK_CB0_TEX_OFFSET               UINT32_C(528)  /* 128 x u32 TIC indices (dword 132..259) */
+#define NM_NAK_CB0_MAX_TEX_SLOTS            UINT32_C(128)
+#define NM_NAK_CB0_FB_FETCH_OFFSET          UINT32_C(1040) /* 8 x u32 [[color(0..7)]] TIC indices (dword 260..267) */
+#define NM_NAK_CB0_MAX_FB_FETCH_SLOTS       UINT32_C(8)
+#define NM_NAK_CB0_SAMPLER_OFFSET           UINT32_C(1072) /* 16 x u32 runtime TSC (idx<<20) (dword 268..283) */
+#define NM_NAK_CB0_INLINE_SAMPLER_OFFSET    UINT32_C(1136) /* 32 x u32 inline TSC (idx<<20) (dword 284..315) */
+#define NM_NAK_CB0_MAX_INLINE_SAMPLER_SLOTS UINT32_C(32)
+#define NM_NAK_CB0_WG_SIZE_OFFSET           UINT32_C(1264) /* vec3<u32> workgroup_size (dword 316..319) */
+#define NM_NAK_CB0_IMAGEBLOCK_OFFSET        UINT32_C(1280) /* vec3<u32> [width, height, dyn_shared_base] (dword 320..323) */
+#define NM_NAK_CB0_UAV_OFFSET               UINT32_C(1296) /* 128 x 16B writable pitch UAV descriptors (dword 324..835) */
+#define NM_NAK_CB0_UAV_EXT_OFFSET           UINT32_C(3344) /* 128 x u32 writable UAV slice_pitch_bytes (dword 836..963) */
+#define NM_NAK_CB0_SAMPLE_LOC_OFFSET        UINT32_C(3904) /* NAK sample locations/masks/printf (3904..4095) */
+#define NM_NAK_CB0_ROOT_SIZE_BYTES          UINT32_C(4096)
 #define NM_NAK_MAX_VARYING_LINKS    UINT32_C(32)
 
 typedef struct NmNakVaryingLink {
@@ -113,6 +118,15 @@ NmAirStatus nm_nak_metallib_list_function_constants(const uint8_t *metallib_byte
                                                     NmAirFuncConstInfo **out_fcs,
                                                     uint32_t *out_count);
 void        nm_nak_metallib_free_function_constants(NmAirFuncConstInfo *fcs);
+
+NmAirStatus nm_nak_metallib_inspect_argument_buffer(const uint8_t *metallib_bytes,
+                                                    size_t metallib_size,
+                                                    const char *function_name,
+                                                    uint32_t buffer_index,
+                                                    const NmAirFuncConstValue *func_constants,
+                                                    uint32_t func_constant_count,
+                                                    NmAirInspectedArgBuf *out_argbuf);
+void        nm_nak_free_inspected_argument_buffer(NmAirInspectedArgBuf *argbuf);
 
 NmAirStatus nm_nak_compile(NmNakCompiler *compiler,
                            const NmAirCompileRequest *req,

@@ -3046,6 +3046,7 @@ private:
 
     bool can_materialize_buffer_va(const PointerRef &p) const {
         if (p.kind == PtrKind::GlobalAddr) return true;
+        if (!opts_.bindless) return false;
         if (entry_.stage == AirStage::Compute &&
             (p.kind == PtrKind::DeviceBuffer || p.kind == PtrKind::ConstantBuffer ||
              p.kind == PtrKind::ArgumentBuffer) &&
@@ -7088,7 +7089,8 @@ private:
                 op = nir_texop_texture_samples;
             }
             const bool has_lod = (op == nir_texop_txs);
-            const unsigned nsrcs = (opts_.bindless ? 1u : 0u) + (has_lod ? 1u : 0u);
+            const bool has_tex_handle = opts_.bindless || (tex_ptr.kind == PtrKind::GlobalAddr);
+            const unsigned nsrcs = (has_tex_handle ? 1u : 0u) + (has_lod ? 1u : 0u);
             nir_tex_instr *tex = nir_tex_instr_create(b_.shader, nsrcs);
             tex->op = op;
             tex->sampler_dim = (opts_.single_sample && dim == GLSL_SAMPLER_DIM_MS)
@@ -7108,6 +7110,8 @@ private:
             unsigned si = 0;
             if (opts_.bindless) {
                 tex->src[si++] = nir_tex_src_for_ssa(nir_tex_src_texture_handle, make_tex_bindless_handle(tex_ptr));
+            } else if (tex_ptr.kind == PtrKind::GlobalAddr) {
+                tex->src[si++] = nir_tex_src_for_ssa(nir_tex_src_texture_handle, make_clamped_tier2_slot(tex_ptr, kTier2MaxTexSlots));
             } else {
                 tex->texture_index = tex_ptr.metal_index;
             }
@@ -7178,6 +7182,8 @@ private:
             std::vector<nir_tex_src> srcs;
             if (opts_.bindless) {
                 srcs.push_back(nir_tex_src_for_ssa(nir_tex_src_texture_handle, make_tex_bindless_handle(rtex_ptr)));
+            } else if (rtex_ptr.kind == PtrKind::GlobalAddr) {
+                srcs.push_back(nir_tex_src_for_ssa(nir_tex_src_texture_handle, make_clamped_tier2_slot(rtex_ptr, kTier2MaxTexSlots)));
             }
             srcs.push_back(nir_tex_src_for_ssa(nir_tex_src_coord, resize_vec(coord, ccomps)));
             const bool lower_ms_to_1x = (is_ms && opts_.single_sample);
@@ -7196,7 +7202,7 @@ private:
             tex->is_shadow = false;
             tex->coord_components = static_cast<uint8_t>(ccomps);
             tex->dest_type = dest_alu;
-            if (!opts_.bindless) tex->texture_index = rtex_ptr.metal_index;
+            if (!opts_.bindless && rtex_ptr.kind != PtrKind::GlobalAddr) tex->texture_index = rtex_ptr.metal_index;
             for (size_t i = 0; i < srcs.size(); ++i) tex->src[i] = srcs[i];
             const uint32_t tex_comps = nir_tex_instr_dest_size(tex);
             nir_def_init(&tex->instr, &tex->def, tex_comps, dbs);
@@ -7380,6 +7386,13 @@ private:
                 if (opts_.bindless) {
                     srcs.push_back(nir_tex_src_for_ssa(nir_tex_src_texture_handle, make_tex_bindless_handle(stex_ptr)));
                     srcs.push_back(nir_tex_src_for_ssa(nir_tex_src_sampler_handle, make_sampler_bindless_handle(smp_ptr)));
+                } else {
+                    if (stex_ptr.kind == PtrKind::GlobalAddr) {
+                        srcs.push_back(nir_tex_src_for_ssa(nir_tex_src_texture_handle, make_clamped_tier2_slot(stex_ptr, kTier2MaxTexSlots)));
+                    }
+                    if (smp_ptr.kind == PtrKind::GlobalAddr) {
+                        srcs.push_back(nir_tex_src_for_ssa(nir_tex_src_sampler_handle, nir_ishl_imm(&b_, make_clamped_tier2_slot(smp_ptr, kTier2MaxSmpSlots), 20)));
+                    }
                 }
                 srcs.push_back(nir_tex_src_for_ssa(nir_tex_src_coord, resize_vec(coord, ccomps)));
                 if (cmp_val) srcs.push_back(nir_tex_src_for_ssa(nir_tex_src_comparator, cmp_val));
@@ -7401,10 +7414,14 @@ private:
                 tex->coord_components = static_cast<uint8_t>(ccomps);
                 tex->dest_type = dest_alu;
                 if (!opts_.bindless) {
-                    tex->texture_index = stex_ptr.metal_index;
-                    tex->sampler_index = (smp_ptr.kind == PtrKind::InlineSampler)
-                                             ? (16u + smp_ptr.metal_index)
-                                             : smp_ptr.metal_index;
+                    if (stex_ptr.kind != PtrKind::GlobalAddr) {
+                        tex->texture_index = stex_ptr.metal_index;
+                    }
+                    if (smp_ptr.kind != PtrKind::GlobalAddr) {
+                        tex->sampler_index = (smp_ptr.kind == PtrKind::InlineSampler)
+                                                 ? (16u + smp_ptr.metal_index)
+                                                 : smp_ptr.metal_index;
+                    }
                 }
                 for (size_t i = 0; i < srcs.size(); ++i) tex->src[i] = srcs[i];
                 const uint32_t tex_comps = nir_tex_instr_dest_size(tex);

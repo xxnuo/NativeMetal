@@ -458,8 +458,14 @@ pub mod compute {
     pub const SEND_SIGNALING_PCAS2_B: u32 = 0x02c0;
     pub const SET_SHADER_LOCAL_MEMORY_NON_THROTTLED_A: u32 = 0x02e4;
     pub const SET_SPA_VERSION: u32 = 0x0310;
+    pub const INVALIDATE_SHADER_CACHES: u32 = 0x021c;
     pub const SET_SHADER_LOCAL_MEMORY_A: u32 = 0x0790;
     pub const SET_SHADER_LOCAL_MEMORY_WINDOW_A: u32 = 0x07b0;
+    pub const INVALIDATE_TEXTURE_HEADER_CACHE_NO_WFI: u32 = 0x0244;
+    pub const INVALIDATE_TEXTURE_DATA_CACHE_NO_WFI: u32 = 0x1288;
+    pub const INVALIDATE_SAMPLER_CACHE_NO_WFI: u32 = 0x1424;
+    pub const SET_TEX_SAMPLER_POOL_A: u32 = 0x155c;
+    pub const SET_TEX_HEADER_POOL_A: u32 = 0x1574;
     pub const INVALIDATE_SHADER_CACHES_NO_WFI: u32 = 0x1698;
     // Ampere NVC7C0 (`clc7c0.h`) report semaphore block (`0x0158..0x0168`).
     pub const SET_REPORT_SEMAPHORE_PAYLOAD_LOWER: u32 = 0x0158;
@@ -561,6 +567,30 @@ pub mod compute {
         pb.mthd1(SUBCH_COMPUTE, WAIT_FOR_IDLE, 0);
     }
 
+    pub fn bind_tex_pools(
+        pb: &mut PushBuf,
+        tic_pool_va: u64,
+        max_tic_idx: u32,
+        tsc_pool_va: u64,
+        max_tsc_idx: u32,
+    ) {
+        assert_eq!(tic_pool_va & 0xFFF, 0, "TIC pool VA must be 4K aligned");
+        assert_eq!(tsc_pool_va & 0xFFF, 0, "TSC pool VA must be 4K aligned");
+        pb.inc(
+            SUBCH_COMPUTE,
+            SET_TEX_HEADER_POOL_A,
+            &[(tic_pool_va >> 32) as u32, tic_pool_va as u32, max_tic_idx],
+        );
+        pb.mthd1(SUBCH_COMPUTE, INVALIDATE_TEXTURE_HEADER_CACHE_NO_WFI, 0);
+        pb.mthd1(SUBCH_COMPUTE, INVALIDATE_TEXTURE_DATA_CACHE_NO_WFI, 0);
+        pb.inc(
+            SUBCH_COMPUTE,
+            SET_TEX_SAMPLER_POOL_A,
+            &[(tsc_pool_va >> 32) as u32, tsc_pool_va as u32, max_tsc_idx],
+        );
+        pb.mthd1(SUBCH_COMPUTE, INVALIDATE_SAMPLER_CACHE_NO_WFI, 0);
+    }
+
     pub fn semaphore_release_32(pb: &mut PushBuf, sem_va: u64, value: u32) {
         // NVC7C0_REPORT_SEMAPHORE_EXECUTE: OPERATION=RELEASE(0), AWAKEN=0 (asserting AWAKEN
         // raises GR_INTR=0x2 and stalls GR0 FE on GA10B), STRUCTURE_SIZE=ONE_WORD(1<<3).
@@ -576,6 +606,7 @@ pub mod compute {
 pub mod g3d {
     use super::*;
     pub const SET_SPA_VERSION: u32 = 0x0310;
+    pub const INVALIDATE_SHADER_CACHES: u32 = 0x021c;
     pub const SET_SHADER_LOCAL_MEMORY_A: u32 = 0x0790;
     pub const SET_COLOR_TARGET_A_BASE: u32 = 0x0800;
     pub const SET_VIEWPORT_SCALE_X_BASE: u32 = 0x0a00;
@@ -588,8 +619,24 @@ pub mod g3d {
     pub const SET_SURFACE_CLIP_VERTICAL: u32 = 0x0ff8;
     pub const SET_VERTEX_ATTRIBUTE_A_BASE: u32 = 0x1160;
     pub const SET_CT_SELECT: u32 = 0x121c;
+    pub const SET_SAMPLER_BINDING: u32 = 0x1234;
+    pub const INVALIDATE_TEXTURE_DATA_CACHE_NO_WFI: u32 = 0x1288;
     pub const SET_DEPTH_TEST: u32 = 0x12cc;
     pub const SET_ALPHA_TEST: u32 = 0x12ec;
+    pub const INVALIDATE_SAMPLER_CACHE_NO_WFI: u32 = 0x1424;
+    pub const INVALIDATE_TEXTURE_HEADER_CACHE_NO_WFI: u32 = 0x1428;
+    pub const SET_TEX_SAMPLER_POOL_A: u32 = 0x155c;
+    pub const SET_TEX_HEADER_POOL_A: u32 = 0x1574;
+    pub const SET_BLEND_CONST_RED: u32 = 0x131c;
+    pub const SET_BLEND_STATE_PER_TARGET: u32 = 0x12e4;
+    pub const SET_BLEND_PER_TARGET_BASE: u32 = 0x1e00;
+    pub const OGL_SET_CULL: u32 = 0x1918;
+    pub const OGL_SET_FRONT_FACE: u32 = 0x191c;
+    pub const OGL_SET_CULL_FACE: u32 = 0x1920;
+    pub const FRONT_FACE_CW: u32 = 0x0900;
+    pub const FRONT_FACE_CCW: u32 = 0x0901;
+    pub const CULL_FACE_FRONT: u32 = 0x0404;
+    pub const CULL_FACE_BACK: u32 = 0x0405;
     pub const SET_STENCIL_TEST: u32 = 0x1380;
     pub const SET_SHADER_EXCEPTIONS: u32 = 0x1528;
     pub const SET_ANTI_ALIAS_ENABLE: u32 = 0x1534;
@@ -620,7 +667,14 @@ pub mod g3d {
     pub const BIND_GROUP_VS: u32 = 0;
     pub const BIND_GROUP_FS: u32 = 4;
 
+    pub const SET_DA_PRIMITIVE_RESTART_VERTEX_ARRAY: u32 = 0x0de8;
+    pub const SET_SINGLE_CT_WRITE_CONTROL: u32 = 0x0f90;
+    pub const SET_DA_PRIMITIVE_RESTART: u32 = 0x1644;
+    pub const SET_DA_PRIMITIVE_RESTART_INDEX: u32 = 0x1648;
+
+    pub const BEGIN_OP_LINE_STRIP: u32 = 3;
     pub const BEGIN_OP_TRIANGLES: u32 = 4;
+    pub const BEGIN_OP_TRIANGLE_STRIP: u32 = 5;
     pub const DRAW_VERTEX_ARRAY_BEGIN_END_A: u32 = 0x0270;
     pub const SET_INSTANCE_COUNT: u32 = 0x0220;
 
@@ -633,6 +687,135 @@ pub mod g3d {
         hw_fmt: u32,
     ) {
         set_color_target_pitch_wh(pb, rt_idx, va, pitch_bytes, pitch_bytes / 4, height, hw_fmt);
+    }
+
+    pub fn invalidate_shader_caches_wfi(pb: &mut PushBuf) {
+        // NVC797_INVALIDATE_SHADER_CACHES: INSTRUCTION(0) | FLUSH_DATA(2) | DATA(4) | CONSTANT(12)
+        pb.mthd1(SUBCH_3D, INVALIDATE_SHADER_CACHES, (1 << 0) | (1 << 2) | (1 << 4) | (1 << 12));
+    }
+
+    pub fn set_color_target_slot(
+        pb: &mut PushBuf,
+        rt_idx: u32,
+        va: u64,
+        pitch_bytes: u32,
+        height: u32,
+        hw_fmt: u32,
+    ) {
+        let base = SET_COLOR_TARGET_A_BASE + rt_idx * 64;
+        if va == 0 || hw_fmt == 0 {
+            pb.mthd1(SUBCH_3D, base + 0x10, 0); // DISABLED
+            pb.mthd1(SUBCH_3D, SET_CT_WRITE_BASE + rt_idx * 4, 0);
+            return;
+        }
+        pb.inc(
+            SUBCH_3D,
+            base,
+            &[
+                (va >> 32) as u32,
+                va as u32,
+                pitch_bytes,
+                height,
+                hw_fmt,
+                1 << 12, // MEMORY_LAYOUT_PITCH
+                1,       // THIRD_DIMENSION
+                0,       // ARRAY_PITCH
+                0,       // SET_COLOR_TARGET_LAYER (0x0820)
+            ],
+        );
+        pb.mthd1(SUBCH_3D, 0x19e0 + rt_idx * 4, 0); // SET_COLOR_COMPRESSION = ENABLE_FALSE
+    }
+
+    pub fn set_ct_select_identity(pb: &mut PushBuf, target_count: u32) {
+        let cnt = target_count.clamp(1, 8);
+        let sel = cnt
+            | (0 << 4)
+            | (1 << 7)
+            | (2 << 10)
+            | (3 << 13)
+            | (4 << 16)
+            | (5 << 19)
+            | (6 << 22)
+            | (7 << 25);
+        pb.mthd1(SUBCH_3D, SET_CT_SELECT, sel);
+    }
+
+    pub fn set_blend_per_target_enable(pb: &mut PushBuf, enabled: bool) {
+        pb.mthd1(SUBCH_3D, SET_BLEND_STATE_PER_TARGET, if enabled { 1 } else { 0 });
+    }
+
+    pub fn set_blend_equations_rt(
+        pb: &mut PushBuf,
+        rt_idx: u32,
+        color_op: u32,
+        src_rgb: u32,
+        dst_rgb: u32,
+        alpha_op: u32,
+        src_a: u32,
+        dst_a: u32,
+    ) {
+        // NVC797_SET_BLEND_PER_TARGET_SEPARATE_FOR_ALPHA(j)..ALPHA_DEST_COEFF(j): 7 consecutive dwords at 0x1e00 + j*32.
+        pb.inc(
+            SUBCH_3D,
+            SET_BLEND_PER_TARGET_BASE + rt_idx * 32,
+            &[1, color_op, src_rgb, dst_rgb, alpha_op, src_a, dst_a],
+        );
+    }
+
+    pub fn set_blend_const(pb: &mut PushBuf, rgba: [f32; 4]) {
+        pb.inc(
+            SUBCH_3D,
+            SET_BLEND_CONST_RED,
+            &[
+                rgba[0].to_bits(),
+                rgba[1].to_bits(),
+                rgba[2].to_bits(),
+                rgba[3].to_bits(),
+            ],
+        );
+    }
+
+    pub fn set_cull_and_winding(pb: &mut PushBuf, cull_mode: u32, front_face_ccw: bool) {
+        // Metal uses Y-up NDC with scale_y < 0 on UPPER_LEFT window origin, which flips signed
+        // window-space area relative to Vulkan (nvk_cmd_draw.c:2853).
+        let hw_ff = if front_face_ccw { FRONT_FACE_CW } else { FRONT_FACE_CCW };
+        pb.mthd1(SUBCH_3D, OGL_SET_FRONT_FACE, hw_ff);
+        match cull_mode {
+            1 => {
+                pb.mthd1(SUBCH_3D, OGL_SET_CULL, 1);
+                pb.mthd1(SUBCH_3D, OGL_SET_CULL_FACE, CULL_FACE_FRONT);
+            }
+            2 => {
+                pb.mthd1(SUBCH_3D, OGL_SET_CULL, 1);
+                pb.mthd1(SUBCH_3D, OGL_SET_CULL_FACE, CULL_FACE_BACK);
+            }
+            _ => {
+                pb.mthd1(SUBCH_3D, OGL_SET_CULL, 0);
+            }
+        }
+    }
+
+    pub fn clear_color_target_rt(pb: &mut PushBuf, rt_idx: u32, width: u32, height: u32, rgba: [f32; 4]) {
+        pb.mthd1(SUBCH_3D, 0x194c, 0); // SET_WINDOW_CLIP_ENABLE = FALSE
+        pb.mthd1(SUBCH_3D, 0x1944, 1); // SET_RENDER_ENABLE_OVERRIDE = MODE_ALWAYS_RENDER
+        pb.mthd1(SUBCH_3D, 0x10f8, 1 << 4); // SET_CLEAR_SURFACE_CONTROL = USE_CLEAR_RECT_TRUE
+        pb.inc(SUBCH_3D, 0x0d6c, &[width << 16, height << 16]); // SET_CLEAR_RECT_HORIZONTAL/VERTICAL
+        pb.inc(
+            SUBCH_3D,
+            SET_COLOR_CLEAR_VALUE_BASE,
+            &[
+                rgba[0].to_bits(),
+                rgba[1].to_bits(),
+                rgba[2].to_bits(),
+                rgba[3].to_bits(),
+            ],
+        );
+        pb.mthd1(
+            SUBCH_3D,
+            CLEAR_SURFACE,
+            (1 << 2) | (1 << 3) | (1 << 4) | (1 << 5) | ((rt_idx & 0xF) << 6),
+        );
+        pb.mthd1(SUBCH_3D, 0x1944, 0); // SET_RENDER_ENABLE_OVERRIDE = MODE_USE_RENDER_ENABLE
     }
 
     pub fn set_color_target_pitch_wh(
@@ -699,6 +882,7 @@ pub mod g3d {
     }
 
     pub fn init_minimal_state(pb: &mut PushBuf, spa_major: u32, spa_minor: u32) {
+        g3d::invalidate_shader_caches_wfi(pb);
         pb.mthd1(SUBCH_3D, SET_SPA_VERSION, (spa_major << 8) | spa_minor);
         // Never emit SW/firmware method 0x1528 (SET_SHADER_EXCEPTIONS): GA10B raises GR_INTR=0x10 and halts FE.
         pb.mthd1(SUBCH_3D, 0x0360, 0x2016_4010); // SET_SUBTILING_PERF_KNOB_A
@@ -725,7 +909,8 @@ pub mod g3d {
         pb.mthd1(SUBCH_3D, 0x02cc, 0x2); // SET_VARIABLE_PIXEL_RATE_SHADING_TABLE_SELECT = FROM_CONSTANT
         pb.mthd1(SUBCH_3D, 0x1450, 0x8 | (96 << 16)); // SET_PS_WARP_WATERMARKS
         pb.mthd1(SUBCH_3D, 0x1454, 0x80 | (0x1000 << 16)); // SET_PS_REGISTER_WATERMARKS
-        pb.mthd1(SUBCH_3D, 0x0f90, 1); // SET_SINGLE_CT_WRITE_CONTROL = TRUE
+        pb.mthd1(SUBCH_3D, SET_SINGLE_CT_WRITE_CONTROL, 0); // FALSE: independent SET_CT_WRITE(0..7)
+        pb.mthd1(SUBCH_3D, SET_DA_PRIMITIVE_RESTART_VERTEX_ARRAY, 0);
         pb.mthd1(SUBCH_3D, 0x135c, 0); // SET_SINGLE_ROP_CONTROL = FALSE
         pb.mthd1(SUBCH_3D, 0x12d4, 0x1d01); // SET_SHADE_MODE = OGL_SMOOTH
         pb.mthd1(SUBCH_3D, 0x13a8, 0); // SET_PS_SATURATE = FALSE
@@ -762,7 +947,7 @@ pub mod g3d {
         for stream in 0u32..32u32 {
             pb.mthd1(SUBCH_3D, SET_VERTEX_STREAM_A_FORMAT_BASE + stream * 16, 0);
         }
-        pb.mthd1(SUBCH_3D, 0x1644, 0); // SET_DA_PRIMITIVE_RESTART = FALSE
+        pb.mthd1(SUBCH_3D, SET_DA_PRIMITIVE_RESTART, 0); // SET_DA_PRIMITIVE_RESTART = FALSE
         pb.mthd1(SUBCH_3D, 0x1118, 0); // SET_VERTEX_ID_BASE = 0
         pb.mthd1(SUBCH_3D, 0x1434, 0); // SET_GLOBAL_BASE_VERTEX_INDEX = 0
         pb.mthd1(SUBCH_3D, 0x133c, 1); // SET_BLEND_SEPARATE_FOR_ALPHA = TRUE
@@ -784,10 +969,35 @@ pub mod g3d {
         pb.mthd1(SUBCH_3D, 0x12dc, 0x10);
         pb.mthd1(SUBCH_3D, 0x164c, 1 << 12); // SET_DA_OUTPUT = VERTEX_ID_USES_ARRAY_START_TRUE
         pb.mthd1(SUBCH_3D, 0x1438, 0); // SET_GLOBAL_BASE_INSTANCE_INDEX = 0
+        pb.mthd1(SUBCH_3D, SET_SAMPLER_BINDING, 0); // V_INDEPENDENTLY
         for i in 0u32..16u32 {
             pb.mthd1(SUBCH_3D, 0x2a00 + i * 16, 0); // SET_VARIABLE_PIXEL_RATE_SHADING_CONTROL(i) = FALSE
         }
         pb.mthd1(SUBCH_3D, INVALIDATE_SHADER_CACHES_NO_WFI, (1 << 0) | (1 << 4) | (1 << 12));
+    }
+
+    pub fn bind_tex_pools(
+        pb: &mut PushBuf,
+        tic_pool_va: u64,
+        max_tic_idx: u32,
+        tsc_pool_va: u64,
+        max_tsc_idx: u32,
+    ) {
+        assert_eq!(tic_pool_va & 0xFFF, 0, "TIC pool VA must be 4K aligned");
+        assert_eq!(tsc_pool_va & 0xFFF, 0, "TSC pool VA must be 4K aligned");
+        pb.inc(
+            SUBCH_3D,
+            SET_TEX_HEADER_POOL_A,
+            &[(tic_pool_va >> 32) as u32, tic_pool_va as u32, max_tic_idx],
+        );
+        pb.mthd1(SUBCH_3D, INVALIDATE_TEXTURE_HEADER_CACHE_NO_WFI, 0);
+        pb.inc(
+            SUBCH_3D,
+            SET_TEX_SAMPLER_POOL_A,
+            &[(tsc_pool_va >> 32) as u32, tsc_pool_va as u32, max_tsc_idx],
+        );
+        pb.mthd1(SUBCH_3D, INVALIDATE_SAMPLER_CACHE_NO_WFI, 0);
+        pb.mthd1(SUBCH_3D, INVALIDATE_TEXTURE_DATA_CACHE_NO_WFI, 0);
     }
 
     pub fn set_shader_local_memory(pb: &mut PushBuf, slm_va: u64, slm_total_bytes: u64, slm_bytes_per_warp: u32) {
@@ -905,6 +1115,10 @@ pub mod g3d {
         set_vertex_attrib(pb, attr_idx, val);
     }
 
+    pub fn set_single_ct_write_control(pb: &mut PushBuf, enabled: bool) {
+        pb.mthd1(SUBCH_3D, SET_SINGLE_CT_WRITE_CONTROL, if enabled { 1 } else { 0 });
+    }
+
     pub fn draw_arrays_instanced(
         pb: &mut PushBuf,
         topology: u32,
@@ -917,6 +1131,7 @@ pub mod g3d {
         pb.mthd1(SUBCH_3D, 0x1118, 0); // SET_VERTEX_ID_BASE = 0 (SET_DA_OUTPUT adds first_vertex)
         pb.mthd1(SUBCH_3D, 0x1438, base_instance); // SET_GLOBAL_BASE_INSTANCE_INDEX
         pb.mthd1(SUBCH_3D, SET_INSTANCE_COUNT, instance_count.max(1));
+        pb.mthd1(SUBCH_3D, SET_DA_PRIMITIVE_RESTART, 0);
         pb.mthd1(SUBCH_3D, BEGIN, (topology & 0xFFFF) | (1u32 << 31)); // INSTANCE_ITERATE_ENABLE_TRUE
         pb.inc(SUBCH_3D, SET_VERTEX_ARRAY_START, &[first_vertex, vertex_count]);
         pb.mthd1(SUBCH_3D, END, 0);
@@ -1025,6 +1240,16 @@ pub mod g3d {
         pb.inc(SUBCH_3D, 0x0238, &[0, ib_size_bytes]);
         pb.mthd1(SUBCH_3D, 0x17d8, index_format);
         pb.mthd1(SUBCH_3D, SET_INSTANCE_COUNT, instance_count.max(1));
+        let restart_en = if (topology & 0xFFFF) == BEGIN_OP_LINE_STRIP
+            || (topology & 0xFFFF) == BEGIN_OP_TRIANGLE_STRIP
+        {
+            1u32
+        } else {
+            0u32
+        };
+        let restart_idx = if index_format == 1 { 0xFFFFu32 } else { 0xFFFF_FFFFu32 };
+        pb.mthd1(SUBCH_3D, SET_DA_PRIMITIVE_RESTART, restart_en);
+        pb.mthd1(SUBCH_3D, SET_DA_PRIMITIVE_RESTART_INDEX, restart_idx);
         pb.mthd1(SUBCH_3D, BEGIN, (topology & 0xFFFF) | (1u32 << 31)); // INSTANCE_ITERATE_ENABLE_TRUE
         pb.inc(SUBCH_3D, 0x17dc, &[first_index, index_count]);
         pb.mthd1(SUBCH_3D, END, 0);
@@ -1062,6 +1287,611 @@ pub mod g3d {
         assert_eq!(sem_va & 7, 0);
         semaphore_release_32(pb, sem_va + 4, (value >> 32) as u32);
         semaphore_release_32(pb, sem_va, value as u32);
+    }
+}
+
+/// Hardware TMU descriptor encoders (`TIC` & `TSC`) and `TuringColor2D` GOB packer.
+/// Bitfields match pinned Mesa `85fda3b36405` `clb097tex.h`, `clc097tex.h`, `clcb97tex.h`,
+/// `clb197tex.h`, `nil/descriptor.rs`, and `nil/copy.rs`.
+pub mod tex {
+    pub const HOPPER_A: u32 = 0xCB97;
+
+    pub const TEX_KIND_1D_BUFFER: u32 = 0;
+    pub const TEX_KIND_2D_PITCH: u32 = 1;
+    pub const TEX_KIND_BLOCKLINEAR: u32 = 2;
+
+    pub const NV_TEX_TYPE_ONE_D: u32 = 0;
+    pub const NV_TEX_TYPE_TWO_D: u32 = 1;
+    pub const NV_TEX_TYPE_THREE_D: u32 = 2;
+    pub const NV_TEX_TYPE_CUBEMAP: u32 = 3;
+    pub const NV_TEX_TYPE_ONE_D_ARRAY: u32 = 4;
+    pub const NV_TEX_TYPE_TWO_D_ARRAY: u32 = 5;
+    pub const NV_TEX_TYPE_ONE_D_BUFFER: u32 = 6;
+    pub const NV_TEX_TYPE_TWO_D_NO_MIPMAP: u32 = 7;
+    pub const NV_TEX_TYPE_CUBEMAP_ARRAY: u32 = 8;
+
+    // Shared NVB097/NVCB97 TEXHEAD_BL_COMPONENTS_SIZES_* codes.
+    const COMP_R32_G32_B32_A32: u32 = 0x01;
+    const COMP_R16_G16_B16_A16: u32 = 0x03;
+    const COMP_R32_G32: u32 = 0x04;
+    const COMP_R32_B24G8: u32 = 0x05;
+    const COMP_A8B8G8R8: u32 = 0x08;
+    const COMP_A2B10G10R10: u32 = 0x09;
+    const COMP_R16_G16: u32 = 0x0c;
+    const COMP_G8R24: u32 = 0x0d;
+    const COMP_R32: u32 = 0x0f;
+    const COMP_BC6H_SF16: u32 = 0x10;
+    const COMP_BC6H_UF16: u32 = 0x11;
+    const COMP_A4B4G4R4: u32 = 0x12;
+    const COMP_A5B5G5R1: u32 = 0x13;
+    const COMP_A1B5G5R5: u32 = 0x14;
+    const COMP_B5G6R5: u32 = 0x15;
+    const COMP_BC7U: u32 = 0x17;
+    const COMP_G8R8: u32 = 0x18;
+    const COMP_R16: u32 = 0x1b;
+    const COMP_R8: u32 = 0x1d;
+    const COMP_E5B9G9R9: u32 = 0x20;
+    const COMP_BF10GF11RF11: u32 = 0x21;
+    const COMP_DXT1: u32 = 0x24;
+    const COMP_DXT23: u32 = 0x25;
+    const COMP_DXT45: u32 = 0x26;
+    const COMP_DXN1: u32 = 0x27;
+    const COMP_DXN2: u32 = 0x28;
+    const COMP_S8Z24: u32 = 0x2b;
+    const COMP_ZF32: u32 = 0x2f;
+    const COMP_ZF32_X24S8: u32 = 0x30;
+    const COMP_Z16: u32 = 0x3a;
+
+    // Shared TEXHEAD source codes.
+    const SRC_ZERO: u32 = 0;
+    const SRC_R: u32 = 2;
+    const SRC_G: u32 = 3;
+    const SRC_B: u32 = 4;
+    const SRC_A: u32 = 5;
+    const SRC_ONE_INT: u32 = 6;
+    const SRC_ONE_FLOAT: u32 = 7;
+
+    // NVB097 per-component data types.
+    const B097_SNORM: u32 = 1;
+    const B097_UNORM: u32 = 2;
+    const B097_SINT: u32 = 3;
+    const B097_UINT: u32 = 4;
+    const B097_FLOAT: u32 = 7;
+
+    // NVCB97 unified V2 data types.
+    const CB97_UNORM: u32 = 0;
+    const CB97_SNORM: u32 = 1;
+    const CB97_FLOAT: u32 = 2;
+    const CB97_UINT: u32 = 6;
+    const CB97_SINT: u32 = 7;
+    const CB97_ZS: u32 = 8;
+    const CB97_ZFS: u32 = 10;
+
+    #[inline]
+    pub fn set_bits(words: &mut [u32; 8], lo: usize, hi_incl: usize, val: u64) {
+        let mut bit = lo;
+        let mut rem = val;
+        while bit <= hi_incl {
+            let w = bit / 32;
+            let b = bit % 32;
+            let take = (hi_incl - bit + 1).min(32 - b);
+            let mask = if take == 32 { u32::MAX } else { (1u32 << take) - 1 };
+            words[w] = (words[w] & !(mask << b)) | (((rem as u32) & mask) << b);
+            rem = if take == 32 { 0 } else { rem >> take };
+            bit += take;
+        }
+    }
+
+    #[inline]
+    pub fn get_bits(words: &[u32; 8], lo: usize, hi_incl: usize) -> u64 {
+        let mut bit = lo;
+        let mut out = 0u64;
+        let mut shift = 0usize;
+        while bit <= hi_incl {
+            let w = bit / 32;
+            let b = bit % 32;
+            let take = (hi_incl - bit + 1).min(32 - b);
+            let mask = if take == 32 { u32::MAX } else { (1u32 << take) - 1 };
+            out |= (((words[w] >> b) & mask) as u64) << shift;
+            shift += take;
+            bit += take;
+        }
+        out
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    pub struct TscParams {
+        pub addr_u: u32,
+        pub addr_v: u32,
+        pub addr_w: u32,
+        pub min_filter: u32,
+        pub mag_filter: u32,
+        pub mip_filter: u32,
+        pub max_anisotropy: u32,
+        pub normalized_coords: u32,
+        pub compare_enable: u32,
+        pub compare_func: u32,
+        pub border_color: u32,
+        pub lod_min_clamp: f32,
+        pub lod_max_clamp: f32,
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    pub struct TicParams {
+        pub class_3d: u32,
+        pub mtl_pixel_format: u32,
+        pub tex_kind: u32,
+        pub nv_tex_type: u32,
+        pub gpu_va: u64,
+        pub pitch_bytes: u32,
+        pub width: u32,
+        pub height: u32,
+        pub depth_or_layers: u32,
+        pub base_mip: u32,
+        pub num_mips: u32,
+        pub total_image_mips: u32,
+        pub swizzle12: u32,
+        pub sample_count: u32,
+        pub gob_h_log2: u32,
+        pub gob_d_log2: u32,
+    }
+
+    #[derive(Clone, Copy)]
+    struct FmtInfo {
+        comp: u32,
+        b097_ty: [u32; 4],
+        cb97_ty: u32,
+        src: [u32; 4],
+        is_srgb: bool,
+        is_int: bool,
+        is_depth: bool,
+    }
+
+    const fn same_ty(comp: u32, bty: u32, cty: u32, src: [u32; 4], srgb: bool, is_int: bool) -> FmtInfo {
+        FmtInfo { comp, b097_ty: [bty, bty, bty, bty], cb97_ty: cty, src, is_srgb: srgb, is_int, is_depth: false }
+    }
+
+    fn mtl_format_info(mtl_fmt: u32) -> FmtInfo {
+        let rgba_f = [SRC_R, SRC_G, SRC_B, SRC_A];
+        let bgra_f = [SRC_B, SRC_G, SRC_R, SRC_A];
+        let r001_f = [SRC_R, SRC_ZERO, SRC_ZERO, SRC_ONE_FLOAT];
+        let r001_i = [SRC_R, SRC_ZERO, SRC_ZERO, SRC_ONE_INT];
+        let rg01_f = [SRC_R, SRC_G, SRC_ZERO, SRC_ONE_FLOAT];
+        let rg01_i = [SRC_R, SRC_G, SRC_ZERO, SRC_ONE_INT];
+        let rgb1_f = [SRC_R, SRC_G, SRC_B, SRC_ONE_FLOAT];
+        let rgb1_i = [SRC_R, SRC_G, SRC_B, SRC_ONE_INT];
+        match mtl_fmt {
+            // A8Unorm
+            1 => same_ty(COMP_R8, B097_UNORM, CB97_UNORM, [SRC_ZERO, SRC_ZERO, SRC_ZERO, SRC_R], false, false),
+            // R8
+            10 => same_ty(COMP_R8, B097_UNORM, CB97_UNORM, r001_f, false, false),
+            11 => same_ty(COMP_R8, B097_UNORM, CB97_UNORM, r001_f, true, false),
+            12 => same_ty(COMP_R8, B097_SNORM, CB97_SNORM, r001_f, false, false),
+            13 => same_ty(COMP_R8, B097_UINT, CB97_UINT, r001_i, false, true),
+            14 => same_ty(COMP_R8, B097_SINT, CB97_SINT, r001_i, false, true),
+            // R16
+            20 => same_ty(COMP_R16, B097_UNORM, CB97_UNORM, r001_f, false, false),
+            22 => same_ty(COMP_R16, B097_SNORM, CB97_SNORM, r001_f, false, false),
+            23 => same_ty(COMP_R16, B097_UINT, CB97_UINT, r001_i, false, true),
+            24 => same_ty(COMP_R16, B097_SINT, CB97_SINT, r001_i, false, true),
+            25 => same_ty(COMP_R16, B097_FLOAT, CB97_FLOAT, r001_f, false, false),
+            // RG8
+            30 => same_ty(COMP_G8R8, B097_UNORM, CB97_UNORM, rg01_f, false, false),
+            31 => same_ty(COMP_G8R8, B097_UNORM, CB97_UNORM, rg01_f, true, false),
+            32 => same_ty(COMP_G8R8, B097_SNORM, CB97_SNORM, rg01_f, false, false),
+            33 => same_ty(COMP_G8R8, B097_UINT, CB97_UINT, rg01_i, false, true),
+            34 => same_ty(COMP_G8R8, B097_SINT, CB97_SINT, rg01_i, false, true),
+            // Packed 16-bit
+            40 => same_ty(COMP_B5G6R5, B097_UNORM, CB97_UNORM, [SRC_B, SRC_G, SRC_R, SRC_ONE_FLOAT], false, false),
+            41 => same_ty(COMP_A5B5G5R1, B097_UNORM, CB97_UNORM, [SRC_A, SRC_B, SRC_G, SRC_R], false, false),
+            42 => same_ty(COMP_A4B4G4R4, B097_UNORM, CB97_UNORM, [SRC_A, SRC_B, SRC_G, SRC_R], false, false),
+            43 => same_ty(COMP_A1B5G5R5, B097_UNORM, CB97_UNORM, bgra_f, false, false),
+            // R32
+            53 => same_ty(COMP_R32, B097_UINT, CB97_UINT, r001_i, false, true),
+            54 => same_ty(COMP_R32, B097_SINT, CB97_SINT, r001_i, false, true),
+            55 => same_ty(COMP_R32, B097_FLOAT, CB97_FLOAT, r001_f, false, false),
+            // RG16
+            60 => same_ty(COMP_R16_G16, B097_UNORM, CB97_UNORM, rg01_f, false, false),
+            62 => same_ty(COMP_R16_G16, B097_SNORM, CB97_SNORM, rg01_f, false, false),
+            63 => same_ty(COMP_R16_G16, B097_UINT, CB97_UINT, rg01_i, false, true),
+            64 => same_ty(COMP_R16_G16, B097_SINT, CB97_SINT, rg01_i, false, true),
+            65 => same_ty(COMP_R16_G16, B097_FLOAT, CB97_FLOAT, rg01_f, false, false),
+            // RGBA8
+            70 => same_ty(COMP_A8B8G8R8, B097_UNORM, CB97_UNORM, rgba_f, false, false),
+            71 => same_ty(COMP_A8B8G8R8, B097_UNORM, CB97_UNORM, rgba_f, true, false),
+            72 => same_ty(COMP_A8B8G8R8, B097_SNORM, CB97_SNORM, rgba_f, false, false),
+            73 => same_ty(COMP_A8B8G8R8, B097_UINT, CB97_UINT, rgba_f, false, true),
+            74 => same_ty(COMP_A8B8G8R8, B097_SINT, CB97_SINT, rgba_f, false, true),
+            // BGRA8
+            80 => same_ty(COMP_A8B8G8R8, B097_UNORM, CB97_UNORM, bgra_f, false, false),
+            81 => same_ty(COMP_A8B8G8R8, B097_UNORM, CB97_UNORM, bgra_f, true, false),
+            // Packed 32-bit
+            90 => same_ty(COMP_A2B10G10R10, B097_UNORM, CB97_UNORM, rgba_f, false, false),
+            91 => same_ty(COMP_A2B10G10R10, B097_UINT, CB97_UINT, rgba_f, false, true),
+            92 => same_ty(COMP_BF10GF11RF11, B097_FLOAT, CB97_FLOAT, rgb1_f, false, false),
+            93 => same_ty(COMP_E5B9G9R9, B097_FLOAT, CB97_FLOAT, rgb1_f, false, false),
+            94 => same_ty(COMP_A2B10G10R10, B097_UNORM, CB97_UNORM, bgra_f, false, false),
+            // RG32
+            103 => same_ty(COMP_R32_G32, B097_UINT, CB97_UINT, rg01_i, false, true),
+            104 => same_ty(COMP_R32_G32, B097_SINT, CB97_SINT, rg01_i, false, true),
+            105 => same_ty(COMP_R32_G32, B097_FLOAT, CB97_FLOAT, rg01_f, false, false),
+            // RGBA16
+            110 => same_ty(COMP_R16_G16_B16_A16, B097_UNORM, CB97_UNORM, rgba_f, false, false),
+            112 => same_ty(COMP_R16_G16_B16_A16, B097_SNORM, CB97_SNORM, rgba_f, false, false),
+            113 => same_ty(COMP_R16_G16_B16_A16, B097_UINT, CB97_UINT, rgba_f, false, true),
+            114 => same_ty(COMP_R16_G16_B16_A16, B097_SINT, CB97_SINT, rgba_f, false, true),
+            115 => same_ty(COMP_R16_G16_B16_A16, B097_FLOAT, CB97_FLOAT, rgba_f, false, false),
+            // RGBA32
+            123 => same_ty(COMP_R32_G32_B32_A32, B097_UINT, CB97_UINT, rgba_f, false, true),
+            124 => same_ty(COMP_R32_G32_B32_A32, B097_SINT, CB97_SINT, rgba_f, false, true),
+            125 => same_ty(COMP_R32_G32_B32_A32, B097_FLOAT, CB97_FLOAT, rgba_f, false, false),
+            // BC1..BC7
+            130 => same_ty(COMP_DXT1, B097_UNORM, CB97_UNORM, rgba_f, false, false),
+            131 => same_ty(COMP_DXT1, B097_UNORM, CB97_UNORM, rgba_f, true, false),
+            132 => same_ty(COMP_DXT23, B097_UNORM, CB97_UNORM, rgba_f, false, false),
+            133 => same_ty(COMP_DXT23, B097_UNORM, CB97_UNORM, rgba_f, true, false),
+            134 => same_ty(COMP_DXT45, B097_UNORM, CB97_UNORM, rgba_f, false, false),
+            135 => same_ty(COMP_DXT45, B097_UNORM, CB97_UNORM, rgba_f, true, false),
+            140 => same_ty(COMP_DXN1, B097_UNORM, CB97_UNORM, r001_f, false, false),
+            141 => same_ty(COMP_DXN1, B097_SNORM, CB97_SNORM, r001_f, false, false),
+            142 => same_ty(COMP_DXN2, B097_UNORM, CB97_UNORM, rg01_f, false, false),
+            143 => same_ty(COMP_DXN2, B097_SNORM, CB97_SNORM, rg01_f, false, false),
+            150 => same_ty(COMP_BC6H_SF16, B097_FLOAT, CB97_FLOAT, rgb1_f, false, false),
+            151 => same_ty(COMP_BC6H_UF16, B097_FLOAT, CB97_FLOAT, rgb1_f, false, false),
+            152 => same_ty(COMP_BC7U, B097_UNORM, CB97_UNORM, rgba_f, false, false),
+            153 => same_ty(COMP_BC7U, B097_UNORM, CB97_UNORM, rgba_f, true, false),
+            // Depth / Stencil
+            250 => FmtInfo { comp: COMP_Z16, b097_ty: [B097_UNORM; 4], cb97_ty: CB97_UNORM, src: r001_f, is_srgb: false, is_int: false, is_depth: true },
+            252 => FmtInfo { comp: COMP_ZF32, b097_ty: [B097_FLOAT; 4], cb97_ty: CB97_FLOAT, src: r001_f, is_srgb: false, is_int: false, is_depth: true },
+            253 => same_ty(COMP_R8, B097_UINT, CB97_UINT, r001_i, false, true),
+            255 => FmtInfo { comp: COMP_S8Z24, b097_ty: [B097_UNORM, B097_UINT, B097_UNORM, B097_UNORM], cb97_ty: CB97_ZS, src: r001_f, is_srgb: false, is_int: false, is_depth: true },
+            260 => FmtInfo { comp: COMP_ZF32_X24S8, b097_ty: [B097_FLOAT, B097_UINT, B097_FLOAT, B097_FLOAT], cb97_ty: CB97_ZFS, src: r001_f, is_srgb: false, is_int: false, is_depth: true },
+            261 => same_ty(COMP_G8R24, B097_UINT, CB97_UINT, [SRC_G, SRC_ZERO, SRC_ZERO, SRC_ONE_INT], false, true),
+            262 => same_ty(COMP_R32_B24G8, B097_UINT, CB97_UINT, [SRC_G, SRC_ZERO, SRC_ZERO, SRC_ONE_INT], false, true),
+            // Apple internal 4-channel padded RGB formats (RGBA storage, alpha forced to 1).
+            300 => same_ty(COMP_A8B8G8R8, B097_UNORM, CB97_UNORM, rgb1_f, false, false),
+            301 => same_ty(COMP_A8B8G8R8, B097_UNORM, CB97_UNORM, rgb1_f, true, false),
+            302 => same_ty(COMP_A8B8G8R8, B097_SNORM, CB97_SNORM, rgb1_f, false, false),
+            303 => same_ty(COMP_A8B8G8R8, B097_UINT, CB97_UINT, rgb1_i, false, true),
+            304 => same_ty(COMP_A8B8G8R8, B097_SINT, CB97_SINT, rgb1_i, false, true),
+            313 => same_ty(COMP_R16_G16_B16_A16, B097_UINT, CB97_UINT, rgb1_i, false, true),
+            314 => same_ty(COMP_R16_G16_B16_A16, B097_SINT, CB97_SINT, rgb1_i, false, true),
+            315 => same_ty(COMP_R16_G16_B16_A16, B097_FLOAT, CB97_FLOAT, rgb1_f, false, false),
+            323 => same_ty(COMP_R32_G32_B32_A32, B097_UINT, CB97_UINT, rgb1_i, false, true),
+            324 => same_ty(COMP_R32_G32_B32_A32, B097_SINT, CB97_SINT, rgb1_i, false, true),
+            325 => same_ty(COMP_R32_G32_B32_A32, B097_FLOAT, CB97_FLOAT, rgb1_f, false, false),
+            // Extended-range XR10 shadows decode to RGBA16F on CPU; fallback BGRA10_XR / BGR10_XR -> linear A2B10G10R10.
+            552 | 553 => same_ty(COMP_R16_G16_B16_A16, B097_FLOAT, CB97_FLOAT, rgba_f, false, false),
+            550 | 551 | 554 | 555 => same_ty(COMP_A2B10G10R10, B097_UNORM, CB97_UNORM, bgra_f, false, false),
+            _ => same_ty(COMP_A8B8G8R8, B097_UNORM, CB97_UNORM, bgra_f, false, false),
+        }
+    }
+
+    fn compose_swizzle(fmt: &FmtInfo, swiz12: u32) -> [u32; 4] {
+        let s = if swiz12 == 0 { 0x688 } else { swiz12 & 0xFFF };
+        let one = if fmt.is_int { SRC_ONE_INT } else { SRC_ONE_FLOAT };
+        let mut out = [SRC_ZERO; 4];
+        for i in 0..4usize {
+            let code = (s >> (i * 3)) & 7;
+            out[i] = match code {
+                0..=3 => {
+                    let b = fmt.src[code as usize];
+                    if b == SRC_ONE_FLOAT || b == SRC_ONE_INT { one } else { b }
+                }
+                4 => SRC_ZERO,
+                5 => one,
+                _ => fmt.src[i],
+            };
+        }
+        out
+    }
+
+    fn map_mtl_addr(mode: u32) -> u32 {
+        match mode {
+            0 => 2, // ClampToEdge -> CLAMP_TO_EDGE
+            1 => 5, // MirrorClampToEdge -> MIRROR_ONCE_CLAMP_TO_EDGE
+            2 => 0, // Repeat -> WRAP
+            3 => 1, // MirrorRepeat -> MIRROR
+            4 => 3, // ClampToZero -> BORDER (forced transparent black)
+            5 => 3, // ClampToBorderColor -> BORDER
+            _ => 2,
+        }
+    }
+
+    fn map_max_aniso(aniso: u32) -> u32 {
+        if aniso <= 1 { 0 }
+        else if aniso <= 2 { 1 }
+        else if aniso <= 4 { 2 }
+        else if aniso <= 6 { 3 }
+        else if aniso <= 8 { 4 }
+        else if aniso <= 10 { 5 }
+        else if aniso <= 12 { 6 }
+        else { 7 }
+    }
+
+    fn map_ms_count(samples: u32) -> u32 {
+        match samples {
+            2 => 1, // 2x1
+            4 => 3, // 2x2
+            8 => 5, // 4x2
+            16 => 6, // 4x4
+            _ => 0, // 1x1
+        }
+    }
+
+    pub fn encode_tsc(p: &TscParams) -> [u32; 8] {
+        let mut w = [0u32; 8];
+        let au = map_mtl_addr(p.addr_u);
+        let av = map_mtl_addr(p.addr_v);
+        let aw = map_mtl_addr(p.addr_w);
+        set_bits(&mut w, 0, 2, au as u64);
+        set_bits(&mut w, 3, 5, av as u64);
+        set_bits(&mut w, 6, 8, aw as u64);
+        if p.compare_enable != 0 {
+            set_bits(&mut w, 9, 9, 1);
+            set_bits(&mut w, 10, 12, (p.compare_func & 7) as u64);
+        }
+        set_bits(&mut w, 13, 13, 1); // S_R_G_B_CONVERSION
+        let aniso_hw = map_max_aniso(p.max_anisotropy);
+        set_bits(&mut w, 20, 22, aniso_hw as u64);
+
+        let mag = if p.mag_filter != 0 { 2u32 } else { 1u32 };
+        let min = if p.max_anisotropy > 1 && p.min_filter != 0 && p.mip_filter == 2 {
+            3u32 // MIN_ANISO
+        } else if p.min_filter != 0 {
+            2u32
+        } else {
+            1u32
+        };
+        let mip = match p.mip_filter {
+            1 => 2u32, // MIP_POINT
+            2 => 3u32, // MIP_LINEAR
+            _ => 1u32, // MIP_NONE
+        };
+        set_bits(&mut w, 32, 34, mag as u64);
+        set_bits(&mut w, 36, 37, min as u64);
+        set_bits(&mut w, 38, 39, mip as u64);
+        set_bits(&mut w, 40, 41, 2); // AUTO_SPAN_SEAM
+        set_bits(&mut w, 57, 57, if p.normalized_coords != 0 { 0 } else { 1 });
+
+        let min_lod = (p.lod_min_clamp.clamp(0.0, 15.996) * 256.0).round() as u32 & 0xFFF;
+        let max_lod = (p.lod_max_clamp.clamp(0.0, 15.996) * 256.0).round() as u32 & 0xFFF;
+        set_bits(&mut w, 64, 75, min_lod as u64);
+        set_bits(&mut w, 76, 87, max_lod as u64);
+
+        let force_zero = p.addr_u == 4 || p.addr_v == 4 || p.addr_w == 4;
+        let border_rgba: [f32; 4] = if force_zero || p.border_color == 0 {
+            [0.0, 0.0, 0.0, 0.0]
+        } else if p.border_color == 1 {
+            [0.0, 0.0, 0.0, 1.0]
+        } else {
+            [1.0, 1.0, 1.0, 1.0]
+        };
+        let sr = if border_rgba[0] > 0.5 { 0xFFu64 } else { 0u64 };
+        let sg = if border_rgba[1] > 0.5 { 0xFFu64 } else { 0u64 };
+        let sb = if border_rgba[2] > 0.5 { 0xFFu64 } else { 0u64 };
+        set_bits(&mut w, 88, 95, sr);
+        set_bits(&mut w, 108, 115, sg);
+        set_bits(&mut w, 116, 123, sb);
+        w[4] = border_rgba[0].to_bits();
+        w[5] = border_rgba[1].to_bits();
+        w[6] = border_rgba[2].to_bits();
+        w[7] = border_rgba[3].to_bits();
+        w
+    }
+
+    pub fn encode_null_tic(class_3d: u32, zero_page_va: u64) -> [u32; 8] {
+        let mut w = [0u32; 8];
+        if class_3d >= HOPPER_A {
+            set_bits(&mut w, 9, 31, (zero_page_va >> 9) & 0x7F_FFFF);
+            set_bits(&mut w, 32, 56, (zero_page_va >> 32) & 0x1FF_FFFF);
+            set_bits(&mut w, 96, 98, SRC_ZERO as u64);
+            set_bits(&mut w, 99, 101, SRC_ZERO as u64);
+            set_bits(&mut w, 102, 104, SRC_ZERO as u64);
+            set_bits(&mut w, 105, 107, SRC_ZERO as u64);
+            set_bits(&mut w, 108, 111, CB97_UNORM as u64);
+            set_bits(&mut w, 112, 118, COMP_R8 as u64);
+            set_bits(&mut w, 124, 127, 3); // SELECT_BLOCKLINEAR_V2
+            set_bits(&mut w, 145, 145, 1); // NORMALIZED_COORDS
+            set_bits(&mut w, 150, 153, NV_TEX_TYPE_TWO_D_ARRAY as u64);
+            set_bits(&mut w, 156, 156, 1); // BORDER_SOURCE = BORDER_COLOR
+            set_bits(&mut w, 224, 227, 1); // RES_VIEW_MIN_MIP_LEVEL = 1
+            set_bits(&mut w, 228, 231, 0); // RES_VIEW_MAX_MIP_LEVEL = 0
+            set_bits(&mut w, 248, 255, 0x80);
+        } else {
+            set_bits(&mut w, 0, 6, COMP_R8 as u64);
+            set_bits(&mut w, 7, 9, B097_UNORM as u64);
+            set_bits(&mut w, 10, 12, B097_UNORM as u64);
+            set_bits(&mut w, 13, 15, B097_UNORM as u64);
+            set_bits(&mut w, 16, 18, B097_UNORM as u64);
+            set_bits(&mut w, 41, 63, (zero_page_va >> 9) & 0x7F_FFFF);
+            set_bits(&mut w, 64, 79, (zero_page_va >> 32) & 0xFFFF);
+            set_bits(&mut w, 85, 87, 3); // SELECT_BLOCKLINEAR
+            set_bits(&mut w, 144, 146, 4); // RESERVED4A
+            set_bits(&mut w, 151, 154, NV_TEX_TYPE_TWO_D_ARRAY as u64);
+            set_bits(&mut w, 157, 159, 7); // BORDER_SAMPLER_COLOR
+            set_bits(&mut w, 191, 191, 1); // NORMALIZED_COORDS
+            set_bits(&mut w, 224, 227, 1); // RES_VIEW_MIN_MIP_LEVEL = 1
+            set_bits(&mut w, 228, 231, 0); // RES_VIEW_MAX_MIP_LEVEL = 0
+            set_bits(&mut w, 248, 255, 0x80); // RESERVED7Y
+        }
+        w
+    }
+
+    pub fn encode_tic(p: &TicParams) -> [u32; 8] {
+        let mut w = [0u32; 8];
+        let fmt = mtl_format_info(p.mtl_pixel_format);
+        let src = compose_swizzle(&fmt, p.swizzle12);
+        let width = p.width.max(1);
+        let height = p.height.max(1);
+        let depth = p.depth_or_layers.max(1);
+        let total_mips = p.total_image_mips.max(1);
+        let base_mip = p.base_mip.min(total_mips - 1);
+        let num_mips = p.num_mips.max(1).min(total_mips - base_mip);
+
+        if p.class_3d >= HOPPER_A {
+            set_bits(&mut w, 96, 98, src[0] as u64);
+            set_bits(&mut w, 99, 101, src[1] as u64);
+            set_bits(&mut w, 102, 104, src[2] as u64);
+            set_bits(&mut w, 105, 107, src[3] as u64);
+            set_bits(&mut w, 108, 111, fmt.cb97_ty as u64);
+            set_bits(&mut w, 112, 118, fmt.comp as u64);
+            if p.tex_kind == TEX_KIND_1D_BUFFER {
+                set_bits(&mut w, 0, 31, p.gpu_va & 0xFFFF_FFFF);
+                set_bits(&mut w, 32, 63, (p.gpu_va >> 32) & 0xFFFF_FFFF);
+                set_bits(&mut w, 64, 95, (width - 1) as u64);
+                set_bits(&mut w, 124, 127, 5); // SELECT_ONE_D_RAW_TYPED
+                return w;
+            }
+            if p.tex_kind == TEX_KIND_2D_PITCH {
+                set_bits(&mut w, 5, 31, (p.gpu_va >> 5) & 0x07FF_FFFF);
+                set_bits(&mut w, 32, 56, (p.gpu_va >> 32) & 0x1FF_FFFF);
+                set_bits(&mut w, 64, 80, (p.pitch_bytes >> 5) as u64 & 0x1_FFFF);
+                set_bits(&mut w, 81, 81, 1); // LOD_ANISO_QUALITY2
+                set_bits(&mut w, 82, 82, 1); // LOD_ANISO_QUALITY
+                set_bits(&mut w, 83, 83, 1); // LOD_ISO_QUALITY
+                set_bits(&mut w, 91, 91, if fmt.is_depth { 1 } else { 0 });
+                set_bits(&mut w, 92, 95, 0); // MAX_MIP_LEVEL = 0
+                set_bits(&mut w, 124, 127, 2); // SELECT_PITCH_V2
+                set_bits(&mut w, 150, 153, NV_TEX_TYPE_TWO_D_NO_MIPMAP as u64);
+            } else {
+                set_bits(&mut w, 9, 31, (p.gpu_va >> 9) & 0x7F_FFFF);
+                set_bits(&mut w, 32, 56, (p.gpu_va >> 32) & 0x1FF_FFFF);
+                set_bits(&mut w, 67, 69, (p.gob_h_log2 & 7) as u64);
+                set_bits(&mut w, 70, 72, (p.gob_d_log2 & 7) as u64);
+                set_bits(&mut w, 80, 80, 1); // LOD_ANISO_QUALITY2
+                set_bits(&mut w, 81, 81, 1); // LOD_ANISO_QUALITY
+                set_bits(&mut w, 82, 82, 1); // LOD_ISO_QUALITY
+                set_bits(&mut w, 91, 91, if fmt.is_depth { 1 } else { 0 });
+                let max_mip = if p.nv_tex_type != NV_TEX_TYPE_THREE_D && depth == 1 && base_mip == 0 && num_mips == 1 {
+                    0
+                } else {
+                    total_mips - 1
+                };
+                set_bits(&mut w, 92, 95, (max_mip & 0xF) as u64);
+                set_bits(&mut w, 124, 127, 3); // SELECT_BLOCKLINEAR_V2
+                set_bits(&mut w, 150, 153, (p.nv_tex_type & 0xF) as u64);
+                set_bits(&mut w, 177, 191, ((depth - 1) & 0x7FFF) as u64);
+            }
+            set_bits(&mut w, 128, 144, ((width - 1) & 0x1_FFFF) as u64);
+            set_bits(&mut w, 145, 145, 1); // NORMALIZED_COORDS
+            set_bits(&mut w, 149, 149, if fmt.is_srgb { 1 } else { 0 });
+            set_bits(&mut w, 156, 156, 1); // BORDER_SOURCE = BORDER_COLOR
+            set_bits(&mut w, 160, 176, ((height - 1) & 0x1_FFFF) as u64);
+            set_bits(&mut w, 215, 216, 2); // ANISO_FINE_SPREAD_FUNC = TWO
+            set_bits(&mut w, 217, 218, 1); // ANISO_COARSE_SPREAD_FUNC = ONE
+            set_bits(&mut w, 224, 227, (base_mip & 0xF) as u64);
+            set_bits(&mut w, 228, 231, ((base_mip + num_mips - 1) & 0xF) as u64);
+            set_bits(&mut w, 232, 235, map_ms_count(p.sample_count) as u64);
+            return w;
+        }
+
+        // GA10B / Maxwell..Ada (NVB097 / NVC097)
+        set_bits(&mut w, 0, 6, fmt.comp as u64);
+        set_bits(&mut w, 7, 9, fmt.b097_ty[0] as u64);
+        set_bits(&mut w, 10, 12, fmt.b097_ty[1] as u64);
+        set_bits(&mut w, 13, 15, fmt.b097_ty[2] as u64);
+        set_bits(&mut w, 16, 18, fmt.b097_ty[3] as u64);
+        set_bits(&mut w, 19, 21, src[0] as u64);
+        set_bits(&mut w, 22, 24, src[1] as u64);
+        set_bits(&mut w, 25, 27, src[2] as u64);
+        set_bits(&mut w, 28, 30, src[3] as u64);
+
+        if p.tex_kind == TEX_KIND_1D_BUFFER {
+            let wm1 = width - 1;
+            set_bits(&mut w, 32, 63, p.gpu_va & 0xFFFF_FFFF);
+            set_bits(&mut w, 64, 79, (p.gpu_va >> 32) & 0xFFFF);
+            set_bits(&mut w, 85, 87, 0); // SELECT_ONE_D_BUFFER
+            set_bits(&mut w, 96, 111, (wm1 >> 16) as u64);
+            set_bits(&mut w, 128, 143, (wm1 & 0xFFFF) as u64);
+            set_bits(&mut w, 151, 154, NV_TEX_TYPE_ONE_D_BUFFER as u64);
+            return w;
+        }
+
+        if p.tex_kind == TEX_KIND_2D_PITCH {
+            set_bits(&mut w, 37, 63, (p.gpu_va >> 5) & 0x07FF_FFFF);
+            set_bits(&mut w, 64, 79, (p.gpu_va >> 32) & 0xFFFF);
+            set_bits(&mut w, 85, 87, 2); // SELECT_PITCH
+            set_bits(&mut w, 96, 111, (p.pitch_bytes >> 5) as u64 & 0xFFFF);
+            set_bits(&mut w, 124, 127, 0); // MAX_MIP_LEVEL = 0
+            set_bits(&mut w, 151, 154, NV_TEX_TYPE_TWO_D_NO_MIPMAP as u64);
+            set_bits(&mut w, 176, 189, 0); // DEPTH_MINUS_ONE = 0
+        } else {
+            set_bits(&mut w, 41, 63, (p.gpu_va >> 9) & 0x7F_FFFF);
+            set_bits(&mut w, 64, 79, (p.gpu_va >> 32) & 0xFFFF);
+            set_bits(&mut w, 85, 87, 3); // SELECT_BLOCKLINEAR
+            set_bits(&mut w, 99, 101, (p.gob_h_log2 & 7) as u64);
+            set_bits(&mut w, 102, 104, (p.gob_d_log2 & 7) as u64);
+            let max_mip = if p.nv_tex_type != NV_TEX_TYPE_THREE_D && depth == 1 && base_mip == 0 && num_mips == 1 {
+                0
+            } else {
+                total_mips - 1
+            };
+            set_bits(&mut w, 124, 127, (max_mip & 0xF) as u64);
+            set_bits(&mut w, 145, 145, (((depth - 1) >> 14) & 1) as u64);
+            set_bits(&mut w, 151, 154, (p.nv_tex_type & 0xF) as u64);
+            set_bits(&mut w, 176, 189, ((depth - 1) & 0x3FFF) as u64);
+        }
+        set_bits(&mut w, 112, 112, 1); // LOD_ANISO_QUALITY2
+        set_bits(&mut w, 113, 113, 1); // LOD_ANISO_QUALITY
+        set_bits(&mut w, 114, 114, 1); // LOD_ISO_QUALITY
+        set_bits(&mut w, 123, 123, if fmt.is_depth { 1 } else { 0 });
+        set_bits(&mut w, 128, 143, ((width - 1) & 0xFFFF) as u64);
+        set_bits(&mut w, 146, 146, (((height - 1) >> 16) & 1) as u64);
+        set_bits(&mut w, 150, 150, if fmt.is_srgb { 1 } else { 0 });
+        set_bits(&mut w, 157, 159, 7); // BORDER_SAMPLER_COLOR
+        set_bits(&mut w, 160, 175, ((height - 1) & 0xFFFF) as u64);
+        set_bits(&mut w, 191, 191, 1); // NORMALIZED_COORDS
+        set_bits(&mut w, 215, 216, 2); // ANISO_FINE_SPREAD_FUNC = TWO
+        set_bits(&mut w, 217, 218, 1); // ANISO_COARSE_SPREAD_FUNC = ONE
+        set_bits(&mut w, 224, 227, (base_mip & 0xF) as u64);
+        set_bits(&mut w, 228, 231, ((base_mip + num_mips - 1) & 0xF) as u64);
+        set_bits(&mut w, 232, 235, map_ms_count(p.sample_count) as u64);
+        w
+    }
+
+    #[inline]
+    pub fn gob_level_size_bytes(width_bytes: u32, height_rows: u32, depth_slices: u32) -> u64 {
+        let wg = ((width_bytes as u64) + 63) / 64;
+        let hg = ((height_rows as u64) + 7) / 8;
+        wg * hg * (depth_slices.max(1) as u64) * 512
+    }
+
+    #[inline]
+    pub fn turing_gob_byte_offset(lx: u32, ly: u32) -> usize {
+        (((lx >> 5) << 8)
+            | ((ly & 4) << 5)
+            | ((lx & 16) << 2)
+            | ((ly & 3) << 4)
+            | (lx & 15)) as usize
+    }
+
+    pub fn pack_gob_turing_2d(
+        src: &[u8],
+        src_row_pitch: usize,
+        width_bytes: usize,
+        height_rows: usize,
+        dst: &mut [u8],
+    ) {
+        let wg = (width_bytes + 63) / 64;
+        let hg = (height_rows + 7) / 8;
+        let needed = wg * hg * 512;
+        assert!(dst.len() >= needed);
+        dst[..needed].fill(0);
+        for y in 0..height_rows {
+            let src_row = &src[y * src_row_pitch .. y * src_row_pitch + width_bytes];
+            let gy = (y / 8) * wg;
+            let ly = (y & 7) as u32;
+            let mut xb = 0usize;
+            while xb < width_bytes {
+                let take = (width_bytes - xb).min(16);
+                let gob_idx = gy + (xb / 64);
+                let lx = (xb & 63) as u32;
+                let off = gob_idx * 512 + turing_gob_byte_offset(lx, ly);
+                dst[off .. off + take].copy_from_slice(&src_row[xb .. xb + take]);
+                xb += 16;
+            }
+        }
     }
 }
 
@@ -1137,6 +1967,9 @@ mod tests {
         g3d::bind_cbuf(&mut pb, g3d::BIND_GROUP_VS, 0, 0x5000_2000, 1024);
         g3d::draw_arrays(&mut pb, g3d::BEGIN_OP_TRIANGLES, 0, 3);
         g3d::semaphore_release_32(&mut pb, 0x3000_0000, 42);
+        let w = pb.words();
+        assert!(w.windows(2).any(|s| s[0] == mthd_hdr_inc(SUBCH_3D, g3d::SET_SINGLE_CT_WRITE_CONTROL, 1) && s[1] == 0));
+        assert!(w.windows(2).any(|s| s[0] == mthd_hdr_inc(SUBCH_3D, g3d::SET_DA_PRIMITIVE_RESTART_VERTEX_ARRAY, 1) && s[1] == 0));
         assert!(pb.len_dwords() > 50);
     }
 
@@ -1157,7 +1990,191 @@ mod tests {
         assert!(w2.windows(2).any(|s| s[0] == mthd_hdr_inc(SUBCH_3D, 0x1118, 1) && s[1] == 12));
         assert!(w2.windows(2).any(|s| s[0] == mthd_hdr_inc(SUBCH_3D, 0x1438, 1) && s[1] == 7));
         assert!(w2.windows(2).any(|s| s[0] == mthd_hdr_inc(SUBCH_3D, g3d::SET_INSTANCE_COUNT, 1) && s[1] == 4));
+        assert!(w2.windows(2).any(|s| s[0] == mthd_hdr_inc(SUBCH_3D, g3d::SET_DA_PRIMITIVE_RESTART, 1) && s[1] == 0));
         assert!(w2.windows(2).any(|s| s[0] == mthd_hdr_inc(SUBCH_3D, g3d::BEGIN, 1) && s[1] == (g3d::BEGIN_OP_TRIANGLES | (1 << 31))));
         assert!(w2.windows(3).any(|s| s[0] == mthd_hdr_inc(SUBCH_3D, 0x17dc, 2) && s[1] == 2 && s[2] == 6));
+
+        let mut pb3 = PushBuf::new();
+        g3d::draw_indexed_instanced(&mut pb3, g3d::BEGIN_OP_TRIANGLE_STRIP, 0x1000_0000, 16, 1, 0, 4, 1, 0, 0);
+        let w3 = pb3.words();
+        assert!(w3.windows(2).any(|s| s[0] == mthd_hdr_inc(SUBCH_3D, g3d::SET_DA_PRIMITIVE_RESTART, 1) && s[1] == 1));
+        assert!(w3.windows(2).any(|s| s[0] == mthd_hdr_inc(SUBCH_3D, g3d::SET_DA_PRIMITIVE_RESTART_INDEX, 1) && s[1] == 0xFFFF));
+
+        let mut pb4 = PushBuf::new();
+        g3d::draw_arrays_instanced(&mut pb4, g3d::BEGIN_OP_TRIANGLE_STRIP, 0, 4, 1, 0);
+        let w4 = pb4.words();
+        assert!(w4.windows(2).any(|s| s[0] == mthd_hdr_inc(SUBCH_3D, g3d::SET_DA_PRIMITIVE_RESTART, 1) && s[1] == 0));
+    }
+
+    #[test]
+    fn mrt_per_target_blend_and_cache_flush_encoding() {
+        let mut pb = PushBuf::new();
+        g3d::invalidate_shader_caches_wfi(&mut pb);
+        g3d::set_color_target_slot(&mut pb, 0, 0, 0, 0, 0);
+        g3d::set_color_target_slot(&mut pb, 1, 0x4000_0000, 512, 64, 0xDE);
+        g3d::set_ct_select_identity(&mut pb, 2);
+        g3d::set_blend_per_target_enable(&mut pb, true);
+        g3d::set_blend_enabled(&mut pb, 1, true);
+        g3d::set_blend_equations_rt(&mut pb, 1, 0x8006, 0x4001, 0x4303, 0x8006, 0x4001, 0x4303);
+        g3d::set_blend_const(&mut pb, [0.1, 0.2, 0.3, 0.4]);
+        g3d::set_cull_and_winding(&mut pb, 2, true);
+        g3d::clear_color_target_rt(&mut pb, 1, 64, 64, [0.0, 0.0, 0.0, 1.0]);
+        let w = pb.words();
+        assert!(w.windows(2).any(|s| s[0] == mthd_hdr_inc(SUBCH_3D, g3d::INVALIDATE_SHADER_CACHES, 1)
+            && s[1] == ((1 << 0) | (1 << 2) | (1 << 4) | (1 << 12))));
+        assert!(w.windows(2).any(|s| s[0] == mthd_hdr_inc(SUBCH_3D, g3d::SET_CT_SELECT, 1)
+            && (s[1] & 0xF) == 2 && ((s[1] >> 7) & 0x7) == 1));
+        assert!(w.windows(2).any(|s| s[0] == mthd_hdr_inc(SUBCH_3D, g3d::SET_BLEND_STATE_PER_TARGET, 1) && s[1] == 1));
+        assert!(w.windows(8).any(|s| s[0] == mthd_hdr_inc(SUBCH_3D, g3d::SET_BLEND_PER_TARGET_BASE + 32, 7)
+            && s[1] == 1 && s[2] == 0x8006 && s[4] == 0x4303));
+        assert!(w.windows(2).any(|s| s[0] == mthd_hdr_inc(SUBCH_3D, g3d::OGL_SET_FRONT_FACE, 1) && s[1] == g3d::FRONT_FACE_CW));
+        assert!(w.windows(2).any(|s| s[0] == mthd_hdr_inc(SUBCH_3D, g3d::CLEAR_SURFACE, 1) && ((s[1] >> 6) & 0xF) == 1));
+    }
+
+    #[test]
+    fn tmu_pools_tsc_tic_and_gob_packing() {
+        let mut pb = PushBuf::new();
+        g3d::bind_tex_pools(&mut pb, 0x1000_0000, 65535, 0x1020_0000, 4095);
+        assert!(pb.words().windows(4).any(|s| s[0] == mthd_hdr_inc(SUBCH_3D, 0x1574, 3) && s[2] == 0x1000_0000 && s[3] == 65535));
+        assert!(pb.words().windows(2).any(|s| s[0] == mthd_hdr_inc(SUBCH_3D, 0x1428, 1) && s[1] == 0));
+        assert!(pb.words().windows(4).any(|s| s[0] == mthd_hdr_inc(SUBCH_3D, 0x155c, 3) && s[2] == 0x1020_0000 && s[3] == 4095));
+        assert!(pb.words().windows(2).any(|s| s[0] == mthd_hdr_inc(SUBCH_3D, 0x1424, 1) && s[1] == 0));
+
+        let mut pbc = PushBuf::new();
+        compute::bind_tex_pools(&mut pbc, 0x1000_0000, 65535, 0x1020_0000, 4095);
+        assert!(pbc.words().windows(2).any(|s| s[0] == mthd_hdr_inc(SUBCH_COMPUTE, 0x0244, 1) && s[1] == 0));
+        assert!(pbc.words().windows(2).any(|s| s[0] == mthd_hdr_inc(SUBCH_COMPUTE, 0x1288, 1) && s[1] == 0));
+
+        let tsc = tex::encode_tsc(&tex::TscParams {
+            addr_u: 4, // ClampToZero -> BORDER(3) + transparent black
+            addr_v: 2, // Repeat -> WRAP(0)
+            addr_w: 0, // ClampToEdge -> 2
+            min_filter: 1,
+            mag_filter: 1,
+            mip_filter: 2,
+            max_anisotropy: 4,
+            normalized_coords: 1,
+            compare_enable: 1,
+            compare_func: 3, // LessEqual
+            border_color: 2, // overridden by ClampToZero!
+            lod_min_clamp: 0.5,
+            lod_max_clamp: 10.0,
+        });
+        assert_eq!(tex::get_bits(&tsc, 0, 2), 3);
+        assert_eq!(tex::get_bits(&tsc, 3, 5), 0);
+        assert_eq!(tex::get_bits(&tsc, 6, 8), 2);
+        assert_eq!(tex::get_bits(&tsc, 9, 9), 1);
+        assert_eq!(tex::get_bits(&tsc, 10, 12), 3);
+        assert_eq!(tex::get_bits(&tsc, 20, 22), 2); // 4x
+        assert_eq!(tex::get_bits(&tsc, 32, 34), 2); // MAG_LINEAR
+        assert_eq!(tex::get_bits(&tsc, 36, 37), 3); // MIN_ANISO
+        assert_eq!(tex::get_bits(&tsc, 38, 39), 3); // MIP_LINEAR
+        assert_eq!(tex::get_bits(&tsc, 57, 57), 0); // normalized
+        assert_eq!(tex::get_bits(&tsc, 64, 75), 128);
+        assert_eq!(tex::get_bits(&tsc, 76, 87), 2560);
+        assert_eq!(tsc[4..8], [0, 0, 0, 0]);
+
+        let null_ga = tex::encode_null_tic(AMPERE_B, 0x2000_0000);
+        assert_eq!(tex::get_bits(&null_ga, 0, 6), 0x1d);
+        assert_eq!(tex::get_bits(&null_ga, 19, 30), 0);
+        assert_eq!(tex::get_bits(&null_ga, 85, 87), 3);
+        assert_eq!(tex::get_bits(&null_ga, 151, 154), 5);
+        assert_eq!(tex::get_bits(&null_ga, 224, 227), 1);
+        assert_eq!(tex::get_bits(&null_ga, 248, 255), 0x80);
+
+        let tic_rrrr = tex::encode_tic(&tex::TicParams {
+            class_3d: AMPERE_B,
+            mtl_pixel_format: 10, // R8Unorm
+            tex_kind: tex::TEX_KIND_2D_PITCH,
+            nv_tex_type: tex::NV_TEX_TYPE_TWO_D_NO_MIPMAP,
+            gpu_va: 0x0000_0002_3456_0020,
+            pitch_bytes: 256,
+            width: 64,
+            height: 64,
+            depth_or_layers: 1,
+            base_mip: 0,
+            num_mips: 1,
+            total_image_mips: 1,
+            swizzle12: 0x1000, // {Red, Red, Red, Red} with sentinel bit 12
+            sample_count: 1,
+            gob_h_log2: 0,
+            gob_d_log2: 0,
+        });
+        assert_eq!(tex::get_bits(&tic_rrrr, 19, 21), 2); // SRC_R
+        assert_eq!(tex::get_bits(&tic_rrrr, 22, 24), 2); // SRC_R
+        assert_eq!(tex::get_bits(&tic_rrrr, 25, 27), 2); // SRC_R
+        assert_eq!(tex::get_bits(&tic_rrrr, 28, 30), 2); // SRC_R
+
+        let tic_pitch = tex::encode_tic(&tex::TicParams {
+            class_3d: AMPERE_B,
+            mtl_pixel_format: 81, // BGRA8Unorm_sRGB
+            tex_kind: tex::TEX_KIND_2D_PITCH,
+            nv_tex_type: tex::NV_TEX_TYPE_TWO_D_NO_MIPMAP,
+            gpu_va: 0x0000_0002_3456_0020,
+            pitch_bytes: 7680,
+            width: 1920,
+            height: 1080,
+            depth_or_layers: 1,
+            base_mip: 0,
+            num_mips: 1,
+            total_image_mips: 1,
+            swizzle12: 0x688,
+            sample_count: 1,
+            gob_h_log2: 0,
+            gob_d_log2: 0,
+        });
+        assert_eq!(tex::get_bits(&tic_pitch, 0, 6), 0x08);
+        assert_eq!(tex::get_bits(&tic_pitch, 19, 21), 4); // B
+        assert_eq!(tex::get_bits(&tic_pitch, 22, 24), 3); // G
+        assert_eq!(tex::get_bits(&tic_pitch, 25, 27), 2); // R
+        assert_eq!(tex::get_bits(&tic_pitch, 28, 30), 5); // A
+        assert_eq!(tex::get_bits(&tic_pitch, 37, 63), 0x3456_0020 >> 5);
+        assert_eq!(tex::get_bits(&tic_pitch, 64, 79), 2);
+        assert_eq!(tex::get_bits(&tic_pitch, 85, 87), 2); // SELECT_PITCH
+        assert_eq!(tex::get_bits(&tic_pitch, 96, 111), 7680 >> 5);
+        assert_eq!(tex::get_bits(&tic_pitch, 128, 143), 1919);
+        assert_eq!(tex::get_bits(&tic_pitch, 150, 150), 1); // sRGB
+        assert_eq!(tex::get_bits(&tic_pitch, 151, 154), 7);
+        assert_eq!(tex::get_bits(&tic_pitch, 160, 175), 1079);
+
+        let tic_bl_gb = tex::encode_tic(&tex::TicParams {
+            class_3d: BLACKWELL_A,
+            mtl_pixel_format: 70, // RGBA8Unorm
+            tex_kind: tex::TEX_KIND_BLOCKLINEAR,
+            nv_tex_type: tex::NV_TEX_TYPE_TWO_D_ARRAY,
+            gpu_va: 0x0000_0001_0000_0200,
+            pitch_bytes: 0,
+            width: 64,
+            height: 32,
+            depth_or_layers: 8,
+            base_mip: 0,
+            num_mips: 3,
+            total_image_mips: 3,
+            swizzle12: 0x688,
+            sample_count: 1,
+            gob_h_log2: 0,
+            gob_d_log2: 0,
+        });
+        assert_eq!(tex::get_bits(&tic_bl_gb, 124, 127), 3); // SELECT_BLOCKLINEAR_V2
+        assert_eq!(tex::get_bits(&tic_bl_gb, 112, 118), 0x08);
+        assert_eq!(tex::get_bits(&tic_bl_gb, 108, 111), 0); // UNORM
+        assert_eq!(tex::get_bits(&tic_bl_gb, 128, 144), 63);
+        assert_eq!(tex::get_bits(&tic_bl_gb, 160, 176), 31);
+        assert_eq!(tex::get_bits(&tic_bl_gb, 177, 191), 7);
+        assert_eq!(tex::get_bits(&tic_bl_gb, 228, 231), 2);
+
+        // Verify TuringColor2D GOB round-trip across a 96x12 byte image (2x2 GOBs = 2048 bytes).
+        let (wb, h) = (96usize, 12usize);
+        let src: Vec<u8> = (0..(wb * h)).map(|i| ((i * 37 + 13) & 0xFF) as u8).collect();
+        let mut gob = vec![0xAAu8; tex::gob_level_size_bytes(wb as u32, h as u32, 1) as usize];
+        tex::pack_gob_turing_2d(&src, wb, wb, h, &mut gob);
+        assert_eq!(gob.len(), 2048);
+        for y in 0..h {
+            for x in 0..wb {
+                let gidx = (y / 8) * 2 + (x / 64);
+                let off = gidx * 512 + tex::turing_gob_byte_offset((x & 63) as u32, (y & 7) as u32);
+                assert_eq!(gob[off], src[y * wb + x], "mismatch at ({x},{y})");
+            }
+        }
     }
 }
