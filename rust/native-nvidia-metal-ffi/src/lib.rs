@@ -20,7 +20,7 @@ use backend_xnu_nvidia::transport::iokit::IoKitNvidiaTransport;
 use backend_xnu_nvidia::transport::IosurfaceImportDesc;
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 use backend_xnu_nvidia::{NvidiaXnuDevice, XnuNvidiaError};
-use pushbuf_nvidia::{ce, encode_gpfifo_entry, PushBuf};
+use pushbuf_nvidia::{ce, compute, encode_gpfifo_entry, g3d, PushBuf, SUBCH_3D, SUBCH_COMPUTE, SUBCH_COPY};
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -499,6 +499,630 @@ pub extern "C" fn nnv_ffi_encode_gpfifo_entry(
     unsafe {
         out_entry.write(NativeNvidiaGpfifoEntry { entry0: e0, entry1: e1 });
     }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nnv_ffi_map_bo_cpu(
+    dev: *mut NnvDeviceHandle,
+    bo_handle: u32,
+    out_cpu_addr: *mut u64,
+    out_size: *mut u64,
+) -> i32 {
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    {
+        catch_unwind(AssertUnwindSafe(|| {
+            let Some(h) = (unsafe { dev.as_mut() }) else {
+                return NNV_ERR_INVALID_ARG;
+            };
+            match h.dev.map_bo_cpu(bo_handle) {
+                Ok((addr, size)) => {
+                    unsafe {
+                        if !out_cpu_addr.is_null() {
+                            out_cpu_addr.write(addr);
+                        }
+                        if !out_size.is_null() {
+                            out_size.write(size);
+                        }
+                    }
+                    NNV_OK
+                }
+                Err(e) => map_err(e),
+            }
+        }))
+        .unwrap_or(NNV_ERR_HW_FAULT)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+    {
+        let _ = (dev, bo_handle, out_cpu_addr, out_size);
+        NNV_ERR_UNSUPPORTED
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nnv_ffi_unmap_bo_cpu(
+    dev: *mut NnvDeviceHandle,
+    bo_handle: u32,
+    cpu_addr: u64,
+) -> i32 {
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    {
+        catch_unwind(AssertUnwindSafe(|| {
+            let Some(h) = (unsafe { dev.as_mut() }) else {
+                return NNV_ERR_INVALID_ARG;
+            };
+            h.dev
+                .unmap_bo_cpu(bo_handle, cpu_addr)
+                .map(|_| NNV_OK)
+                .unwrap_or_else(map_err)
+        }))
+        .unwrap_or(NNV_ERR_HW_FAULT)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+    {
+        let _ = (dev, bo_handle, cpu_addr);
+        NNV_ERR_UNSUPPORTED
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nnv_ffi_import_user_range(
+    dev: *mut NnvDeviceHandle,
+    user_addr: u64,
+    size_bytes: u64,
+    mem_flags: u32,
+    page_size_bytes: u32,
+    out_mapped: *mut NnvMappedBo,
+) -> i32 {
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    {
+        catch_unwind(AssertUnwindSafe(|| {
+            let (Some(h), Some(out)) = (unsafe { dev.as_mut() }, unsafe { out_mapped.as_mut() })
+            else {
+                return NNV_ERR_INVALID_ARG;
+            };
+            match h
+                .dev
+                .import_user_range(user_addr, size_bytes, mem_flags, page_size_bytes)
+            {
+                Ok(m) => {
+                    *out = NnvMappedBo {
+                        bo_handle: m.handle,
+                        reserved: 0,
+                        gpu_va: m.gpu_va,
+                        bytes: m.bytes,
+                    };
+                    NNV_OK
+                }
+                Err(e) => map_err(e),
+            }
+        }))
+        .unwrap_or(NNV_ERR_HW_FAULT)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+    {
+        let _ = (dev, user_addr, size_bytes, mem_flags, page_size_bytes, out_mapped);
+        NNV_ERR_UNSUPPORTED
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nnv_ffi_sync_bo(
+    dev: *mut NnvDeviceHandle,
+    bo_handle: u32,
+    sync_flags: u32,
+    offset_bytes: u64,
+    length_bytes: u64,
+) -> i32 {
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    {
+        catch_unwind(AssertUnwindSafe(|| {
+            let Some(h) = (unsafe { dev.as_mut() }) else {
+                return NNV_ERR_INVALID_ARG;
+            };
+            h.dev
+                .sync_bo(bo_handle, sync_flags, offset_bytes, length_bytes)
+                .map(|_| NNV_OK)
+                .unwrap_or_else(map_err)
+        }))
+        .unwrap_or(NNV_ERR_HW_FAULT)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+    {
+        let _ = (dev, bo_handle, sync_flags, offset_bytes, length_bytes);
+        NNV_ERR_UNSUPPORTED
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nnv_ffi_debug_log(dev: *mut NnvDeviceHandle, msg: *const core::ffi::c_char) {
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    {
+        let _ = catch_unwind(AssertUnwindSafe(|| {
+            let Some(h) = (unsafe { dev.as_mut() }) else {
+                return;
+            };
+            if msg.is_null() {
+                return;
+            }
+            let cstr = unsafe { core::ffi::CStr::from_ptr(msg) };
+            let s = cstr.to_string_lossy();
+            h.dev.debug_log(&s);
+        }));
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+    {
+        let _ = (dev, msg);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nnv_ffi_encode_3d_init(
+    out_words: *mut u32,
+    max_words: usize,
+    class_3d: u32,
+    spa_major: u32,
+    spa_minor: u32,
+    out_word_count: *mut u32,
+) -> i32 {
+    if out_words.is_null() {
+        return NNV_ERR_INVALID_ARG;
+    }
+    let mut pb = PushBuf::new();
+    pb.set_object(SUBCH_3D, class_3d);
+    g3d::init_minimal_state(&mut pb, spa_major, spa_minor);
+    write_pb(&pb, out_words, max_words, out_word_count)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nnv_ffi_encode_3d_clear_and_sem64(
+    out_words: *mut u32,
+    max_words: usize,
+    class_3d: u32,
+    rt_va: u64,
+    pitch_bytes: u32,
+    width: u32,
+    height: u32,
+    hw_fmt: u32,
+    r: f32,
+    g: f32,
+    b: f32,
+    a: f32,
+    sem_va: u64,
+    sem_value: u64,
+    out_word_count: *mut u32,
+) -> i32 {
+    if out_words.is_null() || (sem_va & 7) != 0 || width == 0 || height == 0 {
+        return NNV_ERR_INVALID_ARG;
+    }
+    let mut pb = PushBuf::new();
+    pb.set_object(SUBCH_3D, class_3d);
+    g3d::init_minimal_state(&mut pb, 8, 7);
+    g3d::set_color_target_pitch_wh(&mut pb, 0, rt_va, pitch_bytes, width, height, hw_fmt);
+    g3d::set_viewport_full(&mut pb, width, height);
+    g3d::clear_color_target_rect(&mut pb, width, height, [r, g, b, a]);
+    if sem_va != 0 {
+        g3d::semaphore_release_64(&mut pb, sem_va, sem_value);
+    }
+    write_pb(&pb, out_words, max_words, out_word_count)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nnv_ffi_encode_3d_draw_and_sem64(
+    out_words: *mut u32,
+    max_words: usize,
+    class_3d: u32,
+    rt_va: u64,
+    pitch_bytes: u32,
+    width: u32,
+    height: u32,
+    hw_fmt: u32,
+    vs_sph_va: u64,
+    vs_gprs: u32,
+    vs_cb0_va: u64,
+    vs_cb0_size: u32,
+    fs_sph_va: u64,
+    fs_gprs: u32,
+    fs_cb0_va: u64,
+    fs_cb0_size: u32,
+    vb_va: u64,
+    vb_stride: u32,
+    vb_size: u64,
+    topology: u32,
+    first_vertex: u32,
+    vertex_count: u32,
+    do_clear: i32,
+    clear_r: f32,
+    clear_g: f32,
+    clear_b: f32,
+    clear_a: f32,
+    blend_enable: i32,
+    sem_va: u64,
+    sem_value: u64,
+    out_word_count: *mut u32,
+) -> i32 {
+    if out_words.is_null() || width == 0 || height == 0 || (sem_va != 0 && (sem_va & 7) != 0) {
+        return NNV_ERR_INVALID_ARG;
+    }
+    let mut pb = PushBuf::new();
+    pb.set_object(SUBCH_3D, class_3d);
+    g3d::init_minimal_state(&mut pb, 8, 7);
+    g3d::set_color_target_pitch_wh(&mut pb, 0, rt_va, pitch_bytes, width, height, hw_fmt);
+    g3d::set_viewport_full(&mut pb, width, height);
+    if blend_enable != 0 {
+        g3d::set_blend_enabled(&mut pb, 0, true);
+        // NVC797 OGL_SRC_ALPHA (0x4302), OGL_ONE_MINUS_SRC_ALPHA (0x4303), OGL_ONE (0x4001)
+        g3d::set_blend_equations(&mut pb, 0x8006, 0x4302, 0x4303, 0x8006, 0x4001, 0x4303);
+    }
+    if do_clear != 0 {
+        g3d::clear_color_target(&mut pb, [clear_r, clear_g, clear_b, clear_a]);
+    }
+    if vs_sph_va != 0 && fs_sph_va != 0 && vertex_count > 0 {
+        g3d::bind_pipeline_shader(&mut pb, g3d::SHADER_SLOT_VS, vs_sph_va, vs_gprs);
+        if vs_cb0_va != 0 && vs_cb0_size > 0 {
+            g3d::bind_cbuf(&mut pb, g3d::BIND_GROUP_VS, 0, vs_cb0_va, vs_cb0_size);
+        }
+        g3d::bind_pipeline_shader(&mut pb, g3d::SHADER_SLOT_FS, fs_sph_va, fs_gprs);
+        if fs_cb0_va != 0 && fs_cb0_size > 0 {
+            g3d::bind_cbuf(&mut pb, g3d::BIND_GROUP_FS, 0, fs_cb0_va, fs_cb0_size);
+        }
+        if vb_va != 0 && vb_stride > 0 && vb_size > 0 {
+            g3d::bind_vertex_stream_vec4(&mut pb, 0, vb_va, vb_stride);
+            g3d::set_vertex_stream_size(&mut pb, 0, vb_size);
+            g3d::set_vertex_attrib_f32x4(&mut pb, 0, 0, 0);
+        }
+        g3d::draw_arrays(&mut pb, topology, first_vertex, vertex_count);
+    }
+    if sem_va != 0 {
+        g3d::semaphore_release_64(&mut pb, sem_va, sem_value);
+    }
+    write_pb(&pb, out_words, max_words, out_word_count)
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct NnvVertexStreamDesc {
+    pub va: u64,
+    pub size_bytes: u64,
+    pub stride: u32,
+    pub divisor: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct NnvVertexAttribDesc {
+    pub location: u32,
+    pub packed_format: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct NnvDraw3dParams {
+    pub class_3d: u32,
+    pub hw_fmt: u32,
+    pub rt_va: u64,
+    pub pitch_bytes: u32,
+    pub width: u32,
+    pub height: u32,
+    pub color_write_mask: u32,
+    pub vp_x: f32,
+    pub vp_y: f32,
+    pub vp_w: f32,
+    pub vp_h: f32,
+    pub vp_znear: f32,
+    pub vp_zfar: f32,
+    pub sc_x: u32,
+    pub sc_y: u32,
+    pub sc_w: u32,
+    pub sc_h: u32,
+    pub do_clear: i32,
+    pub clear_rgba: [f32; 4],
+    pub blend_enable: i32,
+    pub blend_color_op: u32,
+    pub blend_src_rgb: u32,
+    pub blend_dst_rgb: u32,
+    pub blend_alpha_op: u32,
+    pub blend_src_a: u32,
+    pub blend_dst_a: u32,
+    pub vs_sph_va: u64,
+    pub vs_gprs: u32,
+    pub vs_cb0_size: u32,
+    pub vs_cb0_va: u64,
+    pub fs_sph_va: u64,
+    pub fs_gprs: u32,
+    pub fs_cb0_size: u32,
+    pub fs_cb0_va: u64,
+    pub stream_count: u32,
+    pub attrib_count: u32,
+    pub streams: [NnvVertexStreamDesc; 32],
+    pub attribs: [NnvVertexAttribDesc; 16],
+    pub topology: u32,
+    pub is_indexed: i32,
+    pub ib_va: u64,
+    pub ib_size: u32,
+    pub index_format: u32,
+    pub first_elem: u32,
+    pub elem_count: u32,
+    pub sem_va: u64,
+    pub sem_value: u64,
+    pub zero_va: u64,
+    pub vs_code_bytes: u32,
+    pub fs_code_bytes: u32,
+    pub slm_va: u64,
+    pub slm_total_bytes: u32,
+    pub slm_bytes_per_warp: u32,
+    pub instance_count: u32,
+    pub base_vertex: i32,
+    pub base_instance: u32,
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nnv_ffi_encode_3d_draw_ex_and_sem64(
+    out_words: *mut u32,
+    max_words: usize,
+    params: *const NnvDraw3dParams,
+    out_word_count: *mut u32,
+) -> i32 {
+    if out_words.is_null() || params.is_null() {
+        return NNV_ERR_INVALID_ARG;
+    }
+    let p = unsafe { &*params };
+    if p.width == 0 || p.height == 0 || (p.sem_va != 0 && (p.sem_va & 7) != 0) {
+        return NNV_ERR_INVALID_ARG;
+    }
+    let mut pb = PushBuf::new();
+    pb.set_object(SUBCH_3D, p.class_3d);
+    g3d::init_minimal_state(&mut pb, 8, 7);
+    if p.slm_va != 0 && p.slm_total_bytes > 0 {
+        g3d::set_shader_local_memory(
+            &mut pb,
+            p.slm_va,
+            p.slm_total_bytes as u64,
+            p.slm_bytes_per_warp,
+        );
+    }
+    if p.zero_va != 0 {
+        g3d::set_vertex_stream_substitute(&mut pb, p.zero_va);
+    }
+    g3d::set_color_target_pitch_wh(&mut pb, 0, p.rt_va, p.pitch_bytes, p.width, p.height, p.hw_fmt);
+    g3d::set_color_write_mask(&mut pb, 0, if p.color_write_mask == 0 { 0xF } else { p.color_write_mask });
+    let vw = if p.vp_w > 0.0 { p.vp_w } else { p.width as f32 };
+    let vh = if p.vp_h > 0.0 { p.vp_h } else { p.height as f32 };
+    let zf = if p.vp_zfar > p.vp_znear { p.vp_zfar } else { 1.0 };
+    g3d::set_viewport(&mut pb, p.vp_x, p.vp_y, vw, vh, p.vp_znear, zf);
+    let sw = if p.sc_w > 0 { p.sc_w } else { p.width };
+    let sh = if p.sc_h > 0 { p.sc_h } else { p.height };
+    g3d::set_scissor(&mut pb, p.sc_x, p.sc_y, sw, sh);
+    if p.blend_enable != 0 {
+        g3d::set_blend_enabled(&mut pb, 0, true);
+        g3d::set_blend_equations(
+            &mut pb,
+            if p.blend_color_op != 0 { p.blend_color_op } else { 0x8006 },
+            if p.blend_src_rgb != 0 { p.blend_src_rgb } else { 0x4001 },
+            if p.blend_dst_rgb != 0 { p.blend_dst_rgb } else { 0x4303 },
+            if p.blend_alpha_op != 0 { p.blend_alpha_op } else { 0x8006 },
+            if p.blend_src_a != 0 { p.blend_src_a } else { 0x4001 },
+            if p.blend_dst_a != 0 { p.blend_dst_a } else { 0x4303 },
+        );
+    }
+    if p.do_clear != 0 {
+        g3d::clear_color_target_rect(&mut pb, p.width, p.height, p.clear_rgba);
+    }
+    if p.vs_sph_va != 0 && p.fs_sph_va != 0 && p.elem_count > 0 {
+        g3d::bind_pipeline_shader_with_size(&mut pb, g3d::SHADER_SLOT_VS, p.vs_sph_va, p.vs_gprs, p.vs_code_bytes);
+        if p.vs_cb0_va != 0 && p.vs_cb0_size > 0 {
+            g3d::bind_cbuf(&mut pb, g3d::BIND_GROUP_VS, 0, p.vs_cb0_va, p.vs_cb0_size);
+        }
+        g3d::bind_pipeline_shader_with_size(&mut pb, g3d::SHADER_SLOT_FS, p.fs_sph_va, p.fs_gprs, p.fs_code_bytes);
+        if p.fs_cb0_va != 0 && p.fs_cb0_size > 0 {
+            g3d::bind_cbuf(&mut pb, g3d::BIND_GROUP_FS, 0, p.fs_cb0_va, p.fs_cb0_size);
+        }
+        let sc = (p.stream_count as usize).min(p.streams.len());
+        for i in 0..sc {
+            let s = &p.streams[i];
+            if s.va != 0 && s.stride > 0 && s.size_bytes > 0 {
+                g3d::bind_vertex_stream(&mut pb, i as u32, s.va, s.stride, s.divisor);
+                g3d::set_vertex_stream_size(&mut pb, i as u32, s.size_bytes);
+            }
+        }
+        let ac = (p.attrib_count as usize).min(p.attribs.len());
+        for i in 0..ac {
+            let a = &p.attribs[i];
+            if a.location < 16 {
+                g3d::set_vertex_attrib(&mut pb, a.location, a.packed_format);
+            }
+        }
+        let inst = if p.instance_count == 0 { 1 } else { p.instance_count };
+        if p.is_indexed != 0 && p.ib_va != 0 && p.ib_size > 0 {
+            g3d::draw_indexed_instanced(
+                &mut pb,
+                p.topology,
+                p.ib_va,
+                p.ib_size,
+                p.index_format,
+                p.first_elem,
+                p.elem_count,
+                inst,
+                p.base_vertex,
+                p.base_instance,
+            );
+        } else {
+            g3d::draw_arrays_instanced(
+                &mut pb,
+                p.topology,
+                p.first_elem,
+                p.elem_count,
+                inst,
+                p.base_instance,
+            );
+        }
+    }
+    if p.sem_va != 0 {
+        g3d::semaphore_release_64(&mut pb, p.sem_va, p.sem_value);
+    }
+    write_pb(&pb, out_words, max_words, out_word_count)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nnv_ffi_encode_ce_fill_2d_and_sem64(
+    out_words: *mut u32,
+    max_words: usize,
+    class_copy: u32,
+    dst_va: u64,
+    dst_pitch: u32,
+    width_pixels: u32,
+    height_rows: u32,
+    bytes_per_pixel: u32,
+    const_a: u32,
+    const_b: u32,
+    sem_va: u64,
+    sem_value: u64,
+    out_word_count: *mut u32,
+) -> i32 {
+    if out_words.is_null()
+        || width_pixels == 0
+        || height_rows == 0
+        || !matches!(bytes_per_pixel, 1 | 2 | 4 | 8)
+        || (sem_va != 0 && (sem_va & 7) != 0)
+    {
+        return NNV_ERR_INVALID_ARG;
+    }
+    let mut pb = PushBuf::new();
+    pb.set_object(SUBCH_COPY, class_copy);
+    ce::fill_2d(
+        &mut pb,
+        dst_va,
+        dst_pitch,
+        width_pixels,
+        height_rows,
+        bytes_per_pixel,
+        const_a,
+        const_b,
+        true,
+    );
+    if sem_va != 0 {
+        ce::semaphore_release_64(&mut pb, sem_va, sem_value);
+    }
+    write_pb(&pb, out_words, max_words, out_word_count)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nnv_ffi_encode_ce_copy_2d_and_sem64(
+    out_words: *mut u32,
+    max_words: usize,
+    class_copy: u32,
+    src_va: u64,
+    src_pitch: u32,
+    dst_va: u64,
+    dst_pitch: u32,
+    row_bytes: u32,
+    rows: u32,
+    sem_va: u64,
+    sem_value: u64,
+    out_word_count: *mut u32,
+) -> i32 {
+    if out_words.is_null() || row_bytes == 0 || rows == 0 || (sem_va != 0 && (sem_va & 7) != 0) {
+        return NNV_ERR_INVALID_ARG;
+    }
+    let mut pb = PushBuf::new();
+    pb.set_object(SUBCH_COPY, class_copy);
+    ce::copy_2d(&mut pb, src_va, src_pitch, dst_va, dst_pitch, row_bytes, rows, true);
+    if sem_va != 0 {
+        ce::semaphore_release_64(&mut pb, sem_va, sem_value);
+    }
+    write_pb(&pb, out_words, max_words, out_word_count)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nnv_ffi_encode_ce_obj_copy_and_sem64(
+    out_words: *mut u32,
+    max_words: usize,
+    class_copy: u32,
+    src_va: u64,
+    dst_va: u64,
+    len_bytes: u32,
+    sem_va: u64,
+    sem_value: u64,
+    out_word_count: *mut u32,
+) -> i32 {
+    if out_words.is_null() || (sem_va != 0 && (sem_va & 7) != 0) {
+        return NNV_ERR_INVALID_ARG;
+    }
+    let mut pb = PushBuf::new();
+    pb.set_object(SUBCH_COPY, class_copy);
+    ce::copy_linear(&mut pb, src_va, dst_va, len_bytes, true);
+    if sem_va != 0 {
+        ce::semaphore_release_64(&mut pb, sem_va, sem_value);
+    }
+    write_pb(&pb, out_words, max_words, out_word_count)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nnv_ffi_encode_ce_obj_fill_and_sem64(
+    out_words: *mut u32,
+    max_words: usize,
+    class_copy: u32,
+    dst_va: u64,
+    len_bytes: u32,
+    pattern: u32,
+    sem_va: u64,
+    sem_value: u64,
+    out_word_count: *mut u32,
+) -> i32 {
+    if out_words.is_null() || (len_bytes & 3) != 0 || (sem_va != 0 && (sem_va & 7) != 0) {
+        return NNV_ERR_INVALID_ARG;
+    }
+    let mut pb = PushBuf::new();
+    pb.set_object(SUBCH_COPY, class_copy);
+    ce::fill_u32(&mut pb, dst_va, len_bytes, pattern, true);
+    if sem_va != 0 {
+        ce::semaphore_release_64(&mut pb, sem_va, sem_value);
+    }
+    write_pb(&pb, out_words, max_words, out_word_count)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nnv_ffi_patch_and_encode_compute_qmd3(
+    qmd_words_inout: *mut u32,
+    prog_va: u64,
+    grid_x: u32,
+    grid_y: u32,
+    grid_z: u32,
+    cb0_va: u64,
+    cb0_size_bytes: u32,
+    qmd_va: u64,
+    class_compute: u32,
+    slm_va: u64,
+    slm_bytes_per_tpc: u32,
+    sem_va: u64,
+    sem_value: u64,
+    out_words: *mut u32,
+    max_words: usize,
+    out_word_count: *mut u32,
+) -> i32 {
+    if qmd_words_inout.is_null() || out_words.is_null() || (qmd_va & 0xFF) != 0 {
+        return NNV_ERR_INVALID_ARG;
+    }
+    if (cb0_size_bytes & 0xF) != 0 || (sem_va != 0 && (sem_va & 7) != 0) {
+        return NNV_ERR_INVALID_ARG;
+    }
+    let qmd = unsafe { &mut *(qmd_words_inout as *mut [u32; 64]) };
+    let sem_opt = if sem_va != 0 { Some((sem_va, sem_value)) } else { None };
+    compute::qmd3_patch_launch(
+        qmd,
+        prog_va,
+        [grid_x.max(1), grid_y.max(1), grid_z.max(1)],
+        cb0_va,
+        cb0_size_bytes,
+        sem_opt,
+    );
+    let mut pb = PushBuf::new();
+    pb.set_object(SUBCH_COMPUTE, class_compute);
+    compute::init_compute(&mut pb, 8, 7, 16);
+    if slm_va != 0 && slm_bytes_per_tpc > 0 {
+        compute::set_shader_local_memory(&mut pb, slm_va, slm_bytes_per_tpc as u64);
+    }
+    compute::dispatch_qmd(&mut pb, qmd_va);
+    write_pb(&pb, out_words, max_words, out_word_count)
 }
 
 #[unsafe(no_mangle)]

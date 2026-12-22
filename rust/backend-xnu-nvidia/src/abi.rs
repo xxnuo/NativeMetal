@@ -24,6 +24,15 @@ pub const NNV_SEL_CREATE_CHANNEL: u32 = 5;
 pub const NNV_SEL_DESTROY_CHANNEL: u32 = 6;
 pub const NNV_SEL_SUBMIT_GPFIFO: u32 = 7;
 pub const NNV_SEL_WAIT_FENCE: u32 = 8;
+pub const NNV_SEL_IMPORT_USER_RANGE: u32 = 9;
+pub const NNV_SEL_SYNC_BO: u32 = 10;
+pub const NNV_SEL_DEBUG_LOG: u32 = 11;
+
+pub const NATIVE_NV_OPEN_TYPE_METAL: u32 = 0x4E56;
+pub const NATIVE_NV_BO_MEM_TYPE_FLAG: u32 = 0x8000_0000;
+
+pub const NNV_SYNC_FLAG_FOR_GPU: u32 = 1 << 0;
+pub const NNV_SYNC_FLAG_FOR_CPU: u32 = 1 << 1;
 
 pub const NNV_OK: i32 = 0;
 pub const NNV_ERR_INVALID_ARG: i32 = -1;
@@ -232,6 +241,49 @@ pub struct NativeNvidiaWaitFenceResp {
 }
 
 #[repr(C)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct NativeNvidiaImportUserRangeReq {
+    pub hdr: NativeNvidiaHeader,
+    pub user_addr: u64,
+    pub size_bytes: u64,
+    pub mem_flags: u32,
+    pub page_size_bytes: u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct NativeNvidiaImportUserRangeResp {
+    pub status: i32,
+    pub bo_handle: u32,
+    pub gpu_va: u64,
+    pub mapped_bytes: u64,
+}
+
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct NativeNvidiaSyncBoReq {
+    pub hdr: NativeNvidiaHeader,
+    pub bo_handle: u32,
+    pub sync_flags: u32,
+    pub offset_bytes: u64,
+    pub length_bytes: u64,
+}
+
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct NativeNvidiaSyncBoResp {
+    pub status: i32,
+    pub reserved: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct NativeNvidiaDebugLogReq {
+    pub hdr: NativeNvidiaHeader,
+    pub message: [u8; 240],
+}
+
+#[repr(C)]
 #[derive(Clone, Copy)]
 pub struct NativeNvidiaFencePage {
     pub magic: u32,
@@ -331,6 +383,10 @@ const _: () = {
     assert!(size_of::<NativeNvidiaSubmitReq>() == 1064);
     assert!(size_of::<NativeNvidiaSubmitReq>() <= NATIVE_NV_MIG_MAX_BYTES);
     assert!(size_of::<NativeNvidiaWaitFenceReq>() <= NATIVE_NV_MIG_MAX_BYTES);
+    assert!(size_of::<NativeNvidiaImportUserRangeReq>() <= NATIVE_NV_MIG_MAX_BYTES);
+    assert!(size_of::<NativeNvidiaSyncBoReq>() <= NATIVE_NV_MIG_MAX_BYTES);
+    assert!(size_of::<NativeNvidiaDebugLogReq>() == 256);
+    assert!(size_of::<NativeNvidiaDebugLogReq>() <= NATIVE_NV_MIG_MAX_BYTES);
     assert!(size_of::<NativeNvidiaFencePage>() == 4096);
     assert!(size_of::<NgpMode>() == 40);
     assert!(size_of::<NgpPresent>() == 32);

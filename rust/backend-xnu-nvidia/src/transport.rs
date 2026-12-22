@@ -32,6 +32,16 @@ pub trait NvidiaXnuTransport: Send {
 
     fn unmap_fence_page(&mut self, _ptr: *const NativeNvidiaFencePage) {}
 
+    /// Map a kernel-allocated BO into userspace CPU address space (uncached coherent).
+    fn map_bo_cpu(&mut self, _bo_handle: u32) -> Result<(u64, u64), XnuNvidiaError> {
+        Err(XnuNvidiaError::Unsupported("CPU BO mapping unavailable"))
+    }
+
+    /// Unmap a previously mapped BO CPU region.
+    fn unmap_bo_cpu(&mut self, _bo_handle: u32, _addr: u64) -> Result<(), XnuNvidiaError> {
+        Ok(())
+    }
+
     /// Import an `IOSurface` backing handle into the accelerator's BO namespace.
     fn import_iosurface(&mut self, desc: &IosurfaceImportDesc) -> Result<u32, XnuNvidiaError>;
 
@@ -187,6 +197,48 @@ pub mod iokit {
                     );
                 }
             }
+        }
+
+        fn map_bo_cpu(&mut self, bo_handle: u32) -> Result<(u64, u64), XnuNvidiaError> {
+            if bo_handle == 0 || (bo_handle & NATIVE_NV_BO_MEM_TYPE_FLAG) != 0 {
+                return Err(XnuNvidiaError::InvalidArgument("invalid bo_handle for CPU map"));
+            }
+            let mem_type = NATIVE_NV_BO_MEM_TYPE_FLAG | bo_handle;
+            let mut addr: MachVmAddress = 0;
+            let mut size: MachVmSize = 0;
+            let kr = unsafe {
+                IOConnectMapMemory64(
+                    self.accel_connect,
+                    mem_type,
+                    mach_task_self(),
+                    &mut addr,
+                    &mut size,
+                    K_IO_MAP_ANYWHERE,
+                )
+            };
+            if kr != KERN_SUCCESS || addr == 0 || size == 0 {
+                return Err(XnuNvidiaError::IoKit(kr));
+            }
+            Ok((addr, size))
+        }
+
+        fn unmap_bo_cpu(&mut self, bo_handle: u32, addr: u64) -> Result<(), XnuNvidiaError> {
+            if bo_handle == 0 || addr == 0 {
+                return Ok(());
+            }
+            let mem_type = NATIVE_NV_BO_MEM_TYPE_FLAG | bo_handle;
+            let kr = unsafe {
+                IOConnectUnmapMemory64(
+                    self.accel_connect,
+                    mem_type,
+                    mach_task_self(),
+                    addr as MachVmAddress,
+                )
+            };
+            if kr != KERN_SUCCESS {
+                return Err(XnuNvidiaError::IoKit(kr));
+            }
+            Ok(())
         }
 
         fn import_iosurface(&mut self, desc: &IosurfaceImportDesc) -> Result<u32, XnuNvidiaError> {

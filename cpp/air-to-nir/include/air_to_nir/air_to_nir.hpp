@@ -65,6 +65,7 @@ struct LoweringOptions {
     std::unordered_map<std::string, LinkedFunctionTarget> linked_functions;
     std::unordered_map<uint32_t, std::vector<LinkedFunctionTarget>> visible_function_tables;
     std::unordered_map<std::string, StitchGraphDef> stitched_functions;
+    std::unordered_map<std::string, uint32_t> frag_input_location_by_tag;
     std::string standalone_stitch_symbol;
     uint32_t mtlb_function_count = 0; // Functions in the caller's MTLB (diagnostics only)
 };
@@ -114,6 +115,7 @@ struct LoweredReflectionMeta {
     std::vector<NmAirFuncConstInfo> func_constants;
     std::vector<NmAirInlineSamplerInfo> inline_samplers;
     std::unordered_map<uint32_t, uint32_t> output_compmask_by_slot;
+    std::unordered_map<uint32_t, uint32_t> input_compmask_by_slot;
     std::unordered_map<uint32_t, std::string> input_name_by_slot;
     std::unordered_map<uint32_t, std::string> output_name_by_slot;
     std::unordered_map<uint32_t, uint32_t> input_interp_by_slot;

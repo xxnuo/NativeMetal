@@ -16,9 +16,22 @@ extern "C" {
 #define NM_NAK_CACHE_MAGIC          UINT32_C(0x4B4E4D4E) /* "NMNK" LE */
 #define NM_NAK_MAX_SPH_DWORDS       UINT32_C(32)
 #define NM_NAK_MAX_QMD_DWORDS       UINT32_C(96)
-#define NM_NAK_CB0_MAX_BUF_SLOTS    UINT32_C(32)
-#define NM_NAK_CB0_NUM_WG_OFFSET    UINT32_C(512) /* vec3<u32> num_workgroups */
-#define NM_NAK_CB0_ROOT_SIZE_BYTES  UINT32_C(1024)
+#define NM_NAK_CB0_MAX_BUF_SLOTS        UINT32_C(32)
+#define NM_NAK_CB0_NUM_WG_OFFSET        UINT32_C(512)  /* vec3<u32> num_workgroups (dword 128..130) */
+#define NM_NAK_CB0_TEX_OFFSET           UINT32_C(528)  /* 128 x 16B texture descriptors (dword 132..643) */
+#define NM_NAK_CB0_MAX_TEX_SLOTS        UINT32_C(128)
+#define NM_NAK_CB0_FB_FETCH_OFFSET      UINT32_C(2576) /* 8 x 16B [[color(0..7)]] FB-fetch descriptors (dword 644..675) */
+#define NM_NAK_CB0_MAX_FB_FETCH_SLOTS   UINT32_C(8)
+#define NM_NAK_CB0_WG_SIZE_OFFSET       UINT32_C(2704) /* vec3<u32> workgroup_size (dword 676..678) */
+#define NM_NAK_CB0_SAMPLER_OFFSET       UINT32_C(2720) /* 16 x u32 sampler flags (dword 680..695, bit31=valid) */
+#define NM_NAK_CB0_IMAGEBLOCK_OFFSET    UINT32_C(2784) /* vec3<u32> [width, height, dyn_shared_base] (dword 696..698) */
+#define NM_NAK_CB0_ROOT_SIZE_BYTES      UINT32_C(4096)
+#define NM_NAK_MAX_VARYING_LINKS    UINT32_C(32)
+
+typedef struct NmNakVaryingLink {
+    uint32_t location; /* 0..31 -> VARYING_SLOT_VAR0 + location */
+    char     tag[64];  /* exact AIR stage_io_tag, e.g. "user(v_color)" */
+} NmNakVaryingLink;
 
 typedef struct NmNakCompiler NmNakCompiler;
 
@@ -87,9 +100,29 @@ NmAirStatus nm_nak_compiler_create(uint32_t chip_id, NmNakCompiler **out_compile
 void        nm_nak_compiler_destroy(NmNakCompiler *compiler);
 const char *nm_nak_compiler_revision(void);
 
+NmAirStatus nm_nak_metallib_list_functions(const uint8_t *metallib_bytes,
+                                           size_t metallib_size,
+                                           int verify_sha256,
+                                           NmAirFunctionDesc **out_funcs,
+                                           uint32_t *out_count);
+void        nm_nak_metallib_free_functions(NmAirFunctionDesc *funcs);
+
+NmAirStatus nm_nak_metallib_list_function_constants(const uint8_t *metallib_bytes,
+                                                    size_t metallib_size,
+                                                    const char *function_name,
+                                                    NmAirFuncConstInfo **out_fcs,
+                                                    uint32_t *out_count);
+void        nm_nak_metallib_free_function_constants(NmAirFuncConstInfo *fcs);
+
 NmAirStatus nm_nak_compile(NmNakCompiler *compiler,
                            const NmAirCompileRequest *req,
                            NmNakCompiledShader *out_shader);
+
+NmAirStatus nm_nak_compile_linked(NmNakCompiler *compiler,
+                                  const NmAirCompileRequest *req,
+                                  const NmNakVaryingLink *vs_out_varyings,
+                                  uint32_t vs_out_varying_count,
+                                  NmNakCompiledShader *out_shader);
 
 void        nm_nak_shader_free(NmNakCompiledShader *shader);
 
@@ -97,6 +130,12 @@ void        nm_nak_shader_free(NmNakCompiledShader *shader);
 NmAirStatus      nm_nak_cache_compute_key(uint32_t chip_id,
                                           const NmAirCompileRequest *req,
                                           NmAirCacheKey *out_key);
+
+NmAirStatus      nm_nak_cache_compute_key_linked(uint32_t chip_id,
+                                                 const NmAirCompileRequest *req,
+                                                 const NmNakVaryingLink *vs_out_varyings,
+                                                 uint32_t vs_out_varying_count,
+                                                 NmAirCacheKey *out_key);
 
 NmAirCacheStatus nm_nak_cache_load(const char *cache_dir,
                                    uint32_t chip_id,
@@ -112,6 +151,14 @@ NmAirStatus      nm_nak_compile_cached(NmNakCompiler *compiler,
                                        const NmAirCompileRequest *req,
                                        NmNakCompiledShader *out_shader,
                                        int *out_cache_hit);
+
+NmAirStatus      nm_nak_compile_cached_linked(NmNakCompiler *compiler,
+                                              const char *cache_dir,
+                                              const NmAirCompileRequest *req,
+                                              const NmNakVaryingLink *vs_out_varyings,
+                                              uint32_t vs_out_varying_count,
+                                              NmNakCompiledShader *out_shader,
+                                              int *out_cache_hit);
 
 #ifdef __cplusplus
 }

@@ -175,6 +175,107 @@ impl<T: NvidiaXnuTransport> NvidiaXnuDevice<T> {
         Ok(())
     }
 
+    pub fn map_bo_cpu(&mut self, bo_handle: u32) -> Result<(u64, u64), XnuNvidiaError> {
+        self.transport.map_bo_cpu(bo_handle)
+    }
+
+    pub fn unmap_bo_cpu(&mut self, bo_handle: u32, addr: u64) -> Result<(), XnuNvidiaError> {
+        self.transport.unmap_bo_cpu(bo_handle, addr)
+    }
+
+    pub fn import_user_range(
+        &mut self,
+        user_addr: u64,
+        size_bytes: u64,
+        mem_flags: u32,
+        page_size_bytes: u32,
+    ) -> Result<MappedBo, XnuNvidiaError> {
+        if user_addr == 0 || size_bytes == 0 {
+            return Err(XnuNvidiaError::InvalidArgument("empty user range"));
+        }
+        let req = NativeNvidiaImportUserRangeReq {
+            hdr: NativeNvidiaHeader::new(
+                NNV_SEL_IMPORT_USER_RANGE,
+                core::mem::size_of::<NativeNvidiaImportUserRangeReq>(),
+            ),
+            user_addr,
+            size_bytes,
+            mem_flags,
+            page_size_bytes,
+        };
+        let mut resp = NativeNvidiaImportUserRangeResp::default();
+        let got = self.transport.call_struct_method(
+            NNV_SEL_IMPORT_USER_RANGE,
+            as_bytes(&req),
+            as_bytes_mut(&mut resp),
+        )?;
+        if got < core::mem::size_of::<NativeNvidiaImportUserRangeResp>() {
+            return Err(XnuNvidiaError::ShortReply {
+                expected: core::mem::size_of::<NativeNvidiaImportUserRangeResp>(),
+                got,
+            });
+        }
+        if resp.status != NNV_OK {
+            return Err(XnuNvidiaError::AbiStatus(resp.status));
+        }
+        Ok(MappedBo {
+            handle: resp.bo_handle,
+            gpu_va: resp.gpu_va,
+            bytes: resp.mapped_bytes,
+        })
+    }
+
+    pub fn sync_bo(
+        &mut self,
+        bo_handle: u32,
+        sync_flags: u32,
+        offset_bytes: u64,
+        length_bytes: u64,
+    ) -> Result<(), XnuNvidiaError> {
+        let req = NativeNvidiaSyncBoReq {
+            hdr: NativeNvidiaHeader::new(
+                NNV_SEL_SYNC_BO,
+                core::mem::size_of::<NativeNvidiaSyncBoReq>(),
+            ),
+            bo_handle,
+            sync_flags,
+            offset_bytes,
+            length_bytes,
+        };
+        let mut resp = NativeNvidiaSyncBoResp::default();
+        let got = self.transport.call_struct_method(
+            NNV_SEL_SYNC_BO,
+            as_bytes(&req),
+            as_bytes_mut(&mut resp),
+        )?;
+        if got < core::mem::size_of::<NativeNvidiaSyncBoResp>() {
+            return Err(XnuNvidiaError::ShortReply {
+                expected: core::mem::size_of::<NativeNvidiaSyncBoResp>(),
+                got,
+            });
+        }
+        if resp.status != NNV_OK {
+            return Err(XnuNvidiaError::AbiStatus(resp.status));
+        }
+        Ok(())
+    }
+
+    pub fn debug_log(&mut self, msg: &str) {
+        let mut req = NativeNvidiaDebugLogReq {
+            hdr: NativeNvidiaHeader::new(
+                NNV_SEL_DEBUG_LOG,
+                core::mem::size_of::<NativeNvidiaDebugLogReq>(),
+            ),
+            message: [0u8; 240],
+        };
+        let bytes = msg.as_bytes();
+        let n = bytes.len().min(239);
+        req.message[..n].copy_from_slice(&bytes[..n]);
+        let _ = self
+            .transport
+            .call_struct_method(NNV_SEL_DEBUG_LOG, as_bytes(&req), &mut []);
+    }
+
     pub fn import_and_map_iosurface(
         &mut self,
         desc: &IosurfaceImportDesc,

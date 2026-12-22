@@ -272,6 +272,7 @@ pub mod ce {
     pub const LINE_LENGTH_IN: u32 = 0x0418;
     pub const LINE_COUNT: u32 = 0x041c;
     pub const SET_REMAP_CONST_A: u32 = 0x0700;
+    pub const SET_REMAP_CONST_B: u32 = 0x0704;
     pub const SET_REMAP_COMPONENTS: u32 = 0x0708;
 
     pub const XFER_NONE: u32 = 0;
@@ -303,6 +304,40 @@ pub mod ce {
         pb.mthd1(SUBCH_COPY, LAUNCH_DMA, dma);
     }
 
+    /// 2D strided pitch-linear DMA rectangle copy (`MULTI_LINE_ENABLE`).
+    pub fn copy_2d(
+        pb: &mut PushBuf,
+        src_va: u64,
+        src_pitch: u32,
+        dst_va: u64,
+        dst_pitch: u32,
+        row_bytes: u32,
+        rows: u32,
+        flush: bool,
+    ) {
+        const MULTI_LINE_ENABLE: u32 = 1 << 9;
+        pb.inc(
+            SUBCH_COPY,
+            OFFSET_IN_UPPER,
+            &[
+                (src_va >> 32) as u32,
+                src_va as u32,
+                (dst_va >> 32) as u32,
+                dst_va as u32,
+                src_pitch,
+                dst_pitch,
+                row_bytes,
+                rows,
+            ],
+        );
+        let dma = XFER_NON_PIPELINED
+            | SRC_PITCH
+            | DST_PITCH
+            | MULTI_LINE_ENABLE
+            | if flush { FLUSH_ENABLE } else { 0 };
+        pb.mthd1(SUBCH_COPY, LAUNCH_DMA, dma);
+    }
+
     /// 32-bit constant pattern fill via CE REMAP_CONST_A (`len_bytes` must be multiple of 4).
     pub fn fill_u32(pb: &mut PushBuf, dst_va: u64, len_bytes: u32, pattern: u32, flush: bool) {
         assert_eq!(len_bytes & 3, 0, "fill_u32 length must be multiple of 4");
@@ -326,6 +361,69 @@ pub mod ce {
         let dma = XFER_NON_PIPELINED
             | SRC_PITCH
             | DST_PITCH
+            | REMAP_ENABLE
+            | if flush { FLUSH_ENABLE } else { 0 };
+        pb.mthd1(SUBCH_COPY, LAUNCH_DMA, dma);
+    }
+
+    /// 2D strided constant-pattern remap fill (`bytes_per_pixel` in {1, 2, 4, 8}).
+    pub fn fill_2d(
+        pb: &mut PushBuf,
+        dst_va: u64,
+        dst_pitch: u32,
+        width_pixels: u32,
+        height_rows: u32,
+        bytes_per_pixel: u32,
+        const_a: u32,
+        const_b: u32,
+        flush: bool,
+    ) {
+        const MULTI_LINE_ENABLE: u32 = 1 << 9;
+        let (remap, emit_b, ca) = match bytes_per_pixel {
+            1 => (
+                4u32 | (6u32 << 4) | (6u32 << 8) | (6u32 << 12) | (0u32 << 16) | (0u32 << 24),
+                false,
+                const_a & 0xFF,
+            ),
+            2 => (
+                4u32 | (6u32 << 4) | (6u32 << 8) | (6u32 << 12) | (1u32 << 16) | (0u32 << 24),
+                false,
+                const_a & 0xFFFF,
+            ),
+            4 => (
+                4u32 | (4u32 << 4) | (4u32 << 8) | (4u32 << 12) | (3u32 << 16) | (0u32 << 24),
+                false,
+                const_a,
+            ),
+            8 => (
+                4u32 | (5u32 << 4) | (6u32 << 8) | (6u32 << 12) | (3u32 << 16) | (1u32 << 24),
+                true,
+                const_a,
+            ),
+            _ => panic!("fill_2d unsupported bytes_per_pixel: {bytes_per_pixel}"),
+        };
+        if emit_b {
+            pb.inc(SUBCH_COPY, SET_REMAP_CONST_A, &[ca, const_b]);
+        } else {
+            pb.mthd1(SUBCH_COPY, SET_REMAP_CONST_A, ca);
+        }
+        pb.mthd1(SUBCH_COPY, SET_REMAP_COMPONENTS, remap);
+        pb.inc(
+            SUBCH_COPY,
+            OFFSET_OUT_UPPER,
+            &[
+                (dst_va >> 32) as u32,
+                dst_va as u32,
+                dst_pitch,
+                dst_pitch,
+                width_pixels,
+                height_rows,
+            ],
+        );
+        let dma = XFER_NON_PIPELINED
+            | SRC_PITCH
+            | DST_PITCH
+            | if height_rows > 1 { MULTI_LINE_ENABLE } else { 0 }
             | REMAP_ENABLE
             | if flush { FLUSH_ENABLE } else { 0 };
         pb.mthd1(SUBCH_COPY, LAUNCH_DMA, dma);
@@ -446,6 +544,15 @@ pub mod compute {
         pb.immd(SUBCH_COMPUTE, 0x0298, 0); // INVALIDATE_SKED_CACHES
     }
 
+    pub fn set_shader_local_memory(pb: &mut PushBuf, slm_va: u64, slm_bytes_per_tpc: u64) {
+        pb.inc(SUBCH_COMPUTE, SET_SHADER_LOCAL_MEMORY_A, &[(slm_va >> 32) as u32, slm_va as u32]);
+        pb.inc(
+            SUBCH_COMPUTE,
+            SET_SHADER_LOCAL_MEMORY_NON_THROTTLED_A,
+            &[(slm_bytes_per_tpc >> 32) as u32, slm_bytes_per_tpc as u32, 0xff],
+        );
+    }
+
     pub fn dispatch_qmd(pb: &mut PushBuf, qmd_va: u64) {
         assert_eq!(qmd_va & 0xFF, 0, "QMD address must be 256B aligned");
         pb.mthd1(SUBCH_COMPUTE, INVALIDATE_SHADER_CACHES_NO_WFI, (1 << 0) | (1 << 4) | (1 << 12));
@@ -455,11 +562,12 @@ pub mod compute {
     }
 
     pub fn semaphore_release_32(pb: &mut PushBuf, sem_va: u64, value: u32) {
-        // NVC7C0_REPORT_SEMAPHORE_EXECUTE: OPERATION=RELEASE(0), AWAKEN=bit 2, STRUCTURE_SIZE=ONE_WORD(1<<3)
+        // NVC7C0_REPORT_SEMAPHORE_EXECUTE: OPERATION=RELEASE(0), AWAKEN=0 (asserting AWAKEN
+        // raises GR_INTR=0x2 and stalls GR0 FE on GA10B), STRUCTURE_SIZE=ONE_WORD(1<<3).
         pb.inc(
             SUBCH_COMPUTE,
             SET_REPORT_SEMAPHORE_PAYLOAD_LOWER,
-            &[value, 0, sem_va as u32, (sem_va >> 32) as u32, (1 << 2) | (1 << 3)],
+            &[value, 0, sem_va as u32, (sem_va >> 32) as u32, 1 << 3],
         );
     }
 }
@@ -524,6 +632,18 @@ pub mod g3d {
         height: u32,
         hw_fmt: u32,
     ) {
+        set_color_target_pitch_wh(pb, rt_idx, va, pitch_bytes, pitch_bytes / 4, height, hw_fmt);
+    }
+
+    pub fn set_color_target_pitch_wh(
+        pb: &mut PushBuf,
+        rt_idx: u32,
+        va: u64,
+        pitch_bytes: u32,
+        width: u32,
+        height: u32,
+        hw_fmt: u32,
+    ) {
         let base = SET_COLOR_TARGET_A_BASE + rt_idx * 64;
         pb.inc(
             SUBCH_3D,
@@ -537,12 +657,14 @@ pub mod g3d {
                 1 << 12, // MEMORY_LAYOUT_PITCH
                 1,       // THIRD_DIMENSION
                 0,       // ARRAY_PITCH
+                0,       // SET_COLOR_TARGET_LAYER (0x0820)
             ],
         );
+        pb.mthd1(SUBCH_3D, 0x19e0 + rt_idx * 4, 0); // SET_COLOR_COMPRESSION = ENABLE_FALSE
         pb.mthd1(SUBCH_3D, SET_CT_SELECT, 1 | (rt_idx << 4));
         pb.mthd1(SUBCH_3D, SET_CT_WRITE_BASE + rt_idx * 4, 1 | (1 << 4) | (1 << 8) | (1 << 12));
         pb.mthd1(SUBCH_3D, SET_ZT_SELECT, 0);
-        pb.mthd1(SUBCH_3D, SET_SURFACE_CLIP_HORIZONTAL, (pitch_bytes / 4) << 16);
+        pb.mthd1(SUBCH_3D, SET_SURFACE_CLIP_HORIZONTAL, width << 16);
         pb.mthd1(SUBCH_3D, SET_SURFACE_CLIP_VERTICAL, height << 16);
     }
 
@@ -578,7 +700,45 @@ pub mod g3d {
 
     pub fn init_minimal_state(pb: &mut PushBuf, spa_major: u32, spa_minor: u32) {
         pb.mthd1(SUBCH_3D, SET_SPA_VERSION, (spa_major << 8) | spa_minor);
-        pb.mthd1(SUBCH_3D, SET_SHADER_EXCEPTIONS, 0);
+        // Never emit SW/firmware method 0x1528 (SET_SHADER_EXCEPTIONS): GA10B raises GR_INTR=0x10 and halts FE.
+        pb.mthd1(SUBCH_3D, 0x0360, 0x2016_4010); // SET_SUBTILING_PERF_KNOB_A
+        pb.mthd1(SUBCH_3D, 0x0364, 0x20); // SET_SUBTILING_PERF_KNOB_B
+        pb.mthd1(SUBCH_3D, 0x0754, 0x1); // SET_HYBRID_ANTI_ALIAS_CONTROL = PASSES=1, CENTROID=PER_FRAGMENT
+        pb.mthd1(SUBCH_3D, 0x15d0, 0); // SET_ANTI_ALIAS = SAMPLES_MODE_1X1
+        pb.mthd1(SUBCH_3D, 0x153c, 0); // SET_ANTI_ALIAS_ALPHA_CONTROL = DISABLE
+        pb.mthd1(SUBCH_3D, SET_ANTI_ALIAS_ENABLE, 1);
+        pb.mthd1(SUBCH_3D, 0x1590, 0x3f); // SET_ACTIVE_ZCULL_REGION = 0x3f
+        pb.mthd1(SUBCH_3D, 0x194c, 0); // SET_WINDOW_CLIP_ENABLE = FALSE
+        pb.mthd1(SUBCH_3D, 0x1944, 0); // SET_RENDER_ENABLE_OVERRIDE = USE_RENDER_ENABLE
+        pb.mthd1(SUBCH_3D, 0x1138, 1); // SET_POST_PS_INITIAL_COVERAGE = TRUE
+        pb.mthd1(SUBCH_3D, 0x11f0, 0); // SET_OFFSET_RENDER_TARGET_INDEX = FALSE
+        pb.mthd1(SUBCH_3D, 0x0300, 0x3); // SET_PS_OUTPUT_SAMPLE_MASK_USAGE = ENABLE | QUALIFY_BY_AA
+        pb.inc(
+            SUBCH_3D,
+            0x0280, // SET_VARIABLE_PIXEL_RATE_SAMPLE_ORDER(0..12)
+            &[
+                0xa23eb139, 0xfb72ea61, 0xd950c843, 0x88fac4e5, 0x1ab3e1b6, 0xa98fedc2,
+                0x2107654b, 0xe0539773, 0x698badcf, 0x71032547, 0xdef05397, 0x56789abc,
+                0x00001234,
+            ],
+        );
+        pb.mthd1(SUBCH_3D, 0x02cc, 0x2); // SET_VARIABLE_PIXEL_RATE_SHADING_TABLE_SELECT = FROM_CONSTANT
+        pb.mthd1(SUBCH_3D, 0x1450, 0x8 | (96 << 16)); // SET_PS_WARP_WATERMARKS
+        pb.mthd1(SUBCH_3D, 0x1454, 0x80 | (0x1000 << 16)); // SET_PS_REGISTER_WATERMARKS
+        pb.mthd1(SUBCH_3D, 0x0f90, 1); // SET_SINGLE_CT_WRITE_CONTROL = TRUE
+        pb.mthd1(SUBCH_3D, 0x135c, 0); // SET_SINGLE_ROP_CONTROL = FALSE
+        pb.mthd1(SUBCH_3D, 0x12d4, 0x1d01); // SET_SHADE_MODE = OGL_SMOOTH
+        pb.mthd1(SUBCH_3D, 0x13a8, 0); // SET_PS_SATURATE = FALSE
+        pb.mthd1(SUBCH_3D, 0x2600, 1); // SET_COLOR_CLAMP = TRUE
+        pb.mthd1(SUBCH_3D, 0x15cc, 0); // SET_RT_LAYER = 0
+        pb.mthd1(SUBCH_3D, 0x0210, 0); // SET_API_MANDATED_EARLY_Z = FALSE
+        pb.mthd1(SUBCH_3D, 0x0f1c, 0); // SET_POST_Z_PS_IMASK = FALSE
+        pb.mthd1(SUBCH_3D, 0x196c, 0); // SET_ZCULL_BOUNDS = FALSE
+        pb.mthd1(SUBCH_3D, 0x1510, 0); // SET_USER_CLIP_ENABLE = 0
+        pb.mthd1(SUBCH_3D, 0x1518, 1.0f32.to_bits()); // SET_POINT_SIZE = 1.0
+        pb.mthd1(SUBCH_3D, 0x1910, 1); // SET_ATTRIBUTE_POINT_SIZE = ENABLE_TRUE
+        pb.mthd1(SUBCH_3D, 0x1520, 1); // SET_POINT_SPRITE = ENABLE_TRUE
+        pb.mthd1(SUBCH_3D, 0x1604, 1 << 2); // SET_POINT_SPRITE_SELECT = RMODE_ZERO | ORIGIN_TOP
         pb.mthd1(SUBCH_3D, 0x037c, 1); // SET_RASTER_ENABLE = TRUE
         pb.mthd1(SUBCH_3D, 0x1918, 0); // OGL_SET_CULL = DISABLE
         pb.mthd1(SUBCH_3D, 0x0fac, 1); // SET_CT_MRT_ENABLE = TRUE
@@ -592,11 +752,60 @@ pub mod g3d {
         pb.mthd1(SUBCH_3D, SET_DEPTH_TEST, 0);
         pb.mthd1(SUBCH_3D, SET_ALPHA_TEST, 0);
         pb.mthd1(SUBCH_3D, SET_STENCIL_TEST, 0);
-        pb.mthd1(SUBCH_3D, SET_ANTI_ALIAS_ENABLE, 0);
         for slot in [0u32, 2, 3, 4] {
             pb.mthd1(SUBCH_3D, SET_PIPELINE_SHADER_BASE + slot * 64, slot << 4);
         }
+        // Reset inactive vertex attributes (SOURCE_INACTIVE | R32_G32_B32_A32 | NUM_FLOAT) and all 32 streams.
+        for attr in 0u32..16u32 {
+            pb.mthd1(SUBCH_3D, SET_VERTEX_ATTRIBUTE_A_BASE + attr * 4, 0x3820_0040);
+        }
+        for stream in 0u32..32u32 {
+            pb.mthd1(SUBCH_3D, SET_VERTEX_STREAM_A_FORMAT_BASE + stream * 16, 0);
+        }
+        pb.mthd1(SUBCH_3D, 0x1644, 0); // SET_DA_PRIMITIVE_RESTART = FALSE
+        pb.mthd1(SUBCH_3D, 0x1118, 0); // SET_VERTEX_ID_BASE = 0
+        pb.mthd1(SUBCH_3D, 0x1434, 0); // SET_GLOBAL_BASE_VERTEX_INDEX = 0
+        pb.mthd1(SUBCH_3D, 0x133c, 1); // SET_BLEND_SEPARATE_FOR_ALPHA = TRUE
+        pb.mthd1(SUBCH_3D, 0x077c, 0xFF00_0000); // SET_SHADER_LOCAL_MEMORY_WINDOW
+        pb.mthd1(SUBCH_3D, 0x030c, 0); // SET_RENDER_ENABLE_CONTROL = FALSE
+        pb.mthd1(SUBCH_3D, 0x1558, 1); // SET_RENDER_ENABLE_C = MODE_TRUE
+        pb.mthd1(SUBCH_3D, 0x114c, 0); // SET_MESH_CONTROL = FALSE
+        pb.mthd1(SUBCH_3D, 0x1948, 0); // SET_PRIMITIVE_TOPOLOGY_CONTROL = USE_TOPOLOGY_IN_BEGIN_METHODS
+        pb.inc(SUBCH_3D, 0x19e0, &[0; 8]); // SET_COLOR_COMPRESSION(0..7) = ENABLE_FALSE
+        pb.mthd1(SUBCH_3D, 0x19cc, 0); // SET_Z_COMPRESSION = ENABLE_FALSE
+        for rt in 1u32..8u32 {
+            pb.mthd1(SUBCH_3D, SET_COLOR_TARGET_A_BASE + rt * 64 + 0x10, 0); // DISABLED
+        }
+        // SET_L2_CACHE_CONTROL_FOR_ROP_* = POLICY_EVICT_NORMAL (1 << 4 = 0x10)
+        pb.mthd1(SUBCH_3D, 0x0218, 0x10);
+        pb.mthd1(SUBCH_3D, 0x10fc, 0x10);
+        pb.mthd1(SUBCH_3D, 0x1290, 0x10);
+        pb.mthd1(SUBCH_3D, 0x12d8, 0x10);
+        pb.mthd1(SUBCH_3D, 0x12dc, 0x10);
+        pb.mthd1(SUBCH_3D, 0x164c, 1 << 12); // SET_DA_OUTPUT = VERTEX_ID_USES_ARRAY_START_TRUE
+        pb.mthd1(SUBCH_3D, 0x1438, 0); // SET_GLOBAL_BASE_INSTANCE_INDEX = 0
+        for i in 0u32..16u32 {
+            pb.mthd1(SUBCH_3D, 0x2a00 + i * 16, 0); // SET_VARIABLE_PIXEL_RATE_SHADING_CONTROL(i) = FALSE
+        }
         pb.mthd1(SUBCH_3D, INVALIDATE_SHADER_CACHES_NO_WFI, (1 << 0) | (1 << 4) | (1 << 12));
+    }
+
+    pub fn set_shader_local_memory(pb: &mut PushBuf, slm_va: u64, slm_total_bytes: u64, slm_bytes_per_warp: u32) {
+        pb.inc(
+            SUBCH_3D,
+            SET_SHADER_LOCAL_MEMORY_A,
+            &[
+                (slm_va >> 32) as u32,
+                slm_va as u32,
+                (slm_total_bytes >> 32) as u32,
+                slm_total_bytes as u32,
+                slm_bytes_per_warp,
+            ],
+        );
+    }
+
+    pub fn set_vertex_stream_substitute(pb: &mut PushBuf, zero_va: u64) {
+        pb.inc(SUBCH_3D, 0x0f84, &[(zero_va >> 32) as u32, zero_va as u32]);
     }
 
     pub fn set_vertex_stream_size(pb: &mut PushBuf, stream: u32, size_bytes: u64) {
@@ -619,14 +828,34 @@ pub mod g3d {
         pb.mthd1(SUBCH_3D, CLEAR_SURFACE, (1 << 2) | (1 << 3) | (1 << 4) | (1 << 5));
     }
 
+    pub fn clear_color_target_rect(pb: &mut PushBuf, width: u32, height: u32, rgba: [f32; 4]) {
+        pb.mthd1(SUBCH_3D, 0x194c, 0); // SET_WINDOW_CLIP_ENABLE = FALSE
+        pb.mthd1(SUBCH_3D, 0x1944, 1); // SET_RENDER_ENABLE_OVERRIDE = MODE_ALWAYS_RENDER
+        pb.mthd1(SUBCH_3D, 0x10f8, 1 << 4); // SET_CLEAR_SURFACE_CONTROL = USE_CLEAR_RECT_TRUE
+        pb.inc(SUBCH_3D, 0x0d6c, &[width << 16, height << 16]); // SET_CLEAR_RECT_HORIZONTAL/VERTICAL
+        clear_color_target(pb, rgba);
+        pb.mthd1(SUBCH_3D, 0x1944, 0); // SET_RENDER_ENABLE_OVERRIDE = MODE_USE_RENDER_ENABLE
+    }
+
     pub fn bind_pipeline_shader(pb: &mut PushBuf, slot: u32, sph_plus_sass_va: u64, num_gprs: u32) {
+        bind_pipeline_shader_with_size(pb, slot, sph_plus_sass_va, num_gprs, 256);
+    }
+
+    pub fn bind_pipeline_shader_with_size(
+        pb: &mut PushBuf,
+        slot: u32,
+        sph_plus_sass_va: u64,
+        num_gprs: u32,
+        code_bytes: u32,
+    ) {
         let base = SET_PIPELINE_SHADER_BASE + slot * 64;
         pb.mthd1(SUBCH_3D, base, 1 | (slot << 4));
         pb.mthd1(SUBCH_3D, base + 0x0c, num_gprs & 0x1FF);
         let group = if slot == SHADER_SLOT_FS { BIND_GROUP_FS } else { BIND_GROUP_VS };
         pb.mthd1(SUBCH_3D, base + 0x10, group); // SET_PIPELINE_BINDING
         pb.inc(SUBCH_3D, base + 0x14, &[(sph_plus_sass_va >> 32) as u32, sph_plus_sass_va as u32]);
-        pb.mthd1(SUBCH_3D, base + 0x1c, 1); // SET_PIPELINE_PROGRAM_PREFETCH (1 x 256B block)
+        let blocks = ((code_bytes.max(256) + 255) / 256).min(127);
+        pb.mthd1(SUBCH_3D, base + 0x1c, blocks); // SET_PIPELINE_PROGRAM_PREFETCH
     }
 
     pub fn bind_cbuf(pb: &mut PushBuf, group: u32, cbuf_idx: u32, va: u64, size_bytes: u32) {
@@ -643,30 +872,179 @@ pub mod g3d {
     }
 
     pub fn bind_vertex_stream_vec4(pb: &mut PushBuf, stream: u32, va: u64, stride_bytes: u32) {
+        bind_vertex_stream(pb, stream, va, stride_bytes, 0);
+    }
+
+    pub fn bind_vertex_stream(
+        pb: &mut PushBuf,
+        stream: u32,
+        va: u64,
+        stride_bytes: u32,
+        divisor: u32,
+    ) {
         let base = SET_VERTEX_STREAM_A_FORMAT_BASE + stream * 16;
         pb.inc(
             SUBCH_3D,
             base,
-            &[(stride_bytes & 0xFFF) | (1 << 12), (va >> 32) as u32, va as u32, 0],
+            &[
+                (stride_bytes & 0xFFF) | (1 << 12),
+                (va >> 32) as u32,
+                va as u32,
+                divisor,
+            ],
         );
+    }
+
+    pub fn set_vertex_attrib(pb: &mut PushBuf, attr_idx: u32, packed_format: u32) {
+        pb.mthd1(SUBCH_3D, SET_VERTEX_ATTRIBUTE_A_BASE + attr_idx * 4, packed_format);
     }
 
     pub fn set_vertex_attrib_f32x4(pb: &mut PushBuf, attr_idx: u32, stream: u32, offset_bytes: u32) {
         // R32_G32_B32_A32 = 1, NUM_FLOAT = 7
         let val = (stream & 0x1F) | ((offset_bytes & 0x3FFF) << 7) | (1u32 << 21) | (7u32 << 27);
-        pb.mthd1(SUBCH_3D, SET_VERTEX_ATTRIBUTE_A_BASE + attr_idx * 4, val);
+        set_vertex_attrib(pb, attr_idx, val);
     }
 
-    pub fn draw_arrays(pb: &mut PushBuf, topology: u32, first_vertex: u32, vertex_count: u32) {
-        pb.mthd1(SUBCH_3D, SET_INSTANCE_COUNT, 1);
-        pb.mthd1(SUBCH_3D, BEGIN, topology);
+    pub fn draw_arrays_instanced(
+        pb: &mut PushBuf,
+        topology: u32,
+        first_vertex: u32,
+        vertex_count: u32,
+        instance_count: u32,
+        base_instance: u32,
+    ) {
+        pb.mthd1(SUBCH_3D, 0x1434, 0); // SET_GLOBAL_BASE_VERTEX_INDEX = 0
+        pb.mthd1(SUBCH_3D, 0x1118, 0); // SET_VERTEX_ID_BASE = 0 (SET_DA_OUTPUT adds first_vertex)
+        pb.mthd1(SUBCH_3D, 0x1438, base_instance); // SET_GLOBAL_BASE_INSTANCE_INDEX
+        pb.mthd1(SUBCH_3D, SET_INSTANCE_COUNT, instance_count.max(1));
+        pb.mthd1(SUBCH_3D, BEGIN, (topology & 0xFFFF) | (1u32 << 31)); // INSTANCE_ITERATE_ENABLE_TRUE
         pb.inc(SUBCH_3D, SET_VERTEX_ARRAY_START, &[first_vertex, vertex_count]);
         pb.mthd1(SUBCH_3D, END, 0);
     }
 
+    pub fn draw_arrays(pb: &mut PushBuf, topology: u32, first_vertex: u32, vertex_count: u32) {
+        draw_arrays_instanced(pb, topology, first_vertex, vertex_count, 1, 0);
+    }
+
+    pub fn set_scissor(pb: &mut PushBuf, x: u32, y: u32, width: u32, height: u32) {
+        let x2 = x.saturating_add(width);
+        let y2 = y.saturating_add(height);
+        pb.inc(
+            SUBCH_3D,
+            SET_SCISSOR_ENABLE_BASE,
+            &[1, x | (x2 << 16), y | (y2 << 16)],
+        );
+    }
+
+    pub fn set_viewport(pb: &mut PushBuf, x: f32, y: f32, width: f32, height: f32, znear: f32, zfar: f32) {
+        let hw = width * 0.5;
+        let hh = height * 0.5;
+        let dz = zfar - znear;
+        let ox = x + hw;
+        let oy = y + hh;
+        let oz = znear;
+        pb.mthd1(SUBCH_3D, SET_VIEWPORT_SCALE_OFFSET, 1);
+        pb.inc(
+            SUBCH_3D,
+            SET_VIEWPORT_SCALE_X_BASE,
+            &[
+                hw.to_bits(),
+                (-hh).to_bits(), // Metal NDC Y-up -> UPPER_LEFT window origin
+                dz.to_bits(),
+                ox.to_bits(),
+                oy.to_bits(),
+                oz.to_bits(),
+            ],
+        );
+        let cx0 = x.max(0.0) as u32;
+        let cx1 = (x + width).max(0.0).ceil() as u32;
+        let cy0 = y.max(0.0) as u32;
+        let cy1 = (y + height).max(0.0).ceil() as u32;
+        let cw = cx1.saturating_sub(cx0);
+        let ch = cy1.saturating_sub(cy0);
+        pb.inc(
+            SUBCH_3D,
+            SET_VIEWPORT_CLIP_H_BASE,
+            &[(cx0 & 0xFFFF) | (cw << 16), (cy0 & 0xFFFF) | (ch << 16), znear.to_bits(), zfar.to_bits()],
+        );
+        // MIN_Z_ZERO_MAX_Z_ONE_TRUE (1) | PIXEL_MIN_Z_CLAMP (1<<3) | PIXEL_MAX_Z_CLAMP (1<<4)
+        pb.mthd1(SUBCH_3D, SET_VIEWPORT_CLIP_CONTROL, 1 | (1 << 3) | (1 << 4));
+    }
+
+    pub fn set_blend_enabled(pb: &mut PushBuf, rt_idx: u32, enabled: bool) {
+        pb.mthd1(SUBCH_3D, 0x1360 + rt_idx * 4, if enabled { 1 } else { 0 });
+    }
+
+    pub fn set_blend_equations(
+        pb: &mut PushBuf,
+        color_op: u32,
+        src_rgb: u32,
+        dst_rgb: u32,
+        alpha_op: u32,
+        src_a: u32,
+        dst_a: u32,
+    ) {
+        pb.mthd1(SUBCH_3D, 0x12e4, 0); // SET_BLEND_STATE_PER_TARGET = FALSE
+        pb.mthd1(SUBCH_3D, 0x133c, 1); // SET_BLEND_SEPARATE_FOR_ALPHA = TRUE
+        pb.inc(
+            SUBCH_3D,
+            0x1340, // SET_BLEND_COLOR_OP .. SET_BLEND_ALPHA_SOURCE_COEFF (skip 0x1354 SET_GLOBAL_COLOR_KEY)
+            &[color_op, src_rgb, dst_rgb, alpha_op, src_a],
+        );
+        pb.mthd1(SUBCH_3D, 0x1358, dst_a); // SET_BLEND_ALPHA_DEST_COEFF
+    }
+
+    pub fn set_color_write_mask(pb: &mut PushBuf, rt_idx: u32, mask: u32) {
+        let r = if (mask & 0x1) != 0 { 1 } else { 0 };
+        let g = if (mask & 0x2) != 0 { 1 << 4 } else { 0 };
+        let b = if (mask & 0x4) != 0 { 1 << 8 } else { 0 };
+        let a = if (mask & 0x8) != 0 { 1 << 12 } else { 0 };
+        pb.mthd1(SUBCH_3D, SET_CT_WRITE_BASE + rt_idx * 4, r | g | b | a);
+    }
+
+    pub fn draw_indexed_instanced(
+        pb: &mut PushBuf,
+        topology: u32,
+        ib_va: u64,
+        ib_size_bytes: u32,
+        index_format: u32, // 1 = U16, 2 = U32
+        first_index: u32,
+        index_count: u32,
+        instance_count: u32,
+        base_vertex: i32,
+        base_instance: u32,
+    ) {
+        // Turing+/Ampere NVC797 indexed draw (`clc797.h`): SET_INDEX_BUFFER_A/B (0x17c8),
+        // SET_INDEX_BUFFER_SIZE_A/B (0x0238), SET_INDEX_BUFFER_E (0x17d8),
+        // SET_INDEX_BUFFER_F (0x17dc) + DRAW_INDEX_BUFFER (0x17e0).
+        let bv = base_vertex as u32;
+        pb.mthd1(SUBCH_3D, 0x1434, bv); // SET_GLOBAL_BASE_VERTEX_INDEX
+        pb.mthd1(SUBCH_3D, 0x1118, bv); // SET_VERTEX_ID_BASE
+        pb.mthd1(SUBCH_3D, 0x1438, base_instance); // SET_GLOBAL_BASE_INSTANCE_INDEX
+        pb.inc(SUBCH_3D, 0x17c8, &[(ib_va >> 32) as u32, ib_va as u32]);
+        pb.inc(SUBCH_3D, 0x0238, &[0, ib_size_bytes]);
+        pb.mthd1(SUBCH_3D, 0x17d8, index_format);
+        pb.mthd1(SUBCH_3D, SET_INSTANCE_COUNT, instance_count.max(1));
+        pb.mthd1(SUBCH_3D, BEGIN, (topology & 0xFFFF) | (1u32 << 31)); // INSTANCE_ITERATE_ENABLE_TRUE
+        pb.inc(SUBCH_3D, 0x17dc, &[first_index, index_count]);
+        pb.mthd1(SUBCH_3D, END, 0);
+    }
+
+    pub fn draw_indexed(
+        pb: &mut PushBuf,
+        topology: u32,
+        ib_va: u64,
+        ib_size_bytes: u32,
+        index_format: u32, // 1 = U16, 2 = U32
+        index_count: u32,
+    ) {
+        draw_indexed_instanced(pb, topology, ib_va, ib_size_bytes, index_format, 0, index_count, 1, 0, 0);
+    }
+
     pub fn semaphore_release_32(pb: &mut PushBuf, sem_va: u64, value: u32) {
         // NVC797_REPORT_SEMAPHORE_EXECUTE: OPERATION=RELEASE(0), PIPELINE_LOCATION=ALL(0xF<<2),
-        // AWAKEN=bit 6, STRUCTURE_SIZE=ONE_WORD(1<<13).
+        // AWAKEN=0 (asserting bit 6 raises GR_INTR=0x2 and stalls GR0 FE on GA10B),
+        // STRUCTURE_SIZE=ONE_WORD(1<<13) -> 0x203C.
         pb.inc(
             SUBCH_3D,
             SET_REPORT_SEMAPHORE_PAYLOAD_LOWER,
@@ -675,9 +1053,15 @@ pub mod g3d {
                 0,
                 sem_va as u32,
                 (sem_va >> 32) as u32,
-                (0xF << 2) | (1 << 6) | (1 << 13),
+                (0xF << 2) | (1 << 13),
             ],
         );
+    }
+
+    pub fn semaphore_release_64(pb: &mut PushBuf, sem_va: u64, value: u64) {
+        assert_eq!(sem_va & 7, 0);
+        semaphore_release_32(pb, sem_va + 4, (value >> 32) as u32);
+        semaphore_release_32(pb, sem_va, value as u32);
     }
 }
 
@@ -714,8 +1098,10 @@ mod tests {
         pb.set_object(SUBCH_COPY, NvClassTable::ga10b().copy);
         ce::copy_linear(&mut pb, 0x1000_0000, 0x2000_0000, 4096, true);
         ce::fill_u32(&mut pb, 0x2000_0000, 256, 0xDEAD_BEEF, true);
+        ce::fill_2d(&mut pb, 0x2000_0000, 7680, 1920, 128, 4, 0xFF00_1122, 0, true);
+        ce::fill_2d(&mut pb, 0x2000_0000, 1024, 64, 32, 8, 0x3C00_3C00, 0x3C00_3C00, true);
         ce::semaphore_release_64(&mut pb, 0x3000_0000, 0x0123_4567_89AB_CDEF);
-        assert!(pb.len_dwords() >= 28);
+        assert!(pb.len_dwords() >= 50);
     }
 
     #[test]
@@ -752,5 +1138,26 @@ mod tests {
         g3d::draw_arrays(&mut pb, g3d::BEGIN_OP_TRIANGLES, 0, 3);
         g3d::semaphore_release_32(&mut pb, 0x3000_0000, 42);
         assert!(pb.len_dwords() > 50);
+    }
+
+    #[test]
+    fn viewport_clip_and_instanced_draw_encoding() {
+        let mut pb = PushBuf::new();
+        g3d::set_viewport(&mut pb, 10.0, 20.0, 100.0, 200.0, 0.0, 1.0);
+        let w = pb.words();
+        let clip_hdr = mthd_hdr_inc(SUBCH_3D, g3d::SET_VIEWPORT_CLIP_H_BASE, 4);
+        let idx = w.iter().position(|&x| x == clip_hdr).unwrap();
+        assert_eq!(w[idx + 1], 10 | (100 << 16));
+        assert_eq!(w[idx + 2], 20 | (200 << 16));
+
+        let mut pb2 = PushBuf::new();
+        g3d::draw_indexed_instanced(&mut pb2, g3d::BEGIN_OP_TRIANGLES, 0x1000_0000, 24, 1, 2, 6, 4, 12, 7);
+        let w2 = pb2.words();
+        assert!(w2.windows(2).any(|s| s[0] == mthd_hdr_inc(SUBCH_3D, 0x1434, 1) && s[1] == 12));
+        assert!(w2.windows(2).any(|s| s[0] == mthd_hdr_inc(SUBCH_3D, 0x1118, 1) && s[1] == 12));
+        assert!(w2.windows(2).any(|s| s[0] == mthd_hdr_inc(SUBCH_3D, 0x1438, 1) && s[1] == 7));
+        assert!(w2.windows(2).any(|s| s[0] == mthd_hdr_inc(SUBCH_3D, g3d::SET_INSTANCE_COUNT, 1) && s[1] == 4));
+        assert!(w2.windows(2).any(|s| s[0] == mthd_hdr_inc(SUBCH_3D, g3d::BEGIN, 1) && s[1] == (g3d::BEGIN_OP_TRIANGLES | (1 << 31))));
+        assert!(w2.windows(3).any(|s| s[0] == mthd_hdr_inc(SUBCH_3D, 0x17dc, 2) && s[1] == 2 && s[2] == 6));
     }
 }

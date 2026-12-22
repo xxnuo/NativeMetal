@@ -3,7 +3,7 @@
 // memory. Dispatch constants give them a disjoint range after static and
 // dynamically-sized threadgroup allocations.
 nir_def *imageblock_parameter(unsigned field) {
-    nir_def *table=make_bindless_handle(stage_desc_set(),31);
+    nir_def *table = opts_.bindless ? make_bindless_handle(stage_desc_set(), 31) : nir_imm_int(&b_, 31);
     struct _nir_load_ubo_indices idx{};
     idx.align_mul=4;
     idx.range=400;
@@ -67,7 +67,7 @@ bool lower_imageblock_call(const std::string &name, const AirInst &inst,
     nir_def *lod=nir_u2u32(&b_,args[6].ssa);
     const auto &ptr=args[1].ptr;
     nir_def *base=threadgroup_offset(ptr,ptr.byte_offset ? ptr.byte_offset : nir_imm_int(&b_,0));
-    nir_def *texture=make_tex_bindless_handle(args[0].ptr);
+    nir_def *texture = opts_.bindless ? make_tex_bindless_handle(args[0].ptr) : nullptr;
     auto begin_axis = [&](unsigned axis) {
         auto *var=create_temp_var(glsl_uint_type(),"imageblock_index");
         nir_store_var(&b_,var,nir_imm_int(&b_,0),1);
@@ -90,11 +90,19 @@ bool lower_imageblock_call(const std::string &name, const AirInst &inst,
     nir_def *v=_nir_build_load_shared(&b_,count,16,address,load);
     nir_def *color=resize_vec(nir_f2f32(&b_,v),4);
     nir_def *coord=resize_vec(nir_iadd(&b_,dst,delta),4);
-    struct _nir_bindless_image_store_indices write{};
-    write.image_dim=GLSL_SAMPLER_DIM_2D;
-    write.format=PIPE_FORMAT_NONE;
-    write.src_type=nir_type_float32;
-    _nir_build_bindless_image_store(&b_,texture,coord,nir_imm_int(&b_,0),color,lod,write);
+    if (opts_.bindless) {
+        struct _nir_bindless_image_store_indices write{};
+        write.image_dim=GLSL_SAMPLER_DIM_2D;
+        write.format=PIPE_FORMAT_NONE;
+        write.src_type=nir_type_float32;
+        _nir_build_bindless_image_store(&b_,texture,coord,nir_imm_int(&b_,0),color,lod,write);
+    } else {
+        struct _nir_image_store_indices write{};
+        write.image_dim=GLSL_SAMPLER_DIM_2D;
+        write.format=PIPE_FORMAT_NONE;
+        write.src_type=nir_type_float32;
+        _nir_build_image_store(&b_,nir_imm_int(&b_,static_cast<int>(args[0].ptr.metal_index)),coord,nir_imm_int(&b_,0),color,lod,write);
+    }
     nir_pop_loop(&b_,x.first);
     nir_pop_loop(&b_,y.first);
     return true;

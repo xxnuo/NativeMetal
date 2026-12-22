@@ -455,6 +455,104 @@ int main(int argc, char **argv) {
         nm_nak_compiler_destroy(comp);
     }
 
+    // 3. Named stage-IO varying linkage (VS writes v_texcoord0=VAR0 + v_color=VAR1; FS reads ONLY v_color).
+    {
+        NmNakCompiler *comp = nullptr;
+        check_or_die(nm_nak_compiler_create(NM_AIR_CHIP_NVIDIA_GA10B, &comp) == NM_AIR_OK, "link comp create");
+
+        LoweringOptions vs_opts;
+        vs_opts.bindless = false;
+        vs_opts.capture_disasm = true;
+        vs_opts.capture_nir = true;
+
+        ModBuilder vb;
+        const uint32_t tv = vb.t_void();
+        const uint32_t tf32 = vb.t_float();
+        const uint32_t tv2 = vb.t_vec(tf32, 2);
+        const uint32_t tv4 = vb.t_vec(tf32, 4);
+        const uint32_t ts = vb.t_struct({tv4, tv2, tv4}, "VSLinkOut");
+        const uint32_t vfnt = vb.t_fn(ts, {tv4, tv2, tv4});
+        const uint32_t c_u = vb.add_const_undef(ts);
+        const uint32_t vfidx = vb.add_func("link_vs", vfnt);
+        vb.begin_func_body(vfidx);
+        const uint32_t vpos = vb.mod.functions[vfidx].arg_value_ids[0];
+        const uint32_t vuv  = vb.mod.functions[vfidx].arg_value_ids[1];
+        const uint32_t vcol = vb.mod.functions[vfidx].arg_value_ids[2];
+        AirInst iv0; iv0.kind = InstKind::InsertValue; iv0.type_id = ts; iv0.operands = {c_u, vpos}; iv0.indices = {0};
+        const uint32_t s0 = vb.emit(vfidx, 0, iv0);
+        AirInst iv1; iv1.kind = InstKind::InsertValue; iv1.type_id = ts; iv1.operands = {s0, vuv}; iv1.indices = {1};
+        const uint32_t s1 = vb.emit(vfidx, 0, iv1);
+        AirInst iv2; iv2.kind = InstKind::InsertValue; iv2.type_id = ts; iv2.operands = {s1, vcol}; iv2.indices = {2};
+        const uint32_t s2 = vb.emit(vfidx, 0, iv2);
+        AirInst vret; vret.kind = InstKind::Ret; vret.type_id = tv; vret.operands = {s2};
+        vb.emit(vfidx, 0, vret, false);
+        vb.mod.precompute_type_layouts();
+
+        AirEntryPointMeta vep;
+        vep.stage = AirStage::Vertex;
+        vep.func_name = "link_vs";
+        vep.func_val_id = vb.mod.functions[vfidx].value_id;
+        AirArgMeta va0; va0.arg_index = 0; va0.kind = AirArgKind::VertexInput; va0.location_index = 0; va0.has_location_index = true; va0.arg_name = "pos";
+        AirArgMeta va1; va1.arg_index = 1; va1.kind = AirArgKind::VertexInput; va1.location_index = 1; va1.has_location_index = true; va1.arg_name = "uv";
+        AirArgMeta va2; va2.arg_index = 2; va2.kind = AirArgKind::VertexInput; va2.location_index = 2; va2.has_location_index = true; va2.arg_name = "col";
+        vep.inputs = {va0, va1, va2};
+        AirOutputMeta vo0; vo0.kind = AirOutputKind::Position; vo0.struct_elem_index = 0; vo0.arg_name = "position";
+        AirOutputMeta vo1; vo1.kind = AirOutputKind::VertexOutput; vo1.struct_elem_index = 1; vo1.arg_name = "uv"; vo1.stage_io_tag = "user(v_texcoord0)";
+        AirOutputMeta vo2; vo2.kind = AirOutputKind::VertexOutput; vo2.struct_elem_index = 2; vo2.arg_name = "col"; vo2.stage_io_tag = "user(v_color)";
+        vep.outputs = {vo0, vo1, vo2};
+
+        NmNakCompiledShader vsh{};
+        check_or_die(nm::air::compile_air_module_to_nak(comp, vb.mod, vep, vs_opts, &vsh) == NM_AIR_OK, "link vs compile");
+        check_or_die(vsh.input_count == 3u, "VS input_count must be 3");
+        bool saw_uv0 = false, saw_col1 = false;
+        LoweringOptions fs_opts;
+        fs_opts.bindless = false;
+        fs_opts.capture_disasm = true;
+        fs_opts.capture_nir = true;
+        for (uint32_t i = 0; i < vsh.output_count; ++i) {
+            if (std::strcmp(vsh.outputs[i].name, "user(v_texcoord0)") == 0 && vsh.outputs[i].location == 0u) saw_uv0 = true;
+            if (std::strcmp(vsh.outputs[i].name, "user(v_color)") == 0 && vsh.outputs[i].location == 1u) saw_col1 = true;
+            if (vsh.outputs[i].name[0] != '\0') {
+                fs_opts.frag_input_location_by_tag[vsh.outputs[i].name] = vsh.outputs[i].location;
+            }
+        }
+        check_or_die(saw_uv0 && saw_col1, "VS outputs must expose user(v_texcoord0)=0 and user(v_color)=1");
+
+        ModBuilder fb;
+        const uint32_t ftv = fb.t_void();
+        const uint32_t ftf32 = fb.t_float();
+        const uint32_t ftv4 = fb.t_vec(ftf32, 4);
+        const uint32_t ffnt = fb.t_fn(ftv4, {ftv4});
+        const uint32_t ffidx = fb.add_func("link_fs", ffnt);
+        fb.begin_func_body(ffidx);
+        AirInst fret; fret.kind = InstKind::Ret; fret.type_id = ftv; fret.operands = {fb.mod.functions[ffidx].arg_value_ids[0]};
+        fb.emit(ffidx, 0, fret, false);
+        fb.mod.precompute_type_layouts();
+
+        AirEntryPointMeta fep;
+        fep.stage = AirStage::Fragment;
+        fep.func_name = "link_fs";
+        fep.func_val_id = fb.mod.functions[ffidx].value_id;
+        AirArgMeta fa0; fa0.arg_index = 0; fa0.kind = AirArgKind::FragmentInput; fa0.has_location_index = false; fa0.arg_name = "col"; fa0.stage_io_tag = "user(v_color)";
+        fep.inputs = {fa0};
+        AirOutputMeta fo0; fo0.kind = AirOutputKind::RenderTarget; fo0.rt_index = 0; fo0.arg_name = "out_color";
+        fep.outputs = {fo0};
+
+        NmNakCompiledShader fsh{};
+        check_or_die(nm::air::compile_air_module_to_nak(comp, fb.mod, fep, fs_opts, &fsh) == NM_AIR_OK, "link fs compile");
+        check_or_die(fsh.input_count == 1u && fsh.inputs[0].location == 1u, "linked FS v_color must land at VAR1");
+        check_or_die(std::strcmp(fsh.inputs[0].name, "user(v_color)") == 0, "linked FS input name");
+        check_or_die(fsh.asm_utf8 && std::strstr(fsh.asm_utf8, "a[0x90]") != nullptr,
+                     "linked FS SASS must interpolate a[0x90] (VAR1), not a[0x80] (VAR0)");
+        check_or_die(fsh.asm_utf8 && std::strstr(fsh.asm_utf8, "a[0x80]") == nullptr,
+                     "linked FS SASS must not interpolate a[0x80]");
+        std::printf("[PASS] VS->FS named varying linkage: v_texcoord0->0, v_color->1 (IPA a[0x90])\n");
+
+        nm_nak_shader_free(&vsh);
+        nm_nak_shader_free(&fsh);
+        nm_nak_compiler_destroy(comp);
+    }
+
     std::printf("ALL NAK PIPELINE TESTS PASSED\n");
     return 0;
 }

@@ -3366,14 +3366,14 @@ private:
 
         switch (arg.kind) {
             case AirArgKind::Imageblock: {
-                if (entry_.stage != AirStage::Compute || !opts_.bindless || imageblock_stride_ ||
+                if (entry_.stage != AirStage::Compute || imageblock_stride_ ||
                     !arg.type_size || arg.type_size>32768 || arg.address_space>4 ||
                     arg.type_name.find("layout_explicit") == std::string::npos) {
                     return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, "unsupported imageblock layout or stage");
                 }
                 imageblock_stride_ = arg.type_size;
                 uses_buffer_va_table_ = true;
-                meta_.uses_bindless = true;
+                if (opts_.bindless) meta_.uses_bindless = true;
                 // air.imageblock_data addresses this implicit block. It
                 // is not a texture argument or a host buffer binding.
                 av.is_ptr = true;
@@ -3875,6 +3875,8 @@ private:
                     av.ssa = raw;
                 }
                 b_.shader->num_inputs = std::max(b_.shader->num_inputs, loc + 1);
+                meta_.input_compmask_by_slot[VERT_ATTRIB_GENERIC0 + loc] |=
+                    (1u << std::min<uint32_t>(nc, 4u)) - 1u;
                 if (!arg.arg_name.empty()) {
                     meta_.input_name_by_slot[VERT_ATTRIB_GENERIC0 + loc] = arg.arg_name;
                 }
@@ -3896,6 +3898,13 @@ private:
                                         std::to_string(arg.location_index));
                     }
                     loc = arg.location_index;
+                } else if (!arg.stage_io_tag.empty()) {
+                    auto lit = opts_.frag_input_location_by_tag.find(arg.stage_io_tag);
+                    if (lit != opts_.frag_input_location_by_tag.end() && lit->second < 32u) {
+                        loc = lit->second;
+                    } else {
+                        if (!alloc_frag_input_base(loc)) return false;
+                    }
                 } else {
                     if (!alloc_frag_input_base(loc)) return false;
                 }
@@ -3908,6 +3917,8 @@ private:
                                                   ? INTERP_MODE_NOPERSPECTIVE
                                                   : INTERP_MODE_SMOOTH);
                 const uint32_t vslot = VARYING_SLOT_VAR0 + loc;
+                meta_.input_compmask_by_slot[vslot] |=
+                    (1u << std::min<uint32_t>(nc, 4u)) - 1u;
                 meta_.input_interp_by_slot[vslot] =
                     (imode == INTERP_MODE_FLAT) ? 1u : ((imode == INTERP_MODE_NOPERSPECTIVE) ? 2u : 0u);
                 if (starts_with(arg.stage_io_tag, "user(") || starts_with(arg.stage_io_tag, "generated(")) {
@@ -4145,6 +4156,11 @@ private:
                     (void)eval_static_global_u32(raw_a.location_index_global_val_id, lv);
                 }
                 explicit_frag_vars.insert(lv);
+            } else if (!raw_a.stage_io_tag.empty()) {
+                auto lit = opts_.frag_input_location_by_tag.find(raw_a.stage_io_tag);
+                if (lit != opts_.frag_input_location_by_tag.end() && lit->second < 32u) {
+                    explicit_frag_vars.insert(lit->second);
+                }
             }
         }
 
@@ -6267,10 +6283,37 @@ private:
                     out.ssa = nir_bitcast_vector(&b_, s, dbs);
                     return true;
                 }
-                // Handle promoted half bitcast (e.g. half <-> i16 when allow_fp16=false)
+                // Handle promoted half bitcast (e.g. half <-> i16 or half2/half4 <-> i32/i64 when allow_fp16=false)
                 if (!opts_.allow_fp16 && s->num_components == dnc) {
                     if (sbs == 32 && dbs == 16) { out.ssa = nir_f2f16(&b_, s); return true; }
                     if (sbs == 16 && dbs == 32) { out.ssa = nir_f2f32(&b_, s); return true; }
+                }
+                if (!opts_.allow_fp16 && sbs == 32u && (s->num_components % 2u == 0u) &&
+                    (s->num_components * 16u == dnc * dbs)) {
+                    const uint32_t pairs = s->num_components / 2u;
+                    nir_def *packed[NIR_MAX_VEC_COMPONENTS]{};
+                    for (uint32_t i = 0; i < pairs; ++i) {
+                        packed[i] = nir_pack_half_2x16_split(&b_,
+                            nir_channel(&b_, s, i * 2u),
+                            nir_channel(&b_, s, i * 2u + 1u));
+                    }
+                    nir_def *v32 = (pairs == 1u) ? packed[0] : nir_vec(&b_, packed, pairs);
+                    out.ssa = (dbs == 32u) ? v32 : nir_bitcast_vector(&b_, v32, dbs);
+                    return true;
+                }
+                if (!opts_.allow_fp16 && dbs == 32u && dfp && (dnc % 2u == 0u) &&
+                    (s->num_components * sbs == dnc * 16u)) {
+                    const uint32_t pairs = dnc / 2u;
+                    nir_def *v32 = (sbs == 32u) ? s : nir_bitcast_vector(&b_, s, 32u);
+                    nir_def *comps[NIR_MAX_VEC_COMPONENTS]{};
+                    for (uint32_t i = 0; i < pairs; ++i) {
+                        nir_def *word = (pairs == 1u) ? v32 : nir_channel(&b_, v32, i);
+                        nir_def *u = nir_unpack_half_2x16(&b_, word);
+                        comps[i * 2u] = nir_channel(&b_, u, 0u);
+                        comps[i * 2u + 1u] = nir_channel(&b_, u, 1u);
+                    }
+                    out.ssa = nir_vec(&b_, comps, dnc);
+                    return true;
                 }
                 return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "mismatched bitcast width");
             default:
@@ -7359,7 +7402,9 @@ private:
                 tex->dest_type = dest_alu;
                 if (!opts_.bindless) {
                     tex->texture_index = stex_ptr.metal_index;
-                    tex->sampler_index = smp_ptr.metal_index;
+                    tex->sampler_index = (smp_ptr.kind == PtrKind::InlineSampler)
+                                             ? (16u + smp_ptr.metal_index)
+                                             : smp_ptr.metal_index;
                 }
                 for (size_t i = 0; i < srcs.size(); ++i) tex->src[i] = srcs[i];
                 const uint32_t tex_comps = nir_tex_instr_dest_size(tex);

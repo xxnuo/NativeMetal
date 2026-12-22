@@ -139,6 +139,229 @@ void nnv_ffi_encode_gpfifo_entry(
     int32_t no_prefetch,
     NnvGpfifoEntry *out_entry);
 
+#define NNV_SYNC_FLAG_FOR_GPU 1U
+#define NNV_SYNC_FLAG_FOR_CPU 2U
+
+int32_t nnv_ffi_map_bo_cpu(
+    NnvDeviceHandle *dev,
+    uint32_t bo_handle,
+    uint64_t *out_cpu_addr,
+    uint64_t *out_size);
+int32_t nnv_ffi_unmap_bo_cpu(
+    NnvDeviceHandle *dev,
+    uint32_t bo_handle,
+    uint64_t cpu_addr);
+int32_t nnv_ffi_import_user_range(
+    NnvDeviceHandle *dev,
+    uint64_t user_addr,
+    uint64_t size_bytes,
+    uint32_t mem_flags,
+    uint32_t page_size_bytes,
+    NnvMappedBo *out_mapped);
+int32_t nnv_ffi_sync_bo(
+    NnvDeviceHandle *dev,
+    uint32_t bo_handle,
+    uint32_t sync_flags,
+    uint64_t offset_bytes,
+    uint64_t length_bytes);
+void nnv_ffi_debug_log(NnvDeviceHandle *dev, const char *msg);
+
+int32_t nnv_ffi_encode_3d_init(
+    uint32_t *out_words,
+    size_t max_words,
+    uint32_t class_3d,
+    uint32_t spa_major,
+    uint32_t spa_minor,
+    uint32_t *out_word_count);
+int32_t nnv_ffi_encode_3d_clear_and_sem64(
+    uint32_t *out_words,
+    size_t max_words,
+    uint32_t class_3d,
+    uint64_t rt_va,
+    uint32_t pitch_bytes,
+    uint32_t width,
+    uint32_t height,
+    uint32_t hw_fmt,
+    float r,
+    float g,
+    float b,
+    float a,
+    uint64_t sem_va,
+    uint64_t sem_value,
+    uint32_t *out_word_count);
+int32_t nnv_ffi_encode_3d_draw_and_sem64(
+    uint32_t *out_words,
+    size_t max_words,
+    uint32_t class_3d,
+    uint64_t rt_va,
+    uint32_t pitch_bytes,
+    uint32_t width,
+    uint32_t height,
+    uint32_t hw_fmt,
+    uint64_t vs_sph_va,
+    uint32_t vs_gprs,
+    uint64_t vs_cb0_va,
+    uint32_t vs_cb0_size,
+    uint64_t fs_sph_va,
+    uint32_t fs_gprs,
+    uint64_t fs_cb0_va,
+    uint32_t fs_cb0_size,
+    uint64_t vb_va,
+    uint32_t vb_stride,
+    uint64_t vb_size,
+    uint32_t topology,
+    uint32_t first_vertex,
+    uint32_t vertex_count,
+    int32_t do_clear,
+    float clear_r,
+    float clear_g,
+    float clear_b,
+    float clear_a,
+    int32_t blend_enable,
+    uint64_t sem_va,
+    uint64_t sem_value,
+    uint32_t *out_word_count);
+typedef struct NnvVertexStreamDesc {
+    uint64_t va;
+    uint64_t size_bytes;
+    uint32_t stride;
+    uint32_t divisor;
+} NnvVertexStreamDesc;
+
+typedef struct NnvVertexAttribDesc {
+    uint32_t location;
+    uint32_t packed_format;
+} NnvVertexAttribDesc;
+
+typedef struct NnvDraw3dParams {
+    uint32_t class_3d;
+    uint32_t hw_fmt;
+    uint64_t rt_va;
+    uint32_t pitch_bytes;
+    uint32_t width;
+    uint32_t height;
+    uint32_t color_write_mask;
+    float vp_x;
+    float vp_y;
+    float vp_w;
+    float vp_h;
+    float vp_znear;
+    float vp_zfar;
+    uint32_t sc_x;
+    uint32_t sc_y;
+    uint32_t sc_w;
+    uint32_t sc_h;
+    int32_t do_clear;
+    float clear_rgba[4];
+    int32_t blend_enable;
+    uint32_t blend_color_op;
+    uint32_t blend_src_rgb;
+    uint32_t blend_dst_rgb;
+    uint32_t blend_alpha_op;
+    uint32_t blend_src_a;
+    uint32_t blend_dst_a;
+    uint64_t vs_sph_va;
+    uint32_t vs_gprs;
+    uint32_t vs_cb0_size;
+    uint64_t vs_cb0_va;
+    uint64_t fs_sph_va;
+    uint32_t fs_gprs;
+    uint32_t fs_cb0_size;
+    uint64_t fs_cb0_va;
+    uint32_t stream_count;
+    uint32_t attrib_count;
+    NnvVertexStreamDesc streams[32];
+    NnvVertexAttribDesc attribs[16];
+    uint32_t topology;
+    int32_t is_indexed;
+    uint64_t ib_va;
+    uint32_t ib_size;
+    uint32_t index_format;
+    uint32_t first_elem;
+    uint32_t elem_count;
+    uint64_t sem_va;
+    uint64_t sem_value;
+    uint64_t zero_va;
+    uint32_t vs_code_bytes;
+    uint32_t fs_code_bytes;
+    uint64_t slm_va;
+    uint32_t slm_total_bytes;
+    uint32_t slm_bytes_per_warp;
+    uint32_t instance_count;
+    int32_t base_vertex;
+    uint32_t base_instance;
+} NnvDraw3dParams;
+
+int32_t nnv_ffi_encode_3d_draw_ex_and_sem64(
+    uint32_t *out_words,
+    size_t max_words,
+    const NnvDraw3dParams *params,
+    uint32_t *out_word_count);
+int32_t nnv_ffi_encode_ce_fill_2d_and_sem64(
+    uint32_t *out_words,
+    size_t max_words,
+    uint32_t class_copy,
+    uint64_t dst_va,
+    uint32_t dst_pitch,
+    uint32_t width_pixels,
+    uint32_t height_rows,
+    uint32_t bytes_per_pixel,
+    uint32_t const_a,
+    uint32_t const_b,
+    uint64_t sem_va,
+    uint64_t sem_value,
+    uint32_t *out_word_count);
+int32_t nnv_ffi_encode_ce_copy_2d_and_sem64(
+    uint32_t *out_words,
+    size_t max_words,
+    uint32_t class_copy,
+    uint64_t src_va,
+    uint32_t src_pitch,
+    uint64_t dst_va,
+    uint32_t dst_pitch,
+    uint32_t row_bytes,
+    uint32_t rows,
+    uint64_t sem_va,
+    uint64_t sem_value,
+    uint32_t *out_word_count);
+int32_t nnv_ffi_encode_ce_obj_copy_and_sem64(
+    uint32_t *out_words,
+    size_t max_words,
+    uint32_t class_copy,
+    uint64_t src_va,
+    uint64_t dst_va,
+    uint32_t len_bytes,
+    uint64_t sem_va,
+    uint64_t sem_value,
+    uint32_t *out_word_count);
+int32_t nnv_ffi_encode_ce_obj_fill_and_sem64(
+    uint32_t *out_words,
+    size_t max_words,
+    uint32_t class_copy,
+    uint64_t dst_va,
+    uint32_t len_bytes,
+    uint32_t pattern,
+    uint64_t sem_va,
+    uint64_t sem_value,
+    uint32_t *out_word_count);
+int32_t nnv_ffi_patch_and_encode_compute_qmd3(
+    uint32_t *qmd_words_inout,
+    uint64_t prog_va,
+    uint32_t grid_x,
+    uint32_t grid_y,
+    uint32_t grid_z,
+    uint64_t cb0_va,
+    uint32_t cb0_size_bytes,
+    uint64_t qmd_va,
+    uint32_t class_compute,
+    uint64_t slm_va,
+    uint32_t slm_bytes_per_tpc,
+    uint64_t sem_va,
+    uint64_t sem_value,
+    uint32_t *out_words,
+    size_t max_words,
+    uint32_t *out_word_count);
+
 int32_t nnv_ffi_present_bgra8(
     NnvDeviceHandle *dev,
     uint64_t src_addr,
