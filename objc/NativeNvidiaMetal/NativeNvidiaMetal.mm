@@ -1970,18 +1970,18 @@ static bool nnv_is_small_helper_proc(void) {
         _l2InvalPending.store(true, std::memory_order_release);
     }
     if ((flags & NNV_SYNC_FLAG_FOR_CPU) != 0U) {
-        if (!_inbandL2) {
-            const uint64_t gr = _completedGrFence.load(std::memory_order_acquire);
-            const uint64_t ce = _completedCeFence.load(std::memory_order_acquire);
-            if (gr > _l2FlushedGr.load(std::memory_order_acquire) ||
-                ce > _l2FlushedCe.load(std::memory_order_acquire)) {
-                // GA10B L2 write-back (kernel elides CPU dc civac, coalesces concurrent flushes).
-                nnv_ffi_sync_bo(_hw, handle, NNV_SYNC_FLAG_FOR_CPU, off, len);
-                uint64_t prev = _l2FlushedGr.load(std::memory_order_relaxed);
-                while (gr > prev && !_l2FlushedGr.compare_exchange_weak(prev, gr, std::memory_order_acq_rel)) {}
-                prev = _l2FlushedCe.load(std::memory_order_relaxed);
-                while (ce > prev && !_l2FlushedCe.compare_exchange_weak(prev, ce, std::memory_order_acq_rel)) {}
-            }
+        // GA10B L2 is write-back and Tegra234 coherency is one-way (GPU snoops CPU via SCF,
+        // CPU cannot snoop GPU L2), so GPU->CPU visibility requires 1 coalesced L2 dirty write-back
+        // per fence completion (0 dc civac, outside ioLock_, spin-polled ~5-10us).
+        const uint64_t gr = _completedGrFence.load(std::memory_order_acquire);
+        const uint64_t ce = _completedCeFence.load(std::memory_order_acquire);
+        if (gr > _l2FlushedGr.load(std::memory_order_acquire) ||
+            ce > _l2FlushedCe.load(std::memory_order_acquire)) {
+            nnv_ffi_sync_bo(_hw, handle, NNV_SYNC_FLAG_FOR_CPU, off, len);
+            uint64_t prev = _l2FlushedGr.load(std::memory_order_relaxed);
+            while (gr > prev && !_l2FlushedGr.compare_exchange_weak(prev, gr, std::memory_order_acq_rel)) {}
+            prev = _l2FlushedCe.load(std::memory_order_relaxed);
+            while (ce > prev && !_l2FlushedCe.compare_exchange_weak(prev, ce, std::memory_order_acq_rel)) {}
         }
         __atomic_thread_fence(__ATOMIC_SEQ_CST);
     }
@@ -2503,21 +2503,23 @@ static bool nnv_is_small_helper_proc(void) {
             @"kernel void nnv_blit_copy_u4(device const uint4 *src [[buffer(0)]],\n"
             @"                             device uint4 *dst [[buffer(1)]],\n"
             @"                             constant uint &n4 [[buffer(2)]],\n"
-            @"                             uint gid [[thread_position_in_grid]]) {\n"
-            @"    uint base = gid * 4u;\n"
-            @"    if (base + 3u < n4) {\n"
-            @"        uint4 a = src[base + 0u];\n"
-            @"        uint4 b = src[base + 1u];\n"
-            @"        uint4 c = src[base + 2u];\n"
-            @"        uint4 d = src[base + 3u];\n"
-            @"        dst[base + 0u] = a;\n"
-            @"        dst[base + 1u] = b;\n"
-            @"        dst[base + 2u] = c;\n"
-            @"        dst[base + 3u] = d;\n"
+            @"                             uint tgid [[threadgroup_position_in_grid]],\n"
+            @"                             uint lid [[thread_position_in_threadgroup]]) {\n"
+            @"    uint base = tgid * 1024u + lid;\n"
+            @"    if (base + 768u < n4) {\n"
+            @"        uint4 a = src[base];\n"
+            @"        uint4 b = src[base + 256u];\n"
+            @"        uint4 c = src[base + 512u];\n"
+            @"        uint4 d = src[base + 768u];\n"
+            @"        dst[base]        = a;\n"
+            @"        dst[base + 256u] = b;\n"
+            @"        dst[base + 512u] = c;\n"
+            @"        dst[base + 768u] = d;\n"
             @"    } else {\n"
-            @"        for (uint i = base; i < n4 && i < base + 4u; ++i) {\n"
-            @"            dst[i] = src[i];\n"
-            @"        }\n"
+            @"        if (base < n4)        dst[base]        = src[base];\n"
+            @"        if (base + 256u < n4) dst[base + 256u] = src[base + 256u];\n"
+            @"        if (base + 512u < n4) dst[base + 512u] = src[base + 512u];\n"
+            @"        if (base + 768u < n4) dst[base + 768u] = src[base + 768u];\n"
             @"    }\n"
             @"}\n";
         NSError *err = nil;
@@ -7698,8 +7700,7 @@ static inline void nnv_write_cb0_uav_slot(uint32_t *cb0, uint32_t slot, NNVTextu
             [cenc setBuffer:dst offset:destinationOffset atIndex:1];
             const uint32_t n4 = static_cast<uint32_t>(size >> 4);
             [cenc setBytes:&n4 length:sizeof(n4) atIndex:2];
-            const uint32_t threads = (n4 + 3U) / 4U;
-            const uint32_t groups = (threads + 255U) / 256U;
+            const uint32_t groups = (n4 + 1023U) / 1024U;
             [cenc dispatchThreadgroups:MTLSizeMake(groups, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
             [cenc endEncoding];
             return;
