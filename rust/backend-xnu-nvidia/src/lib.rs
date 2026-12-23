@@ -5,14 +5,22 @@ pub mod abi;
 pub mod transport;
 
 use core::ptr::read_volatile;
-use core::sync::atomic::{fence, Ordering};
+use core::sync::atomic::{fence, AtomicBool, Ordering};
 use std::fmt;
 use std::time::{Duration, Instant};
 
-use pushbuf_nvidia::{encode_gpfifo_entry, NvClassTable, PushBuf};
+use pushbuf_nvidia::{ce, encode_gpfifo_entry, NvClassTable, PushBuf, SUBCH_COPY};
 
 use crate::abi::*;
 use crate::transport::{IosurfaceImportDesc, NvidiaXnuTransport};
+
+const K_IO_RETURN_TIMEOUT: i32 = 0xe000_02d6_u32 as i32;
+const K_IO_RETURN_ERROR: u32 = 0xe000_02bc;
+const K_IO_RETURN_BAD_ARGUMENT: u32 = 0xe000_02c2;
+const K_IO_RETURN_UNSUPPORTED: u32 = 0xe000_02c7;
+const GOP_CE_IMPORT_CACHE_CAP: usize = 4;
+const GOP_CE_PB_BO_BYTES: u64 = 16 * 1024;
+const GOP_CE_PB_SEM_OFFSET: u64 = GOP_CE_PB_BO_BYTES - 16;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum XnuNvidiaError {
@@ -57,12 +65,64 @@ pub struct GpuChannel {
     pub userd_gpu_va: u64,
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct GopCePresentStats {
+    pub presented: u64,
+    pub timeouts: u64,
+    pub failed: u64,
+    pub last_sequence: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct GopCeCachedImport {
+    id: u32,
+    address: u64,
+    bytes: u64,
+    last_use: u64,
+    mapped: MappedBo,
+}
+
+/// Active `fb-gpu=1` Copy Engine (`0xC7B5`) GOP scanout presentation session.
+pub struct GopCeSession {
+    mode: NgpMode,
+    scanout_cpu_addr: u64,
+    scanout_bo: MappedBo,
+    ce_channel: GpuChannel,
+    pb_bo: MappedBo,
+    pb_cpu_addr: u64,
+    fence_value: u64,
+    use_counter: u64,
+    imports: Vec<GopCeCachedImport>,
+}
+
+impl GopCeSession {
+    pub fn mode(&self) -> &NgpMode {
+        &self.mode
+    }
+
+    pub fn scanout_gpu_va(&self) -> u64 {
+        self.scanout_bo.gpu_va
+    }
+
+    pub fn ce_channel(&self) -> &GpuChannel {
+        &self.ce_channel
+    }
+
+    pub fn cached_import_count(&self) -> usize {
+        self.imports.len()
+    }
+}
+
 pub struct NvidiaXnuDevice<T: NvidiaXnuTransport> {
     transport: T,
     caps: NativeNvidiaCaps,
     classes: NvClassTable,
     fence_page: Option<*const NativeNvidiaFencePage>,
 }
+
+// `fence_page` is a process-mapped read-only hardware status page owned exclusively by `self`,
+// matching `IoKitNvidiaTransport`'s existing `Send` invariant.
+unsafe impl<T: NvidiaXnuTransport> Send for NvidiaXnuDevice<T> {}
 
 impl<T: NvidiaXnuTransport> Drop for NvidiaXnuDevice<T> {
     fn drop(&mut self) {
@@ -499,6 +559,330 @@ impl<T: NvidiaXnuTransport> NvidiaXnuDevice<T> {
         convert_rgba16f_to_bgra8(rgba16f_bytes, width, height, stride_bytes, bgra_scratch)?;
         self.present_bgra8(bgra_scratch.as_ptr() as u64, width, height, dst_stride)
     }
+
+    /// Initialize a persistent CE (`0xC7B5`) hand-off session for `fb-gpu=1` scanout.
+    pub fn begin_gop_ce_session(&mut self, fence_slot: u32) -> Result<GopCeSession, XnuNvidiaError> {
+        let mode = self.transport.gop_handoff_mode()?;
+        let row_bytes = mode
+            .width
+            .checked_mul(4)
+            .ok_or(XnuNvidiaError::InvalidArgument("GOP width overflow"))?;
+        if mode.width == 0
+            || mode.height == 0
+            || mode.width > u32::MAX as u64
+            || mode.height > u32::MAX as u64
+            || mode.stride > u32::MAX as u64
+            || mode.stride < row_bytes
+            || (mode.bytes & 0xFFF) != 0
+            || mode.bytes == 0
+        {
+            return Err(XnuNvidiaError::InvalidArgument("invalid GOP mode geometry"));
+        }
+        let need_dst = (mode.height - 1)
+            .checked_mul(mode.stride)
+            .and_then(|v| v.checked_add(row_bytes))
+            .ok_or(XnuNvidiaError::InvalidArgument("GOP mode size overflow"))?;
+        if need_dst > mode.bytes {
+            return Err(XnuNvidiaError::InvalidArgument("GOP mode bytes smaller than frame"));
+        }
+
+        let (scanout_addr, scanout_size) = self.transport.gop_map_scanout()?;
+        if (scanout_addr & 0xFFF) != 0 || scanout_size < mode.bytes {
+            let _ = self.transport.gop_unmap_scanout(scanout_addr);
+            return Err(XnuNvidiaError::InvalidArgument("GOP scanout mapping misaligned or too small"));
+        }
+        let scanout_bo = match self.import_user_range(
+            scanout_addr,
+            mode.bytes,
+            NNV_MEM_FLAG_COHERENT | NNV_MEM_FLAG_USER_VISIBLE,
+            NNV_PAGE_SIZE_4K,
+        ) {
+            Ok(bo) => bo,
+            Err(e) => {
+                let _ = self.transport.gop_unmap_scanout(scanout_addr);
+                return Err(e);
+            }
+        };
+
+        let pb_alloc = match self.alloc_bo(
+            GOP_CE_PB_BO_BYTES,
+            NNV_MEM_FLAG_COHERENT | NNV_MEM_FLAG_USER_VISIBLE,
+            NNV_PAGE_SIZE_4K,
+        ) {
+            Ok(a) => a,
+            Err(e) => {
+                let _ = self.unmap_bo(scanout_bo.gpu_va, scanout_bo.bytes);
+                let _ = self.free_bo(scanout_bo.handle);
+                let _ = self.transport.gop_unmap_scanout(scanout_addr);
+                return Err(e);
+            }
+        };
+        let pb_bo = match self.map_bo(
+            pb_alloc.bo_handle,
+            NNV_PAGE_SIZE_4K,
+            0,
+            GOP_CE_PB_BO_BYTES,
+            NNV_MEM_FLAG_COHERENT | NNV_MEM_FLAG_USER_VISIBLE,
+        ) {
+            Ok(m) => m,
+            Err(e) => {
+                let _ = self.free_bo(pb_alloc.bo_handle);
+                let _ = self.unmap_bo(scanout_bo.gpu_va, scanout_bo.bytes);
+                let _ = self.free_bo(scanout_bo.handle);
+                let _ = self.transport.gop_unmap_scanout(scanout_addr);
+                return Err(e);
+            }
+        };
+        let (pb_cpu_addr, pb_cpu_size) = match self.map_bo_cpu(pb_bo.handle) {
+            Ok(m) if m.0 != 0 && m.1 >= GOP_CE_PB_BO_BYTES => m,
+            Ok((addr, _)) => {
+                let _ = self.unmap_bo_cpu(pb_bo.handle, addr);
+                let _ = self.unmap_bo(pb_bo.gpu_va, pb_bo.bytes);
+                let _ = self.free_bo(pb_bo.handle);
+                let _ = self.unmap_bo(scanout_bo.gpu_va, scanout_bo.bytes);
+                let _ = self.free_bo(scanout_bo.handle);
+                let _ = self.transport.gop_unmap_scanout(scanout_addr);
+                return Err(XnuNvidiaError::InvalidArgument("CE pushbuf CPU map too small"));
+            }
+            Err(e) => {
+                let _ = self.unmap_bo(pb_bo.gpu_va, pb_bo.bytes);
+                let _ = self.free_bo(pb_bo.handle);
+                let _ = self.unmap_bo(scanout_bo.gpu_va, scanout_bo.bytes);
+                let _ = self.free_bo(scanout_bo.handle);
+                let _ = self.transport.gop_unmap_scanout(scanout_addr);
+                return Err(e);
+            }
+        };
+        let _ = pb_cpu_size;
+
+        let ce_channel = match self.create_channel(self.classes.copy, 64, fence_slot) {
+            Ok(ch) => ch,
+            Err(e) => {
+                let _ = self.unmap_bo_cpu(pb_bo.handle, pb_cpu_addr);
+                let _ = self.unmap_bo(pb_bo.gpu_va, pb_bo.bytes);
+                let _ = self.free_bo(pb_bo.handle);
+                let _ = self.unmap_bo(scanout_bo.gpu_va, scanout_bo.bytes);
+                let _ = self.free_bo(scanout_bo.handle);
+                let _ = self.transport.gop_unmap_scanout(scanout_addr);
+                return Err(e);
+            }
+        };
+
+        Ok(GopCeSession {
+            mode,
+            scanout_cpu_addr: scanout_addr,
+            scanout_bo,
+            ce_channel,
+            pb_bo,
+            pb_cpu_addr,
+            fence_value: 0,
+            use_counter: 0,
+            imports: Vec::with_capacity(GOP_CE_IMPORT_CACHE_CAP),
+        })
+    }
+
+    fn resolve_swap_import(
+        &mut self,
+        session: &mut GopCeSession,
+        swap: &NgpSwap,
+    ) -> Result<MappedBo, XnuNvidiaError> {
+        session.use_counter = session.use_counter.wrapping_add(1);
+        let stamp = session.use_counter;
+        if swap.reserved != 0 {
+            if let Some(entry) = session.imports.iter_mut().find(|e| {
+                e.id == swap.reserved && e.address == swap.address && e.bytes == swap.bytes
+            }) {
+                entry.last_use = stamp;
+                return Ok(entry.mapped);
+            }
+        }
+        let mapped = self.import_user_range(
+            swap.address,
+            swap.bytes,
+            NNV_MEM_FLAG_COHERENT | NNV_MEM_FLAG_USER_VISIBLE,
+            NNV_PAGE_SIZE_4K,
+        )?;
+        if swap.reserved != 0 {
+            if session.imports.len() >= GOP_CE_IMPORT_CACHE_CAP {
+                if let Some((idx, _)) = session
+                    .imports
+                    .iter()
+                    .enumerate()
+                    .min_by_key(|(_, e)| e.last_use)
+                {
+                    let victim = session.imports.swap_remove(idx);
+                    let _ = self.unmap_bo(victim.mapped.gpu_va, victim.mapped.bytes);
+                    let _ = self.free_bo(victim.mapped.handle);
+                }
+            }
+            session.imports.push(GopCeCachedImport {
+                id: swap.reserved,
+                address: swap.address,
+                bytes: swap.bytes,
+                last_use: stamp,
+                mapped,
+            });
+        }
+        Ok(mapped)
+    }
+
+    fn execute_gop_ce_swap(
+        &mut self,
+        session: &mut GopCeSession,
+        swap: &NgpSwap,
+        wait_timeout: Duration,
+    ) -> Result<(), u32> {
+        if swap.sequence == 0 {
+            return Err(K_IO_RETURN_BAD_ARGUMENT);
+        }
+        if swap.format != NGP_BGRX8888 {
+            return Err(K_IO_RETURN_UNSUPPORTED);
+        }
+        if swap.width as u64 != session.mode.width
+            || swap.height as u64 != session.mode.height
+            || swap.width == 0
+            || swap.height == 0
+        {
+            return Err(K_IO_RETURN_BAD_ARGUMENT);
+        }
+        let row_bytes = swap.width.checked_mul(4).ok_or(K_IO_RETURN_BAD_ARGUMENT)?;
+        if swap.stride < row_bytes as u64
+            || swap.stride > u32::MAX as u64
+            || (swap.address & 0xFFF) != 0
+            || (swap.bytes & 0xFFF) != 0
+            || swap.bytes == 0
+        {
+            return Err(K_IO_RETURN_BAD_ARGUMENT);
+        }
+        let need_src = (swap.height as u64 - 1)
+            .checked_mul(swap.stride)
+            .and_then(|v| v.checked_add(row_bytes as u64))
+            .ok_or(K_IO_RETURN_BAD_ARGUMENT)?;
+        if need_src > swap.bytes {
+            return Err(K_IO_RETURN_BAD_ARGUMENT);
+        }
+
+        let src_bo = self
+            .resolve_swap_import(session, swap)
+            .map_err(|_| K_IO_RETURN_ERROR)?;
+        let res = (|| -> Result<(), XnuNvidiaError> {
+            self.sync_bo(src_bo.handle, NNV_SYNC_FLAG_FOR_GPU, 0, 0)?;
+            session.fence_value = session.fence_value.wrapping_add(1).max(1);
+            let fv = session.fence_value;
+
+            let mut pb = PushBuf::with_capacity(64);
+            pb.set_object(SUBCH_COPY, self.classes.copy);
+            if swap.stride == session.mode.stride && row_bytes as u64 == session.mode.stride {
+                let total = row_bytes
+                    .checked_mul(swap.height)
+                    .ok_or(XnuNvidiaError::InvalidArgument("linear copy size overflow"))?;
+                ce::copy_linear(&mut pb, src_bo.gpu_va, session.scanout_bo.gpu_va, total, true);
+            } else {
+                ce::copy_2d(
+                    &mut pb,
+                    src_bo.gpu_va,
+                    swap.stride as u32,
+                    session.scanout_bo.gpu_va,
+                    session.mode.stride as u32,
+                    row_bytes,
+                    swap.height,
+                    true,
+                );
+            }
+            ce::semaphore_release_64(&mut pb, session.pb_bo.gpu_va + GOP_CE_PB_SEM_OFFSET, fv);
+
+            let words = pb.words();
+            let pb_bytes = (words.len() as u64) * 4;
+            if pb_bytes > GOP_CE_PB_SEM_OFFSET {
+                return Err(XnuNvidiaError::InvalidArgument("CE pushbuf overflow"));
+            }
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    words.as_ptr(),
+                    session.pb_cpu_addr as *mut u32,
+                    words.len(),
+                );
+            }
+            self.sync_bo(session.pb_bo.handle, NNV_SYNC_FLAG_FOR_GPU, 0, 0)?;
+            self.submit_pushbuf(&session.ce_channel, session.pb_bo.gpu_va, &pb, fv)?;
+            let _ = self.wait_fence(session.ce_channel.fence_slot, fv, wait_timeout)?;
+            Ok(())
+        })();
+
+        if swap.reserved == 0 {
+            let _ = self.unmap_bo(src_bo.gpu_va, src_bo.bytes);
+            let _ = self.free_bo(src_bo.handle);
+        }
+        res.map_err(|_| K_IO_RETURN_ERROR)
+    }
+
+    /// Wait for one `fb-gpu=1` swap, blit via CE (`0xC7B5`), and always complete the swap.
+    /// Returns `Ok(true)` when a swap was received and completed, `Ok(false)` on wait timeout.
+    pub fn gop_ce_present_once(
+        &mut self,
+        session: &mut GopCeSession,
+        timeout_ms: u64,
+        wait_timeout: Duration,
+        stats: &mut GopCePresentStats,
+    ) -> Result<bool, XnuNvidiaError> {
+        let swap = match self.transport.gop_wait_swap(timeout_ms) {
+            Ok(s) => s,
+            Err(XnuNvidiaError::Timeout) | Err(XnuNvidiaError::IoKit(K_IO_RETURN_TIMEOUT)) => {
+                stats.timeouts += 1;
+                return Ok(false);
+            }
+            Err(e) => return Err(e),
+        };
+        let status = match self.execute_gop_ce_swap(session, &swap, wait_timeout) {
+            Ok(()) => {
+                stats.presented += 1;
+                0
+            }
+            Err(code) => {
+                stats.failed += 1;
+                code
+            }
+        };
+        stats.last_sequence = swap.sequence;
+        self.transport.gop_complete_swap(swap.sequence, status)?;
+        Ok(true)
+    }
+
+    /// Run the `fb-gpu=1` CE present loop until `stop` is set or `max_frames` swaps are processed.
+    pub fn run_gop_ce_present_loop(
+        &mut self,
+        session: &mut GopCeSession,
+        timeout_ms: u64,
+        wait_timeout: Duration,
+        stop: &AtomicBool,
+        max_frames: Option<u64>,
+    ) -> Result<GopCePresentStats, XnuNvidiaError> {
+        let mut stats = GopCePresentStats::default();
+        while !stop.load(Ordering::Acquire) {
+            if let Some(limit) = max_frames {
+                if stats.presented + stats.failed >= limit {
+                    break;
+                }
+            }
+            let _ = self.gop_ce_present_once(session, timeout_ms, wait_timeout, &mut stats)?;
+        }
+        Ok(stats)
+    }
+
+    /// Release cached imports, pushbuffer BO, CE channel, and scanout mapping for a session.
+    pub fn end_gop_ce_session(&mut self, session: GopCeSession) {
+        for entry in session.imports {
+            let _ = self.unmap_bo(entry.mapped.gpu_va, entry.mapped.bytes);
+            let _ = self.free_bo(entry.mapped.handle);
+        }
+        let _ = self.destroy_channel(session.ce_channel.handle);
+        let _ = self.unmap_bo_cpu(session.pb_bo.handle, session.pb_cpu_addr);
+        let _ = self.unmap_bo(session.pb_bo.gpu_va, session.pb_bo.bytes);
+        let _ = self.free_bo(session.pb_bo.handle);
+        let _ = self.unmap_bo(session.scanout_bo.gpu_va, session.scanout_bo.bytes);
+        let _ = self.free_bo(session.scanout_bo.handle);
+        let _ = self.transport.gop_unmap_scanout(session.scanout_cpu_addr);
+    }
 }
 
 /// IEEE 754 binary16 -> f32 conversion (no libm / no LLVM).
@@ -771,5 +1155,269 @@ mod tests {
         dev.destroy_channel(ch.handle).unwrap();
         dev.unmap_bo(surf.gpu_va, surf.bytes).unwrap();
         dev.free_bo(surf.handle).unwrap();
+    }
+
+    struct CeHandoffMock {
+        fence_box: Box<NativeNvidiaFencePage>,
+        pb_mem: Box<[u8; 16384]>,
+        scanout_mem: Box<[u8]>,
+        next_handle: u32,
+        next_va: u64,
+        swaps: std::collections::VecDeque<NgpSwap>,
+        completed: Vec<(u64, u32)>,
+        submitted_dwords: Vec<Vec<u32>>,
+        imports: u32,
+        syncs: u32,
+    }
+
+    impl CeHandoffMock {
+        fn new() -> Self {
+            let mut fence_box: Box<NativeNvidiaFencePage> = Box::new(unsafe { core::mem::zeroed() });
+            fence_box.magic = NATIVE_NV_FENCE_MAGIC;
+            fence_box.abi_version = NATIVE_NV_ABI_VERSION;
+            Self {
+                fence_box,
+                pb_mem: Box::new([0u8; 16384]),
+                scanout_mem: vec![0u8; 0x870000].into_boxed_slice(),
+                next_handle: 1,
+                next_va: 0x1_0000_0000,
+                swaps: std::collections::VecDeque::new(),
+                completed: Vec::new(),
+                submitted_dwords: Vec::new(),
+                imports: 0,
+                syncs: 0,
+            }
+        }
+    }
+
+    impl NvidiaXnuTransport for CeHandoffMock {
+        fn call_struct_method(
+            &mut self,
+            selector: u32,
+            input: &[u8],
+            output: &mut [u8],
+        ) -> Result<usize, XnuNvidiaError> {
+            match selector {
+                NNV_SEL_QUERY_CAPS => {
+                    let c = NativeNvidiaCaps {
+                        abi_version: NATIVE_NV_ABI_VERSION,
+                        chip_id: NATIVE_NV_CHIP_GA10B,
+                        sm_version: 87,
+                        io_coherent: 1,
+                        class_gpfifo: 0xC76F,
+                        class_3d: 0xC797,
+                        class_compute: 0xC7C0,
+                        class_copy: 0xC7B5,
+                        qmd_size_bytes: 256,
+                        sph_size_bytes: 128,
+                        num_gpc: 2,
+                        num_tpc_per_gpc: 4,
+                        page_table_levels: 5,
+                        big_page_size: 65536,
+                        va_range_start: 0x1_0000_0000,
+                        va_range_end: 0x20_0000_0000,
+                    };
+                    let b = as_bytes(&c);
+                    output[..b.len()].copy_from_slice(b);
+                    Ok(b.len())
+                }
+                NNV_SEL_ALLOC_BO => {
+                    let h = self.next_handle;
+                    self.next_handle += 1;
+                    let r = NativeNvidiaAllocBoResp {
+                        status: 0,
+                        bo_handle: h,
+                        allocated_bytes: 16384,
+                        phys_addr_hint: 0x2_0000_0000,
+                    };
+                    let b = as_bytes(&r);
+                    output[..b.len()].copy_from_slice(b);
+                    Ok(b.len())
+                }
+                NNV_SEL_MAP_BO => {
+                    let va = self.next_va;
+                    self.next_va += 0x100_0000;
+                    let r = NativeNvidiaMapBoResp {
+                        status: 0,
+                        reserved: 0,
+                        gpu_va: va,
+                        mapped_bytes: 16384,
+                    };
+                    let b = as_bytes(&r);
+                    output[..b.len()].copy_from_slice(b);
+                    Ok(b.len())
+                }
+                NNV_SEL_IMPORT_USER_RANGE => {
+                    self.imports += 1;
+                    let req = unsafe { core::ptr::read_unaligned(input.as_ptr().cast::<NativeNvidiaImportUserRangeReq>()) };
+                    let h = self.next_handle;
+                    self.next_handle += 1;
+                    let va = self.next_va;
+                    self.next_va += 0x100_0000;
+                    let r = NativeNvidiaImportUserRangeResp {
+                        status: 0,
+                        bo_handle: h,
+                        gpu_va: va,
+                        mapped_bytes: req.size_bytes,
+                    };
+                    let b = as_bytes(&r);
+                    output[..b.len()].copy_from_slice(b);
+                    Ok(b.len())
+                }
+                NNV_SEL_SYNC_BO => {
+                    self.syncs += 1;
+                    let r = NativeNvidiaSyncBoResp { status: 0, reserved: 0 };
+                    let b = as_bytes(&r);
+                    output[..b.len()].copy_from_slice(b);
+                    Ok(b.len())
+                }
+                NNV_SEL_CREATE_CHANNEL => {
+                    let req = unsafe { core::ptr::read_unaligned(input.as_ptr().cast::<NativeNvidiaCreateChannelReq>()) };
+                    assert_eq!(req.engine_class, 0xC7B5);
+                    let r = NativeNvidiaCreateChannelResp {
+                        status: 0,
+                        channel_handle: 9,
+                        hw_channel_id: 2,
+                        fence_slot: req.fence_slot,
+                        gpfifo_gpu_va: 0x3_0000_0000,
+                        userd_gpu_va: 0x3_0001_0000,
+                    };
+                    let b = as_bytes(&r);
+                    output[..b.len()].copy_from_slice(b);
+                    Ok(b.len())
+                }
+                NNV_SEL_SUBMIT_GPFIFO => {
+                    let req = unsafe { core::ptr::read_unaligned(input.as_ptr().cast::<NativeNvidiaSubmitReq>()) };
+                    let dwords_cnt = ((req.entries[0].entry1 >> 10) & 0x1F_FFFF) as usize;
+                    let ptr = self.pb_mem.as_ptr().cast::<u32>();
+                    let slice = unsafe { core::slice::from_raw_parts(ptr, dwords_cnt) };
+                    self.submitted_dwords.push(slice.to_vec());
+                    self.fence_box.completed[59] = req.fence_value;
+                    let r = NativeNvidiaSubmitResp {
+                        status: 0,
+                        gp_put: self.submitted_dwords.len() as u32,
+                        submitted_fence: req.fence_value,
+                    };
+                    let b = as_bytes(&r);
+                    output[..b.len()].copy_from_slice(b);
+                    Ok(b.len())
+                }
+                NNV_SEL_FREE_BO | NNV_SEL_UNMAP_BO | NNV_SEL_DESTROY_CHANNEL => Ok(0),
+                _ => Err(XnuNvidiaError::Unsupported("unexpected selector")),
+            }
+        }
+
+        fn map_fence_page(&mut self) -> Option<*const NativeNvidiaFencePage> {
+            Some(self.fence_box.as_ref() as *const NativeNvidiaFencePage)
+        }
+
+        fn map_bo_cpu(&mut self, _bo_handle: u32) -> Result<(u64, u64), XnuNvidiaError> {
+            Ok((self.pb_mem.as_mut_ptr() as u64, self.pb_mem.len() as u64))
+        }
+
+        fn import_iosurface(&mut self, _desc: &IosurfaceImportDesc) -> Result<u32, XnuNvidiaError> {
+            Err(XnuNvidiaError::Unsupported("unused"))
+        }
+
+        fn gop_present(&mut self, _req: &NgpPresent) -> Result<NgpTransfer, XnuNvidiaError> {
+            Err(XnuNvidiaError::Unsupported("unused"))
+        }
+
+        fn gop_query_mode(&mut self) -> Result<NgpMode, XnuNvidiaError> {
+            Ok(NgpMode {
+                version: NGP_VERSION,
+                format: NGP_BGRX8888,
+                width: 1920,
+                height: 1080,
+                stride: 8192,
+                bytes: 0x870000,
+            })
+        }
+
+        fn gop_map_scanout(&mut self) -> Result<(u64, u64), XnuNvidiaError> {
+            // Ensure 4 KiB alignment in host heap by rounding up into scanout_mem.
+            let raw = self.scanout_mem.as_mut_ptr() as u64;
+            assert!(self.scanout_mem.len() == 0x870000);
+            Ok((raw & !0xFFF, 0x870000))
+        }
+
+        fn gop_wait_swap(&mut self, _timeout_ms: u64) -> Result<NgpSwap, XnuNvidiaError> {
+            self.swaps.pop_front().ok_or(XnuNvidiaError::Timeout)
+        }
+
+        fn gop_complete_swap(&mut self, sequence: u64, status: u32) -> Result<(), XnuNvidiaError> {
+            self.completed.push((sequence, status));
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn gop_ce_present_loop_strided_cache_and_fallback() {
+        let mut dev = NvidiaXnuDevice::open(CeHandoffMock::new()).unwrap();
+        let mut session = dev.begin_gop_ce_session(59).unwrap();
+        assert_eq!(session.mode().stride, 8192);
+        assert_eq!(dev.transport.imports, 1); // scanout imported once
+
+        // Swap 1: 1920x1080 BGRA, src stride 7680 -> dst stride 8192 (uses CE copy_2d)
+        dev.transport.swaps.push_back(NgpSwap {
+            sequence: 1,
+            address: 0x5_0000_0000,
+            bytes: 0x7EC000, // 8306688 (4K aligned)
+            stride: 7680,
+            width: 1920,
+            height: 1080,
+            format: NGP_BGRX8888,
+            reserved: 7,
+        });
+        // Swap 2: same surface id 7 (hits import cache, zero new import)
+        dev.transport.swaps.push_back(NgpSwap {
+            sequence: 2,
+            address: 0x5_0000_0000,
+            bytes: 0x7EC000,
+            stride: 7680,
+            width: 1920,
+            height: 1080,
+            format: NGP_BGRX8888,
+            reserved: 7,
+        });
+        // Swap 3: RGBA16F unsupported by direct CE copy -> completes with kIOReturnUnsupported
+        dev.transport.swaps.push_back(NgpSwap {
+            sequence: 3,
+            address: 0x6_0000_0000,
+            bytes: 0xFD8000,
+            stride: 15360,
+            width: 1920,
+            height: 1080,
+            format: NGP_RGBA16F_ENCODED,
+            reserved: 8,
+        });
+
+        let stop = AtomicBool::new(false);
+        let stats = dev
+            .run_gop_ce_present_loop(&mut session, 16, Duration::from_millis(50), &stop, Some(3))
+            .unwrap();
+        assert_eq!(stats.presented, 2);
+        assert_eq!(stats.failed, 1);
+        assert_eq!(stats.last_sequence, 3);
+        assert_eq!(dev.transport.imports, 2); // scanout + cached id 7
+        assert_eq!(session.cached_import_count(), 1);
+        assert_eq!(
+            dev.transport.completed,
+            vec![(1, 0), (2, 0), (3, K_IO_RETURN_UNSUPPORTED)]
+        );
+        // Verify 2D copy pushbuf encodes src_pitch=7680, dst_pitch=8192, row_bytes=7680, rows=1080
+        let pb0 = &dev.transport.submitted_dwords[0];
+        assert!(pb0.windows(4).any(|w| w == [7680, 8192, 7680, 1080]));
+        // Verify LAUNCH_DMA includes MULTI_LINE_ENABLE (1<<9) | SRC_PITCH | DST_PITCH | FLUSH | NON_PIPELINED
+        assert!(pb0.contains(&(ce::XFER_NON_PIPELINED | ce::SRC_PITCH | ce::DST_PITCH | ce::MULTI_LINE_ENABLE | ce::FLUSH_ENABLE)));
+
+        // Idle wait returns Ok(false) and increments timeouts
+        let mut idle_stats = GopCePresentStats::default();
+        assert!(!dev
+            .gop_ce_present_once(&mut session, 16, Duration::from_millis(10), &mut idle_stats)
+            .unwrap());
+        assert_eq!(idle_stats.timeouts, 1);
+
+        dev.end_gop_ce_session(session);
     }
 }

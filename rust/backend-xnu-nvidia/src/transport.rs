@@ -5,6 +5,9 @@ use crate::abi::*;
 use crate::XnuNvidiaError;
 
 pub const NATIVE_NV_FENCE_MEM_TYPE: u32 = 0x4E46_564E; // 'NVFN'
+pub const NATIVE_NV_GOP_HANDOFF_BASE: u32 = 0x7000;
+pub const NATIVE_NV_GOP_SCANOUT_MEM_TYPE: u32 = 0x5343; // 'SC' (matches AGXDeviceUserClient)
+pub const NGP_MEMORY_SCANOUT_RW: u32 = 1;
 
 /// Metadata needed to import an `IOSurface` backing allocation as a GPU BO.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -50,6 +53,31 @@ pub trait NvidiaXnuTransport: Send {
 
     /// Query active GOP scanout mode (`NGP_METHOD_MODE`).
     fn gop_query_mode(&mut self) -> Result<NgpMode, XnuNvidiaError>;
+
+    /// Query active GOP scanout mode via the `fb-gpu=1` hand-off path (`0x7000` / `NGP_METHOD_MODE`).
+    fn gop_handoff_mode(&mut self) -> Result<NgpMode, XnuNvidiaError> {
+        self.gop_query_mode()
+    }
+
+    /// Map the firmware scanout read/write for GPU DMA (`0x5343` on accel or `NGP_MEMORY_SCANOUT_RW` on GOP).
+    fn gop_map_scanout(&mut self) -> Result<(u64, u64), XnuNvidiaError> {
+        Err(XnuNvidiaError::Unsupported("GOP scanout mapping unavailable"))
+    }
+
+    /// Unmap a previously mapped GOP scanout region.
+    fn gop_unmap_scanout(&mut self, _addr: u64) -> Result<(), XnuNvidiaError> {
+        Ok(())
+    }
+
+    /// Block up to `timeout_ms` (capped at 1000 ms) for the next offered `fb-gpu=1` swap (`0x7002`).
+    fn gop_wait_swap(&mut self, _timeout_ms: u64) -> Result<NgpSwap, XnuNvidiaError> {
+        Err(XnuNvidiaError::Unsupported("GOP swap hand-off unavailable"))
+    }
+
+    /// Complete (status 0) or fail an offered `fb-gpu=1` swap (`0x7003`).
+    fn gop_complete_swap(&mut self, _sequence: u64, _status: u32) -> Result<(), XnuNvidiaError> {
+        Err(XnuNvidiaError::Unsupported("GOP swap hand-off unavailable"))
+    }
 }
 
 #[cfg(any(target_os = "macos", target_os = "ios"))]
@@ -97,6 +125,7 @@ pub mod iokit {
         accel_connect: IoConnect,
         gop_connect: IoConnect,
         fence_ptr: Option<*const NativeNvidiaFencePage>,
+        scanout_map: Option<(IoConnect, u32, MachVmAddress)>,
     }
 
     unsafe impl Send for IoKitNvidiaTransport {}
@@ -107,12 +136,38 @@ pub mod iokit {
                 accel_connect,
                 gop_connect,
                 fence_ptr: None,
+                scanout_map: None,
+            }
+        }
+
+        fn gop_handoff_target(&self, op: u32) -> Result<(IoConnect, u32), XnuNvidiaError> {
+            if self.accel_connect != 0 {
+                Ok((self.accel_connect, NATIVE_NV_GOP_HANDOFF_BASE + op))
+            } else if self.gop_connect != 0 {
+                Ok((self.gop_connect, op))
+            } else {
+                Err(XnuNvidiaError::Unsupported("GOP hand-off connect unavailable"))
+            }
+        }
+
+        fn gop_scanout_target(&self) -> Result<(IoConnect, u32), XnuNvidiaError> {
+            if self.accel_connect != 0 {
+                Ok((self.accel_connect, NATIVE_NV_GOP_SCANOUT_MEM_TYPE))
+            } else if self.gop_connect != 0 {
+                Ok((self.gop_connect, NGP_MEMORY_SCANOUT_RW))
+            } else {
+                Err(XnuNvidiaError::Unsupported("GOP scanout connect unavailable"))
             }
         }
     }
 
     impl Drop for IoKitNvidiaTransport {
         fn drop(&mut self) {
+            if let Some((conn, mem_type, addr)) = self.scanout_map.take() {
+                unsafe {
+                    let _ = IOConnectUnmapMemory64(conn, mem_type, mach_task_self(), addr);
+                }
+            }
             if let Some(p) = self.fence_ptr.take() {
                 unsafe {
                     let _ = IOConnectUnmapMemory64(
@@ -305,5 +360,178 @@ pub mod iokit {
             }
             Ok(mode)
         }
+
+        fn gop_handoff_mode(&mut self) -> Result<NgpMode, XnuNvidiaError> {
+            let (conn, selector) = self.gop_handoff_target(NGP_METHOD_MODE)?;
+            let mut mode = NgpMode::default();
+            let expected = core::mem::size_of::<NgpMode>();
+            let mut out_len = expected;
+            let kr = unsafe {
+                IOConnectCallStructMethod(
+                    conn,
+                    selector,
+                    core::ptr::null(),
+                    0,
+                    as_bytes_mut(&mut mode).as_mut_ptr(),
+                    &mut out_len,
+                )
+            };
+            if kr != KERN_SUCCESS {
+                return Err(XnuNvidiaError::IoKit(kr));
+            }
+            if out_len < expected {
+                return Err(XnuNvidiaError::ShortReply { expected, got: out_len });
+            }
+            Ok(mode)
+        }
+
+        fn gop_map_scanout(&mut self) -> Result<(u64, u64), XnuNvidiaError> {
+            let (conn, mem_type) = self.gop_scanout_target()?;
+            let mut addr: MachVmAddress = 0;
+            let mut size: MachVmSize = 0;
+            let kr = unsafe {
+                IOConnectMapMemory64(
+                    conn,
+                    mem_type,
+                    mach_task_self(),
+                    &mut addr,
+                    &mut size,
+                    K_IO_MAP_ANYWHERE,
+                )
+            };
+            if kr != KERN_SUCCESS || addr == 0 || size == 0 {
+                return Err(XnuNvidiaError::IoKit(kr));
+            }
+            self.scanout_map = Some((conn, mem_type, addr));
+            Ok((addr, size))
+        }
+
+        fn gop_unmap_scanout(&mut self, addr: u64) -> Result<(), XnuNvidiaError> {
+            if addr == 0 {
+                return Ok(());
+            }
+            let (conn, mem_type) = match self.scanout_map {
+                Some((c, t, a)) if a == addr => {
+                    self.scanout_map = None;
+                    (c, t)
+                }
+                _ => self.gop_scanout_target()?,
+            };
+            let kr = unsafe {
+                IOConnectUnmapMemory64(conn, mem_type, mach_task_self(), addr as MachVmAddress)
+            };
+            if kr != KERN_SUCCESS {
+                return Err(XnuNvidiaError::IoKit(kr));
+            }
+            Ok(())
+        }
+
+        fn gop_wait_swap(&mut self, timeout_ms: u64) -> Result<NgpSwap, XnuNvidiaError> {
+            let (conn, selector) = self.gop_handoff_target(NGP_METHOD_WAIT_SWAP)?;
+            let req = NgpWait {
+                timeout_ms: timeout_ms.min(1000),
+            };
+            let mut swap = NgpSwap::default();
+            let expected = core::mem::size_of::<NgpSwap>();
+            let mut out_len = expected;
+            let kr = unsafe {
+                IOConnectCallStructMethod(
+                    conn,
+                    selector,
+                    as_bytes(&req).as_ptr(),
+                    core::mem::size_of::<NgpWait>(),
+                    as_bytes_mut(&mut swap).as_mut_ptr(),
+                    &mut out_len,
+                )
+            };
+            if kr != KERN_SUCCESS {
+                return Err(XnuNvidiaError::IoKit(kr));
+            }
+            if out_len < expected {
+                return Err(XnuNvidiaError::ShortReply { expected, got: out_len });
+            }
+            Ok(swap)
+        }
+
+        fn gop_complete_swap(&mut self, sequence: u64, status: u32) -> Result<(), XnuNvidiaError> {
+            if sequence == 0 {
+                return Err(XnuNvidiaError::InvalidArgument("invalid swap sequence"));
+            }
+            let (conn, selector) = self.gop_handoff_target(NGP_METHOD_COMPLETE_SWAP)?;
+            let req = NgpComplete {
+                sequence,
+                status,
+                reserved: 0,
+            };
+            let kr = unsafe {
+                IOConnectCallStructMethod(
+                    conn,
+                    selector,
+                    as_bytes(&req).as_ptr(),
+                    core::mem::size_of::<NgpComplete>(),
+                    core::ptr::null_mut(),
+                    core::ptr::null_mut(),
+                )
+            };
+            if kr != KERN_SUCCESS {
+                return Err(XnuNvidiaError::IoKit(kr));
+            }
+            Ok(())
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct StubTransport;
+
+    impl NvidiaXnuTransport for StubTransport {
+        fn call_struct_method(
+            &mut self,
+            _selector: u32,
+            _input: &[u8],
+            _output: &mut [u8],
+        ) -> Result<usize, XnuNvidiaError> {
+            Err(XnuNvidiaError::Unsupported("stub"))
+        }
+
+        fn import_iosurface(&mut self, _desc: &IosurfaceImportDesc) -> Result<u32, XnuNvidiaError> {
+            Err(XnuNvidiaError::Unsupported("stub"))
+        }
+
+        fn gop_present(&mut self, _req: &NgpPresent) -> Result<NgpTransfer, XnuNvidiaError> {
+            Err(XnuNvidiaError::Unsupported("stub"))
+        }
+
+        fn gop_query_mode(&mut self) -> Result<NgpMode, XnuNvidiaError> {
+            Ok(NgpMode {
+                version: NGP_VERSION,
+                format: NGP_BGRX8888,
+                width: 1920,
+                height: 1080,
+                stride: 8192,
+                bytes: 0x870000,
+            })
+        }
+    }
+
+    #[test]
+    fn gop_handoff_constants_and_defaults() {
+        assert_eq!(NATIVE_NV_GOP_HANDOFF_BASE + NGP_METHOD_MODE, 0x7000);
+        assert_eq!(NATIVE_NV_GOP_HANDOFF_BASE + NGP_METHOD_WAIT_SWAP, 0x7002);
+        assert_eq!(NATIVE_NV_GOP_HANDOFF_BASE + NGP_METHOD_COMPLETE_SWAP, 0x7003);
+        assert_eq!(NATIVE_NV_GOP_SCANOUT_MEM_TYPE, 0x5343);
+        assert_eq!(NGP_MEMORY_SCANOUT_RW, 1);
+
+        let mut t = StubTransport;
+        let mode = t.gop_handoff_mode().unwrap();
+        assert_eq!(mode.width, 1920);
+        assert_eq!(mode.stride, 8192);
+        assert!(matches!(t.gop_map_scanout(), Err(XnuNvidiaError::Unsupported(_))));
+        assert!(t.gop_unmap_scanout(0).is_ok());
+        assert!(matches!(t.gop_wait_swap(16), Err(XnuNvidiaError::Unsupported(_))));
+        assert!(matches!(t.gop_complete_swap(1, 0), Err(XnuNvidiaError::Unsupported(_))));
     }
 }

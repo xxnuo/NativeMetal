@@ -282,7 +282,14 @@ pub mod ce {
     pub const SEM_RELEASE_ONE_WORD: u32 = 1 << 3;
     pub const SRC_PITCH: u32 = 1 << 7;
     pub const DST_PITCH: u32 = 1 << 8;
+    pub const MULTI_LINE_ENABLE: u32 = 1 << 9;
     pub const REMAP_ENABLE: u32 = 1 << 10;
+
+    pub const SET_DST_BLOCK_SIZE: u32 = 0x070c;
+    pub const SET_SRC_BLOCK_SIZE: u32 = 0x0728;
+    pub const SRC_ORIGIN_X: u32 = 0x0744;
+    pub const DST_ORIGIN_X: u32 = 0x074c;
+    pub const GOB_HEIGHT_FERMI_8: u32 = 1;
 
     /// Linear DMA copy (`src_va` -> `dst_va`, `len_bytes`).
     pub fn copy_linear(pb: &mut PushBuf, src_va: u64, dst_va: u64, len_bytes: u32, flush: bool) {
@@ -315,7 +322,6 @@ pub mod ce {
         rows: u32,
         flush: bool,
     ) {
-        const MULTI_LINE_ENABLE: u32 = 1 << 9;
         pb.inc(
             SUBCH_COPY,
             OFFSET_IN_UPPER,
@@ -333,6 +339,62 @@ pub mod ce {
         let dma = XFER_NON_PIPELINED
             | SRC_PITCH
             | DST_PITCH
+            | MULTI_LINE_ENABLE
+            | if flush { FLUSH_ENABLE } else { 0 };
+        pb.mthd1(SUBCH_COPY, LAUNCH_DMA, dma);
+    }
+
+    /// 2D DMA copy supporting pitch <-> Turing/Ampere blocklinear GOB layout (`clc7b5.h`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn copy_2d_layout(
+        pb: &mut PushBuf,
+        src_va: u64,
+        src_pitch: u32,
+        src_is_bl: bool,
+        src_height: u32,
+        dst_va: u64,
+        dst_pitch: u32,
+        dst_is_bl: bool,
+        dst_height: u32,
+        row_bytes: u32,
+        rows: u32,
+        gob_h_log2: u32,
+        flush: bool,
+    ) {
+        pb.inc(
+            SUBCH_COPY,
+            OFFSET_IN_UPPER,
+            &[
+                (src_va >> 32) as u32,
+                src_va as u32,
+                (dst_va >> 32) as u32,
+                dst_va as u32,
+                src_pitch,
+                dst_pitch,
+                row_bytes,
+                rows,
+            ],
+        );
+        let block_size = ((gob_h_log2 & 0xF) << 4) | (GOB_HEIGHT_FERMI_8 << 12);
+        if src_is_bl {
+            pb.inc(
+                SUBCH_COPY,
+                SET_SRC_BLOCK_SIZE,
+                &[block_size, src_pitch, src_height.max(rows), 1, 0],
+            );
+            pb.inc(SUBCH_COPY, SRC_ORIGIN_X, &[0, 0]);
+        }
+        if dst_is_bl {
+            pb.inc(
+                SUBCH_COPY,
+                SET_DST_BLOCK_SIZE,
+                &[block_size, dst_pitch, dst_height.max(rows), 1, 0],
+            );
+            pb.inc(SUBCH_COPY, DST_ORIGIN_X, &[0, 0]);
+        }
+        let dma = XFER_NON_PIPELINED
+            | if src_is_bl { 0 } else { SRC_PITCH }
+            | if dst_is_bl { 0 } else { DST_PITCH }
             | MULTI_LINE_ENABLE
             | if flush { FLUSH_ENABLE } else { 0 };
         pb.mthd1(SUBCH_COPY, LAUNCH_DMA, dma);
@@ -611,22 +673,48 @@ pub mod g3d {
     pub const SET_COLOR_TARGET_A_BASE: u32 = 0x0800;
     pub const SET_VIEWPORT_SCALE_X_BASE: u32 = 0x0a00;
     pub const SET_VIEWPORT_CLIP_H_BASE: u32 = 0x0c00;
+    pub const SET_CLEAR_RECT_HORIZONTAL: u32 = 0x0d6c;
     pub const SET_VERTEX_ARRAY_START: u32 = 0x0d74;
     pub const SET_COLOR_CLEAR_VALUE_BASE: u32 = 0x0d80;
+    pub const SET_Z_CLEAR_VALUE: u32 = 0x0d90;
+    pub const SET_STENCIL_CLEAR_VALUE: u32 = 0x0da0;
     pub const INVALIDATE_SHADER_CACHES_NO_WFI: u32 = 0x0da4;
     pub const SET_SCISSOR_ENABLE_BASE: u32 = 0x0e00;
+    pub const SET_BACK_STENCIL_FUNC_REF: u32 = 0x0f54;
+    pub const SET_BACK_STENCIL_MASK: u32 = 0x0f58;
+    pub const SET_BACK_STENCIL_FUNC_MASK: u32 = 0x0f5c;
+    pub const SET_ZT_A: u32 = 0x0fe0;
+    pub const SET_ZT_FORMAT: u32 = 0x0fe8;
+    pub const SET_ZT_BLOCK_SIZE: u32 = 0x0fec;
+    pub const SET_ZT_ARRAY_PITCH: u32 = 0x0ff0;
     pub const SET_SURFACE_CLIP_HORIZONTAL: u32 = 0x0ff4;
     pub const SET_SURFACE_CLIP_VERTICAL: u32 = 0x0ff8;
+    pub const SET_CLEAR_SURFACE_CONTROL: u32 = 0x10f8;
+    pub const SET_DEPTH_BIAS_CONTROL: u32 = 0x1110;
+    pub const SET_STENCIL_COMPRESSION: u32 = 0x111c;
     pub const SET_VERTEX_ATTRIBUTE_A_BASE: u32 = 0x1160;
+    pub const SET_ZT_SPARSE: u32 = 0x1208;
     pub const SET_CT_SELECT: u32 = 0x121c;
+    pub const SET_ZT_SIZE_A: u32 = 0x1228;
+    pub const SET_ZT_SIZE_B: u32 = 0x122c;
+    pub const SET_ZT_SIZE_C: u32 = 0x1230;
     pub const SET_SAMPLER_BINDING: u32 = 0x1234;
     pub const INVALIDATE_TEXTURE_DATA_CACHE_NO_WFI: u32 = 0x1288;
     pub const SET_DEPTH_TEST: u32 = 0x12cc;
+    pub const SET_DEPTH_WRITE: u32 = 0x12e8;
     pub const SET_ALPHA_TEST: u32 = 0x12ec;
+    pub const SET_DEPTH_FUNC: u32 = 0x130c;
     pub const INVALIDATE_SAMPLER_CACHE_NO_WFI: u32 = 0x1424;
     pub const INVALIDATE_TEXTURE_HEADER_CACHE_NO_WFI: u32 = 0x1428;
     pub const SET_TEX_SAMPLER_POOL_A: u32 = 0x155c;
+    pub const SET_SLOPE_SCALE_DEPTH_BIAS: u32 = 0x156c;
     pub const SET_TEX_HEADER_POOL_A: u32 = 0x1574;
+    pub const SET_TWO_SIDED_STENCIL_TEST: u32 = 0x1594;
+    pub const SET_BACK_STENCIL_OP_FAIL: u32 = 0x1598;
+    pub const SET_BACK_STENCIL_OP_ZFAIL: u32 = 0x159c;
+    pub const SET_BACK_STENCIL_OP_ZPASS: u32 = 0x15a0;
+    pub const SET_BACK_STENCIL_FUNC: u32 = 0x15a4;
+    pub const SET_DEPTH_BIAS: u32 = 0x15bc;
     pub const SET_BLEND_CONST_RED: u32 = 0x131c;
     pub const SET_BLEND_STATE_PER_TARGET: u32 = 0x12e4;
     pub const SET_BLEND_PER_TARGET_BASE: u32 = 0x1e00;
@@ -638,15 +726,36 @@ pub mod g3d {
     pub const CULL_FACE_FRONT: u32 = 0x0404;
     pub const CULL_FACE_BACK: u32 = 0x0405;
     pub const SET_STENCIL_TEST: u32 = 0x1380;
+    pub const SET_STENCIL_OP_FAIL: u32 = 0x1384;
+    pub const SET_STENCIL_OP_ZFAIL: u32 = 0x1388;
+    pub const SET_STENCIL_OP_ZPASS: u32 = 0x138c;
+    pub const SET_STENCIL_FUNC: u32 = 0x1390;
+    pub const SET_STENCIL_FUNC_REF: u32 = 0x1394;
+    pub const SET_STENCIL_FUNC_MASK: u32 = 0x1398;
+    pub const SET_STENCIL_MASK: u32 = 0x139c;
     pub const SET_SHADER_EXCEPTIONS: u32 = 0x1528;
     pub const SET_ANTI_ALIAS_ENABLE: u32 = 0x1534;
     pub const SET_ZT_SELECT: u32 = 0x1538;
+    pub const SET_ZT_LAYER: u32 = 0x179c;
+    pub const SET_DEPTH_BIAS_CLAMP: u32 = 0x187c;
     pub const END: u32 = 0x1614;
     pub const BEGIN: u32 = 0x1618;
     pub const SET_VIEWPORT_SCALE_OFFSET: u32 = 0x192c;
     pub const SET_VIEWPORT_CLIP_CONTROL: u32 = 0x193c;
+    pub const SET_Z_COMPRESSION: u32 = 0x19cc;
     pub const CLEAR_SURFACE: u32 = 0x19d0;
     pub const SET_CT_WRITE_BASE: u32 = 0x1a00;
+
+    pub const CLEAR_SURFACE_Z: u32 = 1 << 0;
+    pub const CLEAR_SURFACE_STENCIL: u32 = 1 << 1;
+
+    pub const ZT_FMT_ZF32: u32 = 0x0A;
+    pub const ZT_FMT_Z16: u32 = 0x13;
+    pub const ZT_FMT_Z24S8: u32 = 0x14;
+    pub const ZT_FMT_X8Z24: u32 = 0x15;
+    pub const ZT_FMT_S8Z24: u32 = 0x16;
+    pub const ZT_FMT_S8: u32 = 0x17;
+    pub const ZT_FMT_ZF32_X24S8: u32 = 0x19;
     // Ampere NVC797 (`clc797.h`) report semaphore block (`0x0158..0x0168`).
     pub const SET_REPORT_SEMAPHORE_PAYLOAD_LOWER: u32 = 0x0158;
     pub const SET_REPORT_SEMAPHORE_PAYLOAD_UPPER: u32 = 0x015c;
@@ -760,6 +869,174 @@ pub mod g3d {
             SET_BLEND_PER_TARGET_BASE + rt_idx * 32,
             &[1, color_op, src_rgb, dst_rgb, alpha_op, src_a, dst_a],
         );
+    }
+
+    pub fn set_depth_bias(pb: &mut PushBuf, bias: f32, slope_scale: f32, clamp: f32) {
+        pb.mthd1(SUBCH_3D, SET_DEPTH_BIAS_CONTROL, 1); // DEPTH_FORMAT_DEPENDENT_TRUE
+        pb.mthd1(SUBCH_3D, SET_DEPTH_BIAS, bias.to_bits());
+        pb.mthd1(SUBCH_3D, SET_SLOPE_SCALE_DEPTH_BIAS, slope_scale.to_bits());
+        pb.mthd1(SUBCH_3D, SET_DEPTH_BIAS_CLAMP, clamp.to_bits());
+    }
+
+    /// Configure `SET_VIEWPORT_CLIP_CONTROL` (`0x193c`) for Metal depth clip vs clamp (`nvk_cmd_draw.c:2978`).
+    pub fn set_depth_clip_mode(pb: &mut PushBuf, clamp: bool) {
+        let val = if clamp {
+            // Z_CLIP_RANGE_MIN_Z_MAX_Z (1<<16) | PIXEL_MIN_Z_CLAMP (1<<3) | PIXEL_MAX_Z_CLAMP (1<<4)
+            // | GEOMETRY_CLIP_FRUSTUM_XY_CLIP (2<<11)
+            (1 << 16) | (1 << 3) | (1 << 4) | (2 << 11)
+        } else {
+            // Boot #57 default: MIN_Z_ZERO_MAX_Z_ONE_TRUE | PIXEL_MIN_Z_CLAMP | PIXEL_MAX_Z_CLAMP
+            1 | (1 << 3) | (1 << 4)
+        };
+        pb.mthd1(SUBCH_3D, SET_VIEWPORT_CLIP_CONTROL, val);
+    }
+
+    /// Bind a blocklinear GOB-laid-out ZT depth/stencil target (`clc797.h`, `nvk_cmd_draw.c:1404`).
+    pub fn set_zt_target_blocklinear(
+        pb: &mut PushBuf,
+        va: u64,
+        width_el: u32,
+        height: u32,
+        hw_zt_fmt: u32,
+        gob_h_log2: u32,
+        array_pitch_dwords: u32,
+        layer_index: u32,
+    ) {
+        if va == 0 || hw_zt_fmt == 0 {
+            pb.mthd1(SUBCH_3D, SET_ZT_SELECT, 0);
+            return;
+        }
+        assert_eq!(va & 511, 0, "ZT blocklinear VA must be 512B aligned");
+        let block_size = (gob_h_log2 & 0xF) << 4; // WIDTH_ONE_GOB(0) | HEIGHT(y_log2) | DEPTH_ONE_GOB(0)
+        pb.inc(
+            SUBCH_3D,
+            SET_ZT_A,
+            &[
+                (va >> 32) as u32,
+                va as u32,
+                hw_zt_fmt & 0x1F,
+                block_size,
+                array_pitch_dwords,
+            ],
+        );
+        pb.mthd1(SUBCH_3D, SET_ZT_SELECT, 1);
+        pb.inc(
+            SUBCH_3D,
+            SET_ZT_SIZE_A,
+            &[
+                width_el.max(1),
+                height.max(1),
+                (layer_index + 1) & 0xFFFF, // CONTROL_THIRD_DIMENSION_DEFINES_ARRAY_SIZE = 0
+            ],
+        );
+        pb.mthd1(SUBCH_3D, SET_ZT_LAYER, layer_index & 0xFFFF);
+        pb.mthd1(SUBCH_3D, SET_Z_COMPRESSION, 0);
+        pb.mthd1(SUBCH_3D, SET_ZT_SPARSE, 0);
+    }
+
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub struct StencilFaceState {
+        pub compare_func: u32, // MTLCompareFunction 0..7
+        pub fail_op: u32,      // MTLStencilOperation 0..7
+        pub depth_fail_op: u32,
+        pub depth_pass_op: u32,
+        pub read_mask: u32,
+        pub write_mask: u32,
+    }
+
+    #[inline]
+    pub const fn compare_func_ogl(mtl_cmp: u32) -> u32 {
+        0x200 | (mtl_cmp & 7)
+    }
+
+    #[inline]
+    pub const fn stencil_op_d3d(mtl_op: u32) -> u32 {
+        (mtl_op & 7) + 1
+    }
+
+    /// Emit depth test/write/func and single- or two-sided stencil state (`clc797.h`, `nvk_cmd_draw.c:3848`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_depth_stencil_state(
+        pb: &mut PushBuf,
+        depth_test_enable: bool,
+        depth_write_enable: bool,
+        depth_compare_func: u32,
+        stencil_test_enable: bool,
+        two_sided_stencil: bool,
+        stencil_ref_front: u32,
+        stencil_ref_back: u32,
+        front: StencilFaceState,
+        back: StencilFaceState,
+    ) {
+        pb.mthd1(SUBCH_3D, SET_DEPTH_TEST, if depth_test_enable { 1 } else { 0 });
+        pb.mthd1(SUBCH_3D, SET_DEPTH_WRITE, if depth_write_enable { 1 } else { 0 });
+        pb.mthd1(SUBCH_3D, SET_DEPTH_FUNC, compare_func_ogl(depth_compare_func));
+        pb.mthd1(SUBCH_3D, SET_STENCIL_TEST, if stencil_test_enable { 1 } else { 0 });
+        pb.mthd1(SUBCH_3D, SET_TWO_SIDED_STENCIL_TEST, if two_sided_stencil { 1 } else { 0 });
+        pb.inc(
+            SUBCH_3D,
+            SET_STENCIL_OP_FAIL,
+            &[
+                stencil_op_d3d(front.fail_op),
+                stencil_op_d3d(front.depth_fail_op),
+                stencil_op_d3d(front.depth_pass_op),
+                compare_func_ogl(front.compare_func),
+                stencil_ref_front & 0xFF,
+                front.read_mask & 0xFF,
+                front.write_mask & 0xFF,
+            ],
+        );
+        let eff_back = if two_sided_stencil { back } else { front };
+        let eff_back_ref = if two_sided_stencil { stencil_ref_back } else { stencil_ref_front };
+        pb.inc(
+            SUBCH_3D,
+            SET_BACK_STENCIL_OP_FAIL,
+            &[
+                stencil_op_d3d(eff_back.fail_op),
+                stencil_op_d3d(eff_back.depth_fail_op),
+                stencil_op_d3d(eff_back.depth_pass_op),
+                compare_func_ogl(eff_back.compare_func),
+            ],
+        );
+        // Note exact clc797 order: 0x0f54 REF, 0x0f58 WRITE_MASK, 0x0f5c FUNC_MASK (read mask).
+        pb.inc(
+            SUBCH_3D,
+            SET_BACK_STENCIL_FUNC_REF,
+            &[
+                eff_back_ref & 0xFF,
+                eff_back.write_mask & 0xFF,
+                eff_back.read_mask & 0xFF,
+            ],
+        );
+    }
+
+    pub fn clear_zt_target(
+        pb: &mut PushBuf,
+        width: u32,
+        height: u32,
+        clear_depth: bool,
+        z_value: f32,
+        clear_stencil: bool,
+        stencil_value: u32,
+    ) {
+        if !clear_depth && !clear_stencil {
+            return;
+        }
+        pb.mthd1(SUBCH_3D, 0x194c, 0); // SET_WINDOW_CLIP_ENABLE = FALSE
+        pb.mthd1(SUBCH_3D, 0x1944, 1); // SET_RENDER_ENABLE_OVERRIDE = MODE_ALWAYS_RENDER
+        pb.mthd1(SUBCH_3D, SET_CLEAR_SURFACE_CONTROL, 1 << 4); // USE_CLEAR_RECT_TRUE
+        pb.inc(SUBCH_3D, SET_CLEAR_RECT_HORIZONTAL, &[width << 16, height << 16]);
+        let mut mask = 0u32;
+        if clear_depth {
+            pb.mthd1(SUBCH_3D, SET_Z_CLEAR_VALUE, z_value.to_bits());
+            mask |= CLEAR_SURFACE_Z;
+        }
+        if clear_stencil {
+            pb.mthd1(SUBCH_3D, SET_STENCIL_CLEAR_VALUE, stencil_value & 0xFF);
+            mask |= CLEAR_SURFACE_STENCIL;
+        }
+        pb.mthd1(SUBCH_3D, CLEAR_SURFACE, mask);
+        pb.mthd1(SUBCH_3D, 0x1944, 0); // SET_RENDER_ENABLE_OVERRIDE = MODE_USE_RENDER_ENABLE
     }
 
     pub fn set_blend_const(pb: &mut PushBuf, rgba: [f32; 4]) {
@@ -2176,5 +2453,104 @@ mod tests {
                 assert_eq!(gob[off], src[y * wb + x], "mismatch at ({x},{y})");
             }
         }
+    }
+
+    #[test]
+    fn zt_depth_two_sided_stencil_clear_and_ce_bl_encoding() {
+        let mut pb = PushBuf::new();
+        g3d::set_zt_target_blocklinear(
+            &mut pb,
+            0x5000_0000,
+            256,
+            128,
+            g3d::ZT_FMT_ZF32_X24S8,
+            0,
+            (256 * 8 * 128) >> 2,
+            0,
+        );
+        g3d::set_depth_stencil_state(
+            &mut pb,
+            true,
+            true,
+            1, // Less -> 0x201
+            true,
+            true,
+            0x5A,
+            0xA5,
+            g3d::StencilFaceState {
+                compare_func: 2,  // Equal -> 0x202
+                fail_op: 0,       // Keep -> 1
+                depth_fail_op: 2, // Replace -> 3
+                depth_pass_op: 3, // IncrementClamp -> 4
+                read_mask: 0x0F,
+                write_mask: 0xFF,
+            },
+            g3d::StencilFaceState {
+                compare_func: 5,  // NotEqual -> 0x205
+                fail_op: 1,       // Zero -> 2
+                depth_fail_op: 5, // Invert -> 6
+                depth_pass_op: 6, // IncrementWrap -> 7
+                read_mask: 0x3C,
+                write_mask: 0xF0,
+            },
+        );
+        g3d::set_depth_clip_mode(&mut pb, true);
+        g3d::set_depth_bias(&mut pb, 1.0, 2.0, 0.5);
+        g3d::clear_zt_target(&mut pb, 256, 128, true, 1.0, true, 0x33);
+
+        let w = pb.words();
+        assert!(w.windows(6).any(|s| s[0] == mthd_hdr_inc(SUBCH_3D, g3d::SET_ZT_A, 5)
+            && s[1] == 0
+            && s[2] == 0x5000_0000
+            && s[3] == g3d::ZT_FMT_ZF32_X24S8
+            && s[4] == 0
+            && s[5] == ((256 * 8 * 128) >> 2)));
+        assert!(w.windows(2).any(|s| s[0] == mthd_hdr_inc(SUBCH_3D, g3d::SET_ZT_SELECT, 1) && s[1] == 1));
+        assert!(w.windows(4).any(|s| s[0] == mthd_hdr_inc(SUBCH_3D, g3d::SET_ZT_SIZE_A, 3)
+            && s[1] == 256 && s[2] == 128 && s[3] == 1));
+        assert!(w.windows(2).any(|s| s[0] == mthd_hdr_inc(SUBCH_3D, g3d::SET_DEPTH_TEST, 1) && s[1] == 1));
+        assert!(w.windows(2).any(|s| s[0] == mthd_hdr_inc(SUBCH_3D, g3d::SET_DEPTH_WRITE, 1) && s[1] == 1));
+        assert!(w.windows(2).any(|s| s[0] == mthd_hdr_inc(SUBCH_3D, g3d::SET_DEPTH_FUNC, 1) && s[1] == 0x201));
+        assert!(w.windows(2).any(|s| s[0] == mthd_hdr_inc(SUBCH_3D, g3d::SET_STENCIL_TEST, 1) && s[1] == 1));
+        assert!(w.windows(2).any(|s| s[0] == mthd_hdr_inc(SUBCH_3D, g3d::SET_TWO_SIDED_STENCIL_TEST, 1) && s[1] == 1));
+        assert!(w.windows(8).any(|s| s[0] == mthd_hdr_inc(SUBCH_3D, g3d::SET_STENCIL_OP_FAIL, 7)
+            && s[1] == 1 && s[2] == 3 && s[3] == 4 && s[4] == 0x202
+            && s[5] == 0x5A && s[6] == 0x0F && s[7] == 0xFF));
+        assert!(w.windows(5).any(|s| s[0] == mthd_hdr_inc(SUBCH_3D, g3d::SET_BACK_STENCIL_OP_FAIL, 4)
+            && s[1] == 2 && s[2] == 6 && s[3] == 7 && s[4] == 0x205));
+        assert!(w.windows(4).any(|s| s[0] == mthd_hdr_inc(SUBCH_3D, g3d::SET_BACK_STENCIL_FUNC_REF, 3)
+            && s[1] == 0xA5 && s[2] == 0xF0 && s[3] == 0x3C));
+        assert!(w.windows(2).any(|s| s[0] == mthd_hdr_inc(SUBCH_3D, g3d::SET_VIEWPORT_CLIP_CONTROL, 1)
+            && s[1] == ((1 << 16) | (1 << 3) | (1 << 4) | (2 << 11))));
+        assert!(w.windows(2).any(|s| s[0] == mthd_hdr_inc(SUBCH_3D, g3d::SET_Z_CLEAR_VALUE, 1)
+            && s[1] == 1.0f32.to_bits()));
+        assert!(w.windows(2).any(|s| s[0] == mthd_hdr_inc(SUBCH_3D, g3d::SET_STENCIL_CLEAR_VALUE, 1)
+            && s[1] == 0x33));
+        assert!(w.windows(2).any(|s| s[0] == mthd_hdr_inc(SUBCH_3D, g3d::CLEAR_SURFACE, 1)
+            && s[1] == (g3d::CLEAR_SURFACE_Z | g3d::CLEAR_SURFACE_STENCIL)));
+
+        let mut pb_ce = PushBuf::new();
+        pb_ce.set_object(SUBCH_COPY, AMPERE_DMA_COPY_B);
+        ce::copy_2d_layout(
+            &mut pb_ce,
+            0x1000_0000,
+            1024,
+            false,
+            128,
+            0x2000_0000,
+            1024,
+            true,
+            128,
+            1024,
+            128,
+            0,
+            true,
+        );
+        let cw = pb_ce.words();
+        assert!(cw.windows(6).any(|s| s[0] == mthd_hdr_inc(SUBCH_COPY, ce::SET_DST_BLOCK_SIZE, 5)
+            && s[1] == (ce::GOB_HEIGHT_FERMI_8 << 12)
+            && s[2] == 1024 && s[3] == 128 && s[4] == 1 && s[5] == 0));
+        assert!(cw.windows(2).any(|s| s[0] == mthd_hdr_inc(SUBCH_COPY, ce::LAUNCH_DMA, 1)
+            && s[1] == (ce::XFER_NON_PIPELINED | ce::SRC_PITCH | ce::MULTI_LINE_ENABLE | ce::FLUSH_ENABLE)));
     }
 }

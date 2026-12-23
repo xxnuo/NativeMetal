@@ -251,6 +251,46 @@ typedef struct NnvColorTargetDesc {
     uint32_t blend_dst_a;
 } NnvColorTargetDesc;
 
+typedef struct NnvStencilFaceDesc {
+    uint32_t compare_func;
+    uint32_t fail_op;
+    uint32_t depth_fail_op;
+    uint32_t depth_pass_op;
+    uint32_t read_mask;
+    uint32_t write_mask;
+} NnvStencilFaceDesc;
+
+typedef struct NnvDepthStencilDesc {
+    uint32_t depth_test_enable;
+    uint32_t depth_write_enable;
+    uint32_t depth_compare_func;
+    uint32_t stencil_test_enable;
+    uint32_t two_sided_stencil;
+    uint32_t stencil_ref_front;
+    uint32_t stencil_ref_back;
+    uint32_t depth_clip_mode;
+    float depth_bias;
+    float depth_bias_slope_scale;
+    float depth_bias_clamp;
+    uint32_t reserved;
+    NnvStencilFaceDesc front_stencil;
+    NnvStencilFaceDesc back_stencil;
+} NnvDepthStencilDesc;
+
+typedef struct NnvZtTargetDesc {
+    uint64_t va;
+    uint32_t width_el;
+    uint32_t height;
+    uint32_t hw_zt_fmt;
+    uint32_t gob_h_log2;
+    uint32_t array_pitch_dwords;
+    uint32_t layer_index;
+    int32_t do_clear_depth;
+    int32_t do_clear_stencil;
+    float clear_depth;
+    uint32_t clear_stencil;
+} NnvZtTargetDesc;
+
 typedef struct NnvDraw3dParams {
     uint32_t class_3d;
     uint32_t hw_fmt;
@@ -318,6 +358,8 @@ typedef struct NnvDraw3dParams {
     uint64_t tsc_pool_va;
     uint32_t tic_max_index;
     uint32_t tsc_max_index;
+    NnvDepthStencilDesc ds;
+    NnvZtTargetDesc zt;
 } NnvDraw3dParams;
 
 int32_t nnv_ffi_encode_3d_draw_ex_and_sem64(
@@ -349,6 +391,24 @@ int32_t nnv_ffi_encode_ce_copy_2d_and_sem64(
     uint32_t dst_pitch,
     uint32_t row_bytes,
     uint32_t rows,
+    uint64_t sem_va,
+    uint64_t sem_value,
+    uint32_t *out_word_count);
+int32_t nnv_ffi_encode_ce_copy_bl_pitch_and_sem64(
+    uint32_t *out_words,
+    size_t max_words,
+    uint32_t class_copy,
+    uint64_t src_va,
+    uint32_t src_pitch,
+    int32_t src_is_bl,
+    uint32_t src_height,
+    uint64_t dst_va,
+    uint32_t dst_pitch,
+    int32_t dst_is_bl,
+    uint32_t dst_height,
+    uint32_t row_bytes,
+    uint32_t rows,
+    uint32_t gob_h_log2,
     uint64_t sem_va,
     uint64_t sem_value,
     uint32_t *out_word_count);
@@ -500,6 +560,13 @@ int32_t nnv_ffi_present_rgba16f(
     uint32_t height,
     uint32_t stride_bytes,
     NnvGopTransfer *out_xfer);
+
+typedef struct NnvGopCePresenter NnvGopCePresenter;
+NnvGopCePresenter *nnv_ffi_try_start_gop_ce_presenter(
+    uint32_t accel_connect,
+    uint32_t gop_connect,
+    uint32_t fence_slot);
+void nnv_ffi_stop_gop_ce_presenter(NnvGopCePresenter *presenter);
 
 #ifdef __cplusplus
 }

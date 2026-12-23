@@ -6,6 +6,12 @@
 use core::slice;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 #[cfg(any(target_os = "macos", target_os = "ios"))]
+use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+use std::sync::Arc;
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+use std::thread::{Builder, JoinHandle};
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 use std::time::Duration;
 
 use backend_xnu_nvidia::abi::{
@@ -815,6 +821,52 @@ pub struct NnvColorTargetDesc {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct NnvStencilFaceDesc {
+    pub compare_func: u32,
+    pub fail_op: u32,
+    pub depth_fail_op: u32,
+    pub depth_pass_op: u32,
+    pub read_mask: u32,
+    pub write_mask: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct NnvDepthStencilDesc {
+    pub depth_test_enable: u32,
+    pub depth_write_enable: u32,
+    pub depth_compare_func: u32,
+    pub stencil_test_enable: u32,
+    pub two_sided_stencil: u32,
+    pub stencil_ref_front: u32,
+    pub stencil_ref_back: u32,
+    pub depth_clip_mode: u32,
+    pub depth_bias: f32,
+    pub depth_bias_slope_scale: f32,
+    pub depth_bias_clamp: f32,
+    pub reserved: u32,
+    pub front_stencil: NnvStencilFaceDesc,
+    pub back_stencil: NnvStencilFaceDesc,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct NnvZtTargetDesc {
+    pub va: u64,
+    pub width_el: u32,
+    pub height: u32,
+    pub hw_zt_fmt: u32,
+    pub gob_h_log2: u32,
+    pub array_pitch_dwords: u32,
+    pub layer_index: u32,
+    pub do_clear_depth: i32,
+    pub do_clear_stencil: i32,
+    pub clear_depth: f32,
+    pub clear_stencil: u32,
+}
+
+#[repr(C)]
 #[derive(Clone, Copy)]
 pub struct NnvDraw3dParams {
     pub class_3d: u32,
@@ -883,6 +935,8 @@ pub struct NnvDraw3dParams {
     pub tsc_pool_va: u64,
     pub tic_max_index: u32,
     pub tsc_max_index: u32,
+    pub ds: NnvDepthStencilDesc,
+    pub zt: NnvZtTargetDesc,
 }
 
 #[unsafe(no_mangle)]
@@ -955,7 +1009,7 @@ pub extern "C" fn nnv_ffi_encode_3d_draw_ex_and_sem64(
             }
         }
         g3d::set_ct_select_identity(&mut pb, rt_cnt as u32);
-    } else {
+    } else if p.rt_va != 0 {
         g3d::set_color_target_pitch_wh(&mut pb, 0, p.rt_va, p.pitch_bytes, p.width, p.height, p.hw_fmt);
         g3d::set_color_write_mask(&mut pb, 0, if p.color_write_mask == 0 { 0xF } else { p.color_write_mask });
         if p.blend_enable != 0 {
@@ -973,11 +1027,86 @@ pub extern "C" fn nnv_ffi_encode_3d_draw_ex_and_sem64(
         if p.do_clear != 0 {
             g3d::clear_color_target_rect(&mut pb, p.width, p.height, p.clear_rgba);
         }
+    } else {
+        // Depth/stencil-only pass (no color attachment).
+        g3d::set_color_target_slot(&mut pb, 0, 0, 0, 0, 0);
+        pb.mthd1(SUBCH_3D, g3d::SET_CT_SELECT, 0);
+        pb.mthd1(SUBCH_3D, g3d::SET_SURFACE_CLIP_HORIZONTAL, p.width << 16);
+        pb.mthd1(SUBCH_3D, g3d::SET_SURFACE_CLIP_VERTICAL, p.height << 16);
+    }
+    let has_zt = p.zt.va != 0 && p.zt.hw_zt_fmt != 0 && (p.zt.va & 511) == 0;
+    if has_zt {
+        g3d::set_zt_target_blocklinear(
+            &mut pb,
+            p.zt.va,
+            if p.zt.width_el > 0 { p.zt.width_el } else { p.width },
+            if p.zt.height > 0 { p.zt.height } else { p.height },
+            p.zt.hw_zt_fmt,
+            p.zt.gob_h_log2,
+            p.zt.array_pitch_dwords,
+            p.zt.layer_index,
+        );
+        if p.zt.do_clear_depth != 0 || p.zt.do_clear_stencil != 0 {
+            let zw = p.width;
+            let zh = if p.zt.height > 0 { p.zt.height } else { p.height };
+            g3d::clear_zt_target(
+                &mut pb,
+                zw,
+                zh,
+                p.zt.do_clear_depth != 0,
+                p.zt.clear_depth,
+                p.zt.do_clear_stencil != 0,
+                p.zt.clear_stencil,
+            );
+        }
+        if p.ds.depth_test_enable != 0
+            || p.ds.depth_write_enable != 0
+            || p.ds.stencil_test_enable != 0
+            || p.ds.two_sided_stencil != 0
+        {
+            let f = g3d::StencilFaceState {
+                compare_func: p.ds.front_stencil.compare_func,
+                fail_op: p.ds.front_stencil.fail_op,
+                depth_fail_op: p.ds.front_stencil.depth_fail_op,
+                depth_pass_op: p.ds.front_stencil.depth_pass_op,
+                read_mask: p.ds.front_stencil.read_mask,
+                write_mask: p.ds.front_stencil.write_mask,
+            };
+            let b = g3d::StencilFaceState {
+                compare_func: p.ds.back_stencil.compare_func,
+                fail_op: p.ds.back_stencil.fail_op,
+                depth_fail_op: p.ds.back_stencil.depth_fail_op,
+                depth_pass_op: p.ds.back_stencil.depth_pass_op,
+                read_mask: p.ds.back_stencil.read_mask,
+                write_mask: p.ds.back_stencil.write_mask,
+            };
+            g3d::set_depth_stencil_state(
+                &mut pb,
+                p.ds.depth_test_enable != 0,
+                p.ds.depth_write_enable != 0,
+                p.ds.depth_compare_func,
+                p.ds.stencil_test_enable != 0,
+                p.ds.two_sided_stencil != 0,
+                p.ds.stencil_ref_front,
+                p.ds.stencil_ref_back,
+                f,
+                b,
+            );
+        } else {
+            pb.mthd1(SUBCH_3D, g3d::SET_DEPTH_WRITE, 0);
+            pb.mthd1(SUBCH_3D, g3d::SET_TWO_SIDED_STENCIL_TEST, 0);
+        }
     }
     let vw = if p.vp_w > 0.0 { p.vp_w } else { p.width as f32 };
     let vh = if p.vp_h > 0.0 { p.vp_h } else { p.height as f32 };
     let zf = if p.vp_zfar > p.vp_znear { p.vp_zfar } else { 1.0 };
     g3d::set_viewport(&mut pb, p.vp_x, p.vp_y, vw, vh, p.vp_znear, zf);
+    if p.ds.depth_clip_mode != 0 {
+        g3d::set_depth_clip_mode(&mut pb, true);
+    }
+    if p.ds.depth_bias != 0.0 || p.ds.depth_bias_slope_scale != 0.0 || p.ds.depth_bias_clamp != 0.0 {
+        g3d::set_depth_bias(&mut pb, p.ds.depth_bias, p.ds.depth_bias_slope_scale, p.ds.depth_bias_clamp);
+    }
     let sw = if p.sc_w > 0 { p.sc_w } else { p.width };
     let sh = if p.sc_h > 0 { p.sc_h } else { p.height };
     g3d::set_scissor(&mut pb, p.sc_x, p.sc_y, sw, sh);
@@ -1101,6 +1230,52 @@ pub extern "C" fn nnv_ffi_encode_ce_copy_2d_and_sem64(
     let mut pb = PushBuf::new();
     pb.set_object(SUBCH_COPY, class_copy);
     ce::copy_2d(&mut pb, src_va, src_pitch, dst_va, dst_pitch, row_bytes, rows, true);
+    if sem_va != 0 {
+        ce::semaphore_release_64(&mut pb, sem_va, sem_value);
+    }
+    write_pb(&pb, out_words, max_words, out_word_count)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nnv_ffi_encode_ce_copy_bl_pitch_and_sem64(
+    out_words: *mut u32,
+    max_words: usize,
+    class_copy: u32,
+    src_va: u64,
+    src_pitch: u32,
+    src_is_bl: i32,
+    src_height: u32,
+    dst_va: u64,
+    dst_pitch: u32,
+    dst_is_bl: i32,
+    dst_height: u32,
+    row_bytes: u32,
+    rows: u32,
+    gob_h_log2: u32,
+    sem_va: u64,
+    sem_value: u64,
+    out_word_count: *mut u32,
+) -> i32 {
+    if out_words.is_null() || row_bytes == 0 || rows == 0 || (sem_va != 0 && (sem_va & 7) != 0) {
+        return NNV_ERR_INVALID_ARG;
+    }
+    let mut pb = PushBuf::new();
+    pb.set_object(SUBCH_COPY, class_copy);
+    ce::copy_2d_layout(
+        &mut pb,
+        src_va,
+        src_pitch,
+        src_is_bl != 0,
+        src_height,
+        dst_va,
+        dst_pitch,
+        dst_is_bl != 0,
+        dst_height,
+        row_bytes,
+        rows,
+        gob_h_log2,
+        true,
+    );
     if sem_va != 0 {
         ce::semaphore_release_64(&mut pb, sem_va, sem_value);
     }
@@ -1518,5 +1693,84 @@ pub extern "C" fn nnv_ffi_present_rgba16f(
     {
         let _ = (dev, rgba16f_ptr, rgba16f_len, src_addr, width, height, stride_bytes, out_xfer);
         NNV_ERR_UNSUPPORTED
+    }
+}
+
+pub struct NnvGopCePresenter {
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    stop: Arc<AtomicBool>,
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    thread: Option<JoinHandle<()>>,
+}
+
+/// Start a dedicated background CE (`0xC7B5`) GOP hand-off thread when `fb-gpu=1` is active.
+/// Takes ownership of `accel_connect` and `gop_connect` (closed on failure or stop).
+/// Returns null immediately when `fb-gpu=0` (`gop_handoff_mode` returns `NotReady`).
+#[unsafe(no_mangle)]
+pub extern "C" fn nnv_ffi_try_start_gop_ce_presenter(
+    accel_connect: u32,
+    gop_connect: u32,
+    fence_slot: u32,
+) -> *mut NnvGopCePresenter {
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    {
+        catch_unwind(AssertUnwindSafe(|| {
+            if accel_connect == 0 && gop_connect == 0 {
+                return core::ptr::null_mut();
+            }
+            let transport = IoKitNvidiaTransport::new(accel_connect, gop_connect);
+            let mut dev = match NvidiaXnuDevice::open(transport) {
+                Ok(d) => d,
+                Err(_) => return core::ptr::null_mut(),
+            };
+            let mut session = match dev.begin_gop_ce_session(fence_slot) {
+                Ok(s) => s,
+                Err(_) => return core::ptr::null_mut(),
+            };
+            let stop = Arc::new(AtomicBool::new(false));
+            let thread_stop = Arc::clone(&stop);
+            let handle = match Builder::new()
+                .name("nnv-gop-ce".to_string())
+                .spawn(move || {
+                    let _ = dev.run_gop_ce_present_loop(
+                        &mut session,
+                        100,
+                        Duration::from_millis(500),
+                        &thread_stop,
+                        None,
+                    );
+                    dev.end_gop_ce_session(session);
+                }) {
+                Ok(h) => h,
+                Err(_) => return core::ptr::null_mut(), // closure drop closes presentConn; clientClose reclaims BOs/channel
+            };
+            Box::into_raw(Box::new(NnvGopCePresenter {
+                stop,
+                thread: Some(handle),
+            }))
+        }))
+        .unwrap_or(core::ptr::null_mut())
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+    {
+        let _ = (accel_connect, gop_connect, fence_slot);
+        core::ptr::null_mut()
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nnv_ffi_stop_gop_ce_presenter(presenter: *mut NnvGopCePresenter) {
+    if !presenter.is_null() {
+        let _ = catch_unwind(AssertUnwindSafe(|| unsafe {
+            let mut p = Box::from_raw(presenter);
+            #[cfg(any(target_os = "macos", target_os = "ios"))]
+            {
+                p.stop.store(true, Ordering::Release);
+                if let Some(h) = p.thread.take() {
+                    let _ = h.join();
+                }
+            }
+            let _ = &mut p;
+        }));
     }
 }

@@ -151,9 +151,63 @@ static inline uint32_t nnv_bytes_per_pixel(MTLPixelFormat fmt) {
         case MTLPixelFormatBC7_RGBAUnorm:
         case MTLPixelFormatBC7_RGBAUnorm_sRGB:
             return 16U;
+        case MTLPixelFormatDepth16Unorm:
+            return 2U;
+        case MTLPixelFormatStencil8:
+            return 1U;
+        case MTLPixelFormatDepth32Float:
+        case MTLPixelFormatDepth24Unorm_Stencil8:
+        case MTLPixelFormatX24_Stencil8:
+            return 4U;
+        case MTLPixelFormatDepth32Float_Stencil8:
+        case MTLPixelFormatX32_Stencil8:
+            return 8U;
         default:
             return 4U;
     }
+}
+
+static inline uint32_t nnv_hw_zt_fmt(MTLPixelFormat fmt) {
+    // Verified against Mesa clc797.h NVC797_SET_ZT_FORMAT_V_*.
+    switch (fmt) {
+        case MTLPixelFormatDepth16Unorm:          return 0x13U; // Z16
+        case MTLPixelFormatDepth32Float:          return 0x0AU; // ZF32
+        case MTLPixelFormatStencil8:              return 0x17U; // S8
+        case MTLPixelFormatDepth24Unorm_Stencil8:
+        case MTLPixelFormatX24_Stencil8:          return 0x16U; // S8Z24
+        case MTLPixelFormatDepth32Float_Stencil8:
+        case MTLPixelFormatX32_Stencil8:          return 0x19U; // ZF32_X24S8
+        default:                                  return 0U;
+    }
+}
+
+static inline uint8_t nnv_zt_pte_kind(MTLPixelFormat fmt) {
+    // Verified against Mesa tu102/dev_mmu.h NV_MMU_PTE_KIND_*.
+    switch (fmt) {
+        case MTLPixelFormatDepth16Unorm:          return 0x01U; // Z16
+        case MTLPixelFormatStencil8:              return 0x02U; // S8
+        case MTLPixelFormatDepth24Unorm_Stencil8:
+        case MTLPixelFormatX24_Stencil8:          return 0x03U; // S8Z24
+        case MTLPixelFormatDepth32Float_Stencil8:
+        case MTLPixelFormatX32_Stencil8:          return 0x04U; // ZF32_X24S8
+        case MTLPixelFormatDepth32Float:          return 0x7BU; // ZF32
+        default:                                  return 0U;
+    }
+}
+
+static inline bool nnv_is_depth_format(MTLPixelFormat fmt) {
+    return fmt == MTLPixelFormatDepth16Unorm ||
+           fmt == MTLPixelFormatDepth32Float ||
+           fmt == MTLPixelFormatDepth24Unorm_Stencil8 ||
+           fmt == MTLPixelFormatDepth32Float_Stencil8;
+}
+
+static inline bool nnv_is_stencil_format(MTLPixelFormat fmt) {
+    return fmt == MTLPixelFormatStencil8 ||
+           fmt == MTLPixelFormatDepth24Unorm_Stencil8 ||
+           fmt == MTLPixelFormatDepth32Float_Stencil8 ||
+           fmt == MTLPixelFormatX32_Stencil8 ||
+           fmt == MTLPixelFormatX24_Stencil8;
 }
 
 static inline bool nnv_is_bc_format(MTLPixelFormat fmt) {
@@ -815,6 +869,16 @@ static bool nnv_debug_enabled(void) {
     return sEnabled;
 }
 
+static bool nnv_hw_zt_enabled(void) {
+    static bool sEnabled = false;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        const char *env = getenv("NATIVE_NV_HW_ZT");
+        sEnabled = (env && env[0] == '1');
+    });
+    return sEnabled;
+}
+
 static bool nnv_is_important_klog(const char *msg) {
     if (!msg) return false;
     return strstr(msg, "CRASH") || strstr(msg, "NSException") ||
@@ -822,7 +886,8 @@ static bool nnv_is_important_klog(const char *msg) {
            strstr(msg, "fallback") || strstr(msg, "UNRECOGNIZED") ||
            strstr(msg, "SPI-STUB") || strstr(msg, "state ready") ||
            strstr(msg, "NNVMetalDevice init OK") ||
-           strstr(msg, "import IOSurface");
+           strstr(msg, "import IOSurface") ||
+           strstr(msg, "ZT bind");
 }
 
 static void nnv_klog(const char *fmt, ...) {
@@ -1311,6 +1376,7 @@ static char kNNVDeviceStateKey;
     unsigned _accelPort;
     uint64_t _registryID;
     NnvDeviceHandle *_hw;
+    NnvGopCePresenter *_gopCePresenter;
     NmNakCompiler *_compiler;
     NnvCaps _caps;
     char _cacheDir[512];
@@ -1435,6 +1501,16 @@ static bool nnv_is_small_helper_proc(void) {
     if (_hw) {
         gActiveKlogHw.store(_hw, std::memory_order_release);
         nnv_install_crash_loggers();
+        if (isWs && port != IO_OBJECT_NULL) {
+            io_connect_t presentConn = IO_OBJECT_NULL;
+            if (IOServiceOpen(port, mach_task_self(), kNnvOpenTypeMetal, &presentConn) == KERN_SUCCESS &&
+                presentConn != IO_OBJECT_NULL) {
+                _gopCePresenter = nnv_ffi_try_start_gop_ce_presenter(presentConn, 0, 59U);
+                if (_gopCePresenter) {
+                    nnv_klog("fb-gpu CE presenter active (slot=59)");
+                }
+            }
+        }
     }
 
     static constexpr unsigned long kNnvMemPressureSystem =
@@ -1618,6 +1694,10 @@ static bool nnv_is_small_helper_proc(void) {
     if (_memPressureSource) {
         dispatch_source_cancel(_memPressureSource);
         _memPressureSource = nil;
+    }
+    if (_gopCePresenter) {
+        nnv_ffi_stop_gop_ce_presenter(_gopCePresenter);
+        _gopCePresenter = nullptr;
     }
     if (_hw) {
         NnvDeviceHandle *expected = _hw;
@@ -2229,6 +2309,11 @@ static inline NNVDeviceState *nnv_state(id dev) {
     uint64_t _blSliceStride;
     NnvBoAlloc _fbSnapBo;
     uint32_t _fbSnapPitch;
+    NnvBoAlloc _ztShadowBo;
+    uint32_t _ztShadowPitch;
+    uint32_t _ztShadowHeight;
+    uint64_t _ztShadowSliceStride;
+    uint8_t _ztShadowPteKind;
     uint32_t _primaryTicSlot;
     uint64_t _writeGen;
     uint64_t _shadowSyncedGen;
@@ -2249,6 +2334,7 @@ static inline NNVDeviceState *nnv_state(id dev) {
 - (uint32_t)effectiveLayerCount;
 - (bool)needsRenderTargetShadow;
 - (bool)ensureRenderTargetShadow;
+- (bool)ensureZtShadowForWidth:(uint32_t)w height:(uint32_t)h format:(MTLPixelFormat)fmt;
 - (bool)ensureFbSnapForWidth:(uint32_t)w height:(uint32_t)h;
 - (uint32_t)ensureHardwareTicSlot;
 - (void)refreshTicIfAllocated;
@@ -2595,8 +2681,9 @@ static inline uint32_t nnv_swizzle_for_desc(MTLTextureDescriptor *desc) {
         [_state freePrimaryTicSlot:_primaryTicSlot];
         _primaryTicSlot = 0U;
     }
-    if (_state && (_fbSnapBo.handle != 0 || _blShadowBo.handle != 0 || _pitchShadowBo.handle != 0 || (_hasRtShadow && _rtShadowBo.handle != 0))) {
+    if (_state && (_ztShadowBo.handle != 0 || _fbSnapBo.handle != 0 || _blShadowBo.handle != 0 || _pitchShadowBo.handle != 0 || (_hasRtShadow && _rtShadowBo.handle != 0))) {
         os_unfair_lock_lock(&_state->_lock);
+        if (_ztShadowBo.handle != 0) [_state releaseBo:&_ztShadowBo];
         if (_fbSnapBo.handle != 0) [_state releaseBo:&_fbSnapBo];
         if (_blShadowBo.handle != 0) [_state releaseBo:&_blShadowBo];
         if (_pitchShadowBo.handle != 0) [_state releaseBo:&_pitchShadowBo];
@@ -2930,6 +3017,35 @@ static inline uint32_t nnv_swizzle_for_desc(MTLTextureDescriptor *desc) {
         _rtShadowPitch = pitch;
         _hasRtShadow = true;
     }
+    return ok;
+}
+- (bool)ensureZtShadowForWidth:(uint32_t)w height:(uint32_t)h format:(MTLPixelFormat)fmt {
+    if (!_state || w == 0U || h == 0U) return false;
+    const uint8_t kind = nnv_zt_pte_kind(fmt);
+    if (kind == 0U) return false;
+    const uint32_t bpp = nnv_bytes_per_pixel(fmt);
+    // Turing+/Ampere ZT requires blocklinear GOB layout (64B x 8 rows = 512B per GOB).
+    const uint32_t pitch = static_cast<uint32_t>(nnv_align_up(static_cast<uint64_t>(w) * bpp, 64ULL));
+    const uint32_t alignedH = static_cast<uint32_t>(nnv_align_up(h, 8ULL));
+    const uint64_t sliceBytes = static_cast<uint64_t>(pitch) * alignedH;
+    if (sliceBytes == 0ULL) return false;
+    if (_ztShadowBo.handle != 0 && _ztShadowBo.bytes >= sliceBytes &&
+        _ztShadowPitch == pitch && _ztShadowHeight == h && _ztShadowPteKind == kind) {
+        return true;
+    }
+    os_unfair_lock_lock(&_state->_lock);
+    NnvBoAlloc nb = {};
+    const uint32_t ztFlags = kNnvMemCoherent | NNV_MEM_FLAG_PTE_KIND(kind);
+    bool ok = [_state allocAndMapBo:sliceBytes flags:ztFlags needCpu:false out:&nb];
+    if (ok) {
+        if (_ztShadowBo.handle != 0) [_state releaseBo:&_ztShadowBo];
+        _ztShadowBo = nb;
+        _ztShadowPitch = pitch;
+        _ztShadowHeight = h;
+        _ztShadowSliceStride = sliceBytes;
+        _ztShadowPteKind = kind;
+    }
+    os_unfair_lock_unlock(&_state->_lock);
     return ok;
 }
 - (id<MTLDevice>)device { return _device; }
@@ -4962,10 +5078,29 @@ static bool nnv_compile_function_stage(NNVDeviceState *state,
 - (uint64_t)uniqueIdentifier { return static_cast<uint64_t>(_tscIndex); }
 @end
 
+struct NnvStencilFaceState {
+    MTLCompareFunction compareFunction;
+    MTLStencilOperation failureOperation;
+    MTLStencilOperation depthFailureOperation;
+    MTLStencilOperation depthStencilPassOperation;
+    uint32_t readMask;
+    uint32_t writeMask;
+};
+
 @interface NNVDepthStencilState : NNVObject {
 @public
     __weak id _device;
+    MTLCompareFunction _depthCompareFunction;
+    BOOL _depthWriteEnabled;
+    NnvStencilFaceState _frontFaceStencil;
+    NnvStencilFaceState _backFaceStencil;
+    bool _hasFrontStencil;
+    bool _hasBackStencil;
 }
+- (MTLCompareFunction)depthCompareFunction;
+- (BOOL)isDepthWriteEnabled;
+- (NnvStencilFaceState)frontFaceStencilState;
+- (NnvStencilFaceState)backFaceStencilState;
 @end
 @implementation NNVDepthStencilState
 + (const char *)nnvRefClass { return "_MTLDepthStencilState"; }
@@ -4973,6 +5108,10 @@ static bool nnv_compile_function_stage(NNVDeviceState *state,
 - (id<MTLDevice>)device { return _device; }
 - (MTLResourceID)gpuResourceID { MTLResourceID r = { _globalTraceObjectID }; return r; }
 - (uint64_t)uniqueIdentifier { return _globalTraceObjectID; }
+- (MTLCompareFunction)depthCompareFunction { return _depthCompareFunction; }
+- (BOOL)isDepthWriteEnabled { return _depthWriteEnabled; }
+- (NnvStencilFaceState)frontFaceStencilState { return _frontFaceStencil; }
+- (NnvStencilFaceState)backFaceStencilState { return _backFaceStencil; }
 @end
 
 @interface NNVFence : NNVObject {
@@ -5331,6 +5470,28 @@ static bool nnv_compile_function_stage(NNVDeviceState *state,
     float _blendConst[4];
     uint32_t _cullMode;
     bool _frontFaceCcw;
+    NNVTexture *_depthTarget;
+    NSUInteger _depthLevel;
+    NSUInteger _depthSlice;
+    MTLStoreAction _depthStoreAction;
+    bool _doClearDepth;
+    float _clearDepth;
+    NNVTexture *_stencilTarget;
+    NSUInteger _stencilLevel;
+    NSUInteger _stencilSlice;
+    MTLStoreAction _stencilStoreAction;
+    bool _doClearStencil;
+    uint32_t _clearStencil;
+    bool _ztClearEmitted;
+    bool _usingZtShadow;
+    bool _ztShadowLoaded;
+    NNVDepthStencilState *_depthStencilState;
+    uint32_t _stencilRefFront;
+    uint32_t _stencilRefBack;
+    bool _depthClipClamp;
+    float _depthBias;
+    float _depthBiasSlopeScale;
+    float _depthBiasClamp;
     NNVRenderPipelineState *_pipeline;
     NNVBuffer *_vsBuffers[32];
     NSUInteger _vsOffsets[32];
@@ -5452,6 +5613,34 @@ static inline void nnv_write_cb0_uav_slot(uint32_t *cb0, uint32_t slot, NNVTextu
             if (_passWidth == 0U || _passHeight == 0U) {
                 _passWidth = static_cast<uint32_t>(std::max<NSUInteger>(1, tex->_width >> ca.level));
                 _passHeight = static_cast<uint32_t>(std::max<NSUInteger>(1, tex->_height >> ca.level));
+            }
+        }
+        MTLRenderPassDepthAttachmentDescriptor *da = desc.depthAttachment;
+        if (da && [da.texture isKindOfClass:[NNVTexture class]]) {
+            NNVTexture *dtex = (NNVTexture *)da.texture;
+            _depthTarget = dtex;
+            _depthLevel = da.level;
+            _depthSlice = da.slice;
+            _depthStoreAction = da.storeAction;
+            _doClearDepth = (da.loadAction == MTLLoadActionClear);
+            _clearDepth = static_cast<float>(da.clearDepth);
+            if (_passWidth == 0U || _passHeight == 0U) {
+                _passWidth = static_cast<uint32_t>(std::max<NSUInteger>(1, dtex->_width >> da.level));
+                _passHeight = static_cast<uint32_t>(std::max<NSUInteger>(1, dtex->_height >> da.level));
+            }
+        }
+        MTLRenderPassStencilAttachmentDescriptor *sa = desc.stencilAttachment;
+        if (sa && [sa.texture isKindOfClass:[NNVTexture class]]) {
+            NNVTexture *stex = (NNVTexture *)sa.texture;
+            _stencilTarget = stex;
+            _stencilLevel = sa.level;
+            _stencilSlice = sa.slice;
+            _stencilStoreAction = sa.storeAction;
+            _doClearStencil = (sa.loadAction == MTLLoadActionClear);
+            _clearStencil = sa.clearStencil & 0xFFU;
+            if (_passWidth == 0U || _passHeight == 0U) {
+                _passWidth = static_cast<uint32_t>(std::max<NSUInteger>(1, stex->_width >> sa.level));
+                _passHeight = static_cast<uint32_t>(std::max<NSUInteger>(1, stex->_height >> sa.level));
             }
         }
     }
@@ -5750,6 +5939,120 @@ static inline void nnv_write_cb0_uav_slot(uint32_t *cb0, uint32_t slot, NNVTextu
         }
     }
 }
+- (void)emitCeCopyPitchBlSrc:(uint64_t)srcVa
+                    srcPitch:(uint32_t)srcPitch
+                     srcIsBl:(bool)srcIsBl
+                   srcHeight:(uint32_t)srcHeight
+                         dst:(uint64_t)dstVa
+                    dstPitch:(uint32_t)dstPitch
+                     dstIsBl:(bool)dstIsBl
+                   dstHeight:(uint32_t)dstHeight
+                    rowBytes:(uint32_t)rowBytes
+                        rows:(uint32_t)rows {
+    if (!_state || !_state->_hasCeCh || !_cmdBuf || srcVa == 0 || dstVa == 0 || rowBytes == 0 || rows == 0) {
+        return;
+    }
+    uint32_t clsCe = _state->_caps.class_copy ? _state->_caps.class_copy : kNnvClassCopy;
+    os_unfair_lock_lock(&_state->_lock);
+    uint64_t semVal = 0, semVa = 0;
+    [_state allocFenceForGrLocked:false outVal:&semVal outVa:&semVa];
+    os_unfair_lock_unlock(&_state->_lock);
+    uint32_t words[96];
+    uint32_t wordCount = 0;
+    if (nnv_ffi_encode_ce_copy_bl_pitch_and_sem64(
+            words, 96, clsCe,
+            srcVa, srcPitch, srcIsBl ? 1 : 0, srcHeight,
+            dstVa, dstPitch, dstIsBl ? 1 : 0, dstHeight,
+            rowBytes, rows, 0U, semVa, semVal, &wordCount) == 0 && wordCount > 0) {
+        [_cmdBuf submitWords:words count:wordCount useGr:false semVal:semVal];
+    }
+}
+- (void)fillZtAndDsParams:(NnvDraw3dParams *)p
+                    ztTex:(NNVTexture *)zt
+                  ztLevel:(NSUInteger)ztLvl
+                  ztSlice:(NSUInteger)ztSlc
+                      ztW:(uint32_t)zw
+                      ztH:(uint32_t)zh
+                   origVa:(uint64_t)origVa
+                origPitch:(uint32_t)origPitch
+                clearOnly:(bool)clearOnly {
+    if (!p || !zt) return;
+    const uint32_t hwZt = nnv_hw_zt_fmt(zt->_pixelFormat);
+    const uint32_t bpp = nnv_bytes_per_pixel(zt->_pixelFormat);
+    if (hwZt == 0U || bpp == 0U) return;
+    if (![zt ensureZtShadowForWidth:zw height:zh format:zt->_pixelFormat]) return;
+    _usingZtShadow = true;
+    const bool hasDepthAtt = (_depthTarget == zt);
+    const bool hasStencilAtt = (_stencilTarget == zt);
+    const bool needLoad = ((!hasDepthAtt || !_doClearDepth) ||
+                           (hasStencilAtt && !_doClearStencil)) &&
+                          !_ztShadowLoaded;
+    if (needLoad && origVa != 0ULL) {
+        if (zt->_bo.handle != 0 && _state) {
+            if (_cmdBuf && zt->_bo.imported) [_cmdBuf recordImportedBo:zt->_bo];
+            [_state syncBo:&zt->_bo flags:NNV_SYNC_FLAG_FOR_GPU];
+        }
+        [self emitCeCopyPitchBlSrc:origVa srcPitch:origPitch srcIsBl:false srcHeight:zh
+                               dst:zt->_ztShadowBo.gpuVa dstPitch:zt->_ztShadowPitch dstIsBl:true dstHeight:zh
+                          rowBytes:(zw * bpp) rows:zh];
+        _ztShadowLoaded = true;
+    }
+    p->zt.va = zt->_ztShadowBo.gpuVa;
+    p->zt.width_el = zt->_ztShadowPitch / bpp;
+    p->zt.height = zh;
+    p->zt.hw_zt_fmt = hwZt;
+    p->zt.gob_h_log2 = 0U;
+    p->zt.array_pitch_dwords = static_cast<uint32_t>(zt->_ztShadowSliceStride >> 2);
+    p->zt.layer_index = 0U;
+    if (!_ztClearEmitted) {
+        p->zt.do_clear_depth = (hasDepthAtt && _doClearDepth) ? 1 : 0;
+        p->zt.do_clear_stencil = (hasStencilAtt && _doClearStencil) ? 1 : 0;
+        p->zt.clear_depth = _clearDepth;
+        p->zt.clear_stencil = _clearStencil & 0xFFU;
+    }
+    (void)ztLvl;
+    (void)ztSlc;
+    p->ds.depth_clip_mode = _depthClipClamp ? 1U : 0U;
+    p->ds.depth_bias = _depthBias;
+    p->ds.depth_bias_slope_scale = _depthBiasSlopeScale;
+    p->ds.depth_bias_clamp = _depthBiasClamp;
+    if (!clearOnly && _depthStencilState) {
+        NNVDepthStencilState *ds = _depthStencilState;
+        const bool zWrite = hasDepthAtt && ds->_depthWriteEnabled;
+        const bool zTest = hasDepthAtt && (ds->_depthCompareFunction != MTLCompareFunctionAlways || zWrite);
+        const bool sFront = hasStencilAtt && ds->_hasFrontStencil;
+        const bool sBack = hasStencilAtt && ds->_hasBackStencil;
+        const bool sTest = sFront || sBack;
+        const NnvStencilFaceState f = ds->_frontFaceStencil;
+        const NnvStencilFaceState b = ds->_hasBackStencil ? ds->_backFaceStencil : f;
+        const bool facesDiffer = (f.compareFunction != b.compareFunction) ||
+                                 (f.failureOperation != b.failureOperation) ||
+                                 (f.depthFailureOperation != b.depthFailureOperation) ||
+                                 (f.depthStencilPassOperation != b.depthStencilPassOperation) ||
+                                 ((f.readMask & 0xFFU) != (b.readMask & 0xFFU)) ||
+                                 ((f.writeMask & 0xFFU) != (b.writeMask & 0xFFU)) ||
+                                 ((_stencilRefFront & 0xFFU) != (_stencilRefBack & 0xFFU));
+        p->ds.depth_test_enable = zTest ? 1U : 0U;
+        p->ds.depth_write_enable = zWrite ? 1U : 0U;
+        p->ds.depth_compare_func = static_cast<uint32_t>(ds->_depthCompareFunction);
+        p->ds.stencil_test_enable = sTest ? 1U : 0U;
+        p->ds.two_sided_stencil = (sTest && facesDiffer) ? 1U : 0U;
+        p->ds.stencil_ref_front = _stencilRefFront & 0xFFU;
+        p->ds.stencil_ref_back = _stencilRefBack & 0xFFU;
+        p->ds.front_stencil.compare_func = static_cast<uint32_t>(f.compareFunction);
+        p->ds.front_stencil.fail_op = static_cast<uint32_t>(f.failureOperation);
+        p->ds.front_stencil.depth_fail_op = static_cast<uint32_t>(f.depthFailureOperation);
+        p->ds.front_stencil.depth_pass_op = static_cast<uint32_t>(f.depthStencilPassOperation);
+        p->ds.front_stencil.read_mask = f.readMask & 0xFFU;
+        p->ds.front_stencil.write_mask = f.writeMask & 0xFFU;
+        p->ds.back_stencil.compare_func = static_cast<uint32_t>(b.compareFunction);
+        p->ds.back_stencil.fail_op = static_cast<uint32_t>(b.failureOperation);
+        p->ds.back_stencil.depth_fail_op = static_cast<uint32_t>(b.depthFailureOperation);
+        p->ds.back_stencil.depth_pass_op = static_cast<uint32_t>(b.depthStencilPassOperation);
+        p->ds.back_stencil.read_mask = b.readMask & 0xFFU;
+        p->ds.back_stencil.write_mask = b.writeMask & 0xFFU;
+    }
+}
 - (void)encodeDraw:(MTLPrimitiveType)primitiveType
          isIndexed:(bool)isIndexed
            ibVa:(uint64_t)ibVa
@@ -5760,7 +6063,32 @@ static inline void nnv_write_cb0_uav_slot(uint32_t *cb0, uint32_t slot, NNVTextu
      instanceCount:(uint32_t)instanceCount
         baseVertex:(int32_t)baseVertex
       baseInstance:(uint32_t)baseInstance {
-    if (!_state || _rtCount == 0U || _ended || !_state->_hasGrCh) return;
+    NNVTexture *rawZtTex = _depthTarget ?: _stencilTarget;
+    const bool hwZtOn = nnv_hw_zt_enabled();
+    NNVTexture *ztTex = hwZtOn ? rawZtTex : nil;
+    if (!_state || _ended || !_state->_hasGrCh) return;
+    if (rawZtTex) {
+        static std::atomic<uint32_t> sZtLog{0};
+        if (sZtLog.fetch_add(1, std::memory_order_relaxed) < 8U) {
+            NSUInteger zLvl = (_depthTarget == rawZtTex) ? _depthLevel : _stencilLevel;
+            uint32_t zw = static_cast<uint32_t>(std::max<NSUInteger>(1, rawZtTex->_width >> zLvl));
+            uint32_t zh = static_cast<uint32_t>(std::max<NSUInteger>(1, rawZtTex->_height >> zLvl));
+            bool zW = (_depthTarget == rawZtTex) && _depthStencilState && _depthStencilState->_depthWriteEnabled;
+            bool zT = (_depthTarget == rawZtTex) && _depthStencilState &&
+                      (_depthStencilState->_depthCompareFunction != MTLCompareFunctionAlways || zW);
+            bool sT = (_stencilTarget == rawZtTex) && _depthStencilState &&
+                      (_depthStencilState->_hasFrontStencil || _depthStencilState->_hasBackStencil);
+            nnv_klog("ZT bind hw=%d fmt=%lu hwZt=0x%x kind=0x%x sz=%ux%u rt_cnt=%u clrZ=%d clrS=%d zT=%d zW=%d sT=%d clip=%d",
+                     hwZtOn ? 1 : 0, (unsigned long)rawZtTex->_pixelFormat,
+                     nnv_hw_zt_fmt(rawZtTex->_pixelFormat),
+                     static_cast<unsigned>(nnv_zt_pte_kind(rawZtTex->_pixelFormat)),
+                     zw, zh, _rtCount,
+                     (_depthTarget == rawZtTex && _doClearDepth) ? 1 : 0,
+                     (_stencilTarget == rawZtTex && _doClearStencil) ? 1 : 0,
+                     zT ? 1 : 0, zW ? 1 : 0, sT ? 1 : 0, _depthClipClamp ? 1 : 0);
+        }
+    }
+    if (_rtCount == 0U && !ztTex) return;
     _drawCount++;
 
     uint64_t rtVas[8] = {};
@@ -5802,7 +6130,7 @@ static inline void nnv_write_cb0_uav_slot(uint32_t *cb0, uint32_t slot, NNVTextu
             _clearEmitted[i] = true;
         }
     }
-    if (firstActive == 8U) return;
+    if (firstActive == 8U && !ztTex) return;
 
     if (_drawCount == 1U) {
         for (uint32_t ti = 0; ti < NM_NAK_CB0_MAX_TEX_SLOTS; ++ti) {
@@ -5888,13 +6216,20 @@ static inline void nnv_write_cb0_uav_slot(uint32_t *cb0, uint32_t slot, NNVTextu
 
     NnvDraw3dParams p = {};
     p.class_3d = _state->_caps.class_3d ? _state->_caps.class_3d : kNnvClass3d;
-    p.hw_fmt = nnv_hw_color_fmt(_colorTargets[firstActive]->_pixelFormat);
-    p.rt_va = rtVas[firstActive];
-    p.pitch_bytes = rtPitches[firstActive];
-    p.width = _passWidth ? _passWidth : rtWidths[firstActive];
-    p.height = _passHeight ? _passHeight : rtHeights[firstActive];
-    p.color_write_mask = _pipeline ? _pipeline->_colorWriteMask[firstActive] : 0xFU;
-    p.rt_count = _rtCount;
+    if (firstActive < 8U) {
+        p.hw_fmt = nnv_hw_color_fmt(_colorTargets[firstActive]->_pixelFormat);
+        p.rt_va = rtVas[firstActive];
+        p.pitch_bytes = rtPitches[firstActive];
+        p.width = _passWidth ? _passWidth : rtWidths[firstActive];
+        p.height = _passHeight ? _passHeight : rtHeights[firstActive];
+        p.color_write_mask = _pipeline ? _pipeline->_colorWriteMask[firstActive] : 0xFU;
+        p.rt_count = _rtCount;
+    } else {
+        NSUInteger zLvl = _depthTarget ? _depthLevel : _stencilLevel;
+        p.width = _passWidth ? _passWidth : static_cast<uint32_t>(std::max<NSUInteger>(1, ztTex->_width >> zLvl));
+        p.height = _passHeight ? _passHeight : static_cast<uint32_t>(std::max<NSUInteger>(1, ztTex->_height >> zLvl));
+        p.rt_count = 0U;
+    }
     p.cull_mode = _cullMode;
     p.front_face_ccw = _frontFaceCcw ? 1U : 0U;
     memcpy(p.blend_const, _blendConst, sizeof(_blendConst));
@@ -5914,6 +6249,19 @@ static inline void nnv_write_cb0_uav_slot(uint32_t *cb0, uint32_t slot, NNVTextu
             p.rts[i].blend_alpha_op = _pipeline->_blendAlphaOp[i];
             p.rts[i].blend_src_a = _pipeline->_blendSrcA[i];
             p.rts[i].blend_dst_a = _pipeline->_blendDstA[i];
+        }
+    }
+    if (ztTex) {
+        NSUInteger zLvl = (_depthTarget == ztTex) ? _depthLevel : _stencilLevel;
+        NSUInteger zSlc = (_depthTarget == ztTex) ? _depthSlice : _stencilSlice;
+        uint32_t zw = static_cast<uint32_t>(std::max<NSUInteger>(1, ztTex->_width >> zLvl));
+        uint32_t zh = static_cast<uint32_t>(std::max<NSUInteger>(1, ztTex->_height >> zLvl));
+        uint64_t zOrigVa = [ztTex gpuVaForLevel:zLvl slice:zSlc];
+        uint32_t zOrigPitch = [ztTex rowBytesForLevel:zLvl];
+        [self fillZtAndDsParams:&p ztTex:ztTex ztLevel:zLvl ztSlice:zSlc
+                            ztW:zw ztH:zh origVa:zOrigVa origPitch:zOrigPitch clearOnly:false];
+        if (p.zt.do_clear_depth || p.zt.do_clear_stencil) {
+            _ztClearEmitted = true;
         }
     }
     if (_hasViewport) {
@@ -6002,11 +6350,12 @@ static inline void nnv_write_cb0_uav_slot(uint32_t *cb0, uint32_t slot, NNVTextu
     }
 
     if (dIdx < 24U) {
-        NNVTexture *ct0 = _colorTargets[firstActive];
-        nnv_klog("draw #%u rt_cnt=%u fa=%u rt=%ux%u pitch=%u va=0x%llx sh=%d fmt=%lu->0x%x clr=%d bl=%d vs=0x%llx(%uB) fs=0x%llx(%uB) sc=%u ac=%u prim=%lu cnt=%u idx=%d fe=%u bv=%d inst=%u bi=%u",
+        NNVTexture *ct0 = (firstActive < 8U) ? _colorTargets[firstActive] : nil;
+        nnv_klog("draw #%u rt_cnt=%u fa=%u rt=%ux%u pitch=%u va=0x%llx sh=%d fmt=%lu->0x%x zt=%d clr=%d bl=%d vs=0x%llx(%uB) fs=0x%llx(%uB) sc=%u ac=%u prim=%lu cnt=%u idx=%d fe=%u bv=%d inst=%u bi=%u",
                  dIdx + 1U, _rtCount, firstActive, p.width, p.height, p.pitch_bytes, (unsigned long long)p.rt_va,
-                 _usingRtShadow[firstActive] ? 1 : 0, (unsigned long)(ct0 ? ct0->_pixelFormat : 0), p.hw_fmt,
-                 p.do_clear, p.rts[firstActive].blend_enable, (unsigned long long)vsVa, p.vs_code_bytes,
+                 (firstActive < 8U && _usingRtShadow[firstActive]) ? 1 : 0, (unsigned long)(ct0 ? ct0->_pixelFormat : 0), p.hw_fmt,
+                 p.zt.va ? 1 : 0, p.do_clear, (firstActive < 8U) ? p.rts[firstActive].blend_enable : 0,
+                 (unsigned long long)vsVa, p.vs_code_bytes,
                  (unsigned long long)fsVa, p.fs_code_bytes, p.stream_count, p.attrib_count,
                  (unsigned long)primitiveType, elemCount, isIndexed ? 1 : 0,
                  firstElem, baseVertex, instanceCount, baseInstance);
@@ -6105,8 +6454,73 @@ static inline void nnv_write_cb0_uav_slot(uint32_t *cb0, uint32_t slot, NNVTextu
             }
         }
     }
+    NNVTexture *ztTex = nnv_hw_zt_enabled() ? (_depthTarget ?: _stencilTarget) : nil;
+    if (ztTex) {
+        NSUInteger zLvl = (_depthTarget == ztTex) ? _depthLevel : _stencilLevel;
+        NSUInteger zSlc = (_depthTarget == ztTex) ? _depthSlice : _stencilSlice;
+        uint32_t zw = static_cast<uint32_t>(std::max<NSUInteger>(1, ztTex->_width >> zLvl));
+        uint32_t zh = static_cast<uint32_t>(std::max<NSUInteger>(1, ztTex->_height >> zLvl));
+        uint32_t bpp = nnv_bytes_per_pixel(ztTex->_pixelFormat);
+        uint64_t zOrigVa = [ztTex gpuVaForLevel:zLvl slice:zSlc];
+        uint32_t zOrigPitch = [ztTex rowBytesForLevel:zLvl];
+        if ((_doClearDepth || _doClearStencil) && !_ztClearEmitted && _drawCount == 0U && _state && _state->_hasGrCh && _cmdBuf) {
+            NnvDraw3dParams cp = {};
+            cp.class_3d = _state->_caps.class_3d ? _state->_caps.class_3d : kNnvClass3d;
+            cp.width = zw;
+            cp.height = zh;
+            [self fillZtAndDsParams:&cp ztTex:ztTex ztLevel:zLvl ztSlice:zSlc
+                                ztW:zw ztH:zh origVa:zOrigVa origPitch:zOrigPitch clearOnly:true];
+            if (cp.zt.va != 0ULL && (cp.zt.do_clear_depth || cp.zt.do_clear_stencil)) {
+                os_unfair_lock_lock(&_state->_lock);
+                uint64_t semVal = 0, semVa = 0;
+                [_state allocFenceForGrLocked:true outVal:&semVal outVa:&semVa];
+                os_unfair_lock_unlock(&_state->_lock);
+                cp.sem_va = semVa;
+                cp.sem_value = semVal;
+                uint32_t words[256];
+                uint32_t wordCount = 0;
+                if (nnv_ffi_encode_3d_draw_ex_and_sem64(words, 256, &cp, &wordCount) == 0 && wordCount > 0) {
+                    [_cmdBuf submitWords:words count:wordCount useGr:true semVal:semVal];
+                    _ztClearEmitted = true;
+                }
+            }
+        }
+        bool wantStore = (_depthTarget == ztTex && _depthStoreAction != MTLStoreActionDontCare) ||
+                         (_stencilTarget == ztTex && _stencilStoreAction != MTLStoreActionDontCare);
+        if (_usingZtShadow && wantStore && (_drawCount > 0U || _doClearDepth || _doClearStencil) && zOrigVa != 0ULL) {
+            [self emitCeCopyPitchBlSrc:ztTex->_ztShadowBo.gpuVa srcPitch:ztTex->_ztShadowPitch srcIsBl:true srcHeight:zh
+                                   dst:zOrigVa dstPitch:zOrigPitch dstIsBl:false dstHeight:zh
+                              rowBytes:(zw * bpp) rows:zh];
+            [ztTex markModified];
+            [ztTex refreshTicIfAllocated];
+        } else if (_drawCount > 0U || _ztClearEmitted) {
+            [ztTex markModified];
+            [ztTex refreshTicIfAllocated];
+        }
+        // Fallback clear for a separate S8 stencil attachment (NVC797 lacks separate SET_ST_*).
+        if (_stencilTarget && _stencilTarget != _depthTarget && _doClearStencil && _stencilTarget->_cpuBase) {
+            uint32_t sw = static_cast<uint32_t>(std::max<NSUInteger>(1, _stencilTarget->_width >> _stencilLevel));
+            uint32_t sh = static_cast<uint32_t>(std::max<NSUInteger>(1, _stencilTarget->_height >> _stencilLevel));
+            uint32_t spitch = [_stencilTarget rowBytesForLevel:_stencilLevel];
+            uint8_t *sp = static_cast<uint8_t *>(_stencilTarget->_cpuBase) +
+                          [_stencilTarget byteOffsetForLevel:_stencilLevel slice:_stencilSlice];
+            for (uint32_t y = 0; y < sh; ++y) {
+                memset(sp + y * spitch, static_cast<int>(_clearStencil & 0xFFU), sw);
+            }
+            if (_state && _stencilTarget->_bo.handle != 0) {
+                __asm__ volatile("dsb sy" ::: "memory");
+                [_state syncBo:&_stencilTarget->_bo flags:NNV_SYNC_FLAG_FOR_GPU];
+            }
+            [_stencilTarget markModified];
+            [_stencilTarget refreshTicIfAllocated];
+        }
+    }
 }
-- (void)setDepthStencilState:(id<MTLDepthStencilState>)depthStencilState {}
+- (void)setDepthStencilState:(id<MTLDepthStencilState>)depthStencilState {
+    _depthStencilState = [depthStencilState isKindOfClass:[NNVDepthStencilState class]]
+        ? (NNVDepthStencilState *)depthStencilState
+        : nil;
+}
 - (void)setCullMode:(MTLCullMode)cullMode {
     if (cullMode == MTLCullModeFront) _cullMode = 1U;
     else if (cullMode == MTLCullModeBack) _cullMode = 2U;
@@ -6116,10 +6530,22 @@ static inline void nnv_write_cb0_uav_slot(uint32_t *cb0, uint32_t slot, NNVTextu
     _frontFaceCcw = (frontFacingWinding == MTLWindingCounterClockwise);
 }
 - (void)setTriangleFillMode:(MTLTriangleFillMode)fillMode {}
-- (void)setDepthClipMode:(MTLDepthClipMode)depthClipMode {}
-- (void)setDepthBias:(float)depthBias slopeScale:(float)slopeScale clamp:(float)clamp {}
-- (void)setStencilReferenceValue:(uint32_t)referenceValue {}
-- (void)setStencilFrontReferenceValue:(uint32_t)frontReferenceValue backReferenceValue:(uint32_t)backReferenceValue {}
+- (void)setDepthClipMode:(MTLDepthClipMode)depthClipMode {
+    _depthClipClamp = (depthClipMode == MTLDepthClipModeClamp);
+}
+- (void)setDepthBias:(float)depthBias slopeScale:(float)slopeScale clamp:(float)clamp {
+    _depthBias = depthBias;
+    _depthBiasSlopeScale = slopeScale;
+    _depthBiasClamp = clamp;
+}
+- (void)setStencilReferenceValue:(uint32_t)referenceValue {
+    _stencilRefFront = referenceValue & 0xFFU;
+    _stencilRefBack = referenceValue & 0xFFU;
+}
+- (void)setStencilFrontReferenceValue:(uint32_t)frontReferenceValue backReferenceValue:(uint32_t)backReferenceValue {
+    _stencilRefFront = frontReferenceValue & 0xFFU;
+    _stencilRefBack = backReferenceValue & 0xFFU;
+}
 - (void)setBlendColorRed:(float)red green:(float)green blue:(float)blue alpha:(float)alpha {
     _blendConst[0] = red;
     _blendConst[1] = green;
@@ -6131,8 +6557,12 @@ static inline void nnv_write_cb0_uav_slot(uint32_t *cb0, uint32_t slot, NNVTextu
         _storeActions[colorAttachmentIndex] = storeAction;
     }
 }
-- (void)setDepthStoreAction:(MTLStoreAction)storeAction {}
-- (void)setStencilStoreAction:(MTLStoreAction)storeAction {}
+- (void)setDepthStoreAction:(MTLStoreAction)storeAction {
+    _depthStoreAction = storeAction;
+}
+- (void)setStencilStoreAction:(MTLStoreAction)storeAction {
+    _stencilStoreAction = storeAction;
+}
 - (void)pushDebugGroup:(NSString *)string {}
 - (void)popDebugGroup {}
 - (void)insertDebugSignpost:(NSString *)string {}
@@ -6478,6 +6908,14 @@ static inline void nnv_write_cb0_uav_slot(uint32_t *cb0, uint32_t slot, NNVTextu
     NNVBuffer *src = (NNVBuffer *)sourceBuffer;
     NNVBuffer *dst = (NNVBuffer *)destinationBuffer;
     if (_state && _state->_hasCeCh && src->_bo.gpuVa && dst->_bo.gpuVa) {
+        if (src->_bo.handle != 0) {
+            if (_cmdBuf && src->_bo.imported) [_cmdBuf recordImportedBo:src->_bo];
+            [_state syncBo:&src->_bo flags:NNV_SYNC_FLAG_FOR_GPU];
+        }
+        if (dst->_bo.handle != 0) {
+            if (_cmdBuf && dst->_bo.imported) [_cmdBuf recordImportedBo:dst->_bo];
+            [_state syncBo:&dst->_bo flags:NNV_SYNC_FLAG_FOR_GPU];
+        }
         uint32_t clsCe = _state->_caps.class_copy ? _state->_caps.class_copy : kNnvClassCopy;
         os_unfair_lock_lock(&_state->_lock);
         uint64_t semVal = 0, semVa = 0;
@@ -6495,31 +6933,59 @@ static inline void nnv_write_cb0_uav_slot(uint32_t *cb0, uint32_t slot, NNVTextu
     void *s = [src contents];
     void *d = [dst contents];
     if (s && d) {
+        if (_state && src->_bo.handle != 0) [_state syncBo:&src->_bo flags:NNV_SYNC_FLAG_FOR_CPU];
         memcpy(static_cast<uint8_t *>(d) + destinationOffset, static_cast<const uint8_t *>(s) + sourceOffset, size);
+        if (_state && dst->_bo.handle != 0) {
+            __asm__ volatile("dsb sy" ::: "memory");
+            [_state syncBo:&dst->_bo flags:NNV_SYNC_FLAG_FOR_GPU];
+        }
     }
 }
 - (void)fillBuffer:(id<MTLBuffer>)buffer range:(NSRange)range value:(uint8_t)value {
     if (![buffer isKindOfClass:[NNVBuffer class]] || range.length == 0) return;
     NNVBuffer *dst = (NNVBuffer *)buffer;
-    if (_state && _state->_hasCeCh && dst->_bo.gpuVa && (range.length & 3U) == 0 && (range.location & 3U) == 0) {
-        uint32_t pat = static_cast<uint32_t>(value) * 0x01010101U;
-        uint32_t clsCe = _state->_caps.class_copy ? _state->_caps.class_copy : kNnvClassCopy;
-        os_unfair_lock_lock(&_state->_lock);
-        uint64_t semVal = 0, semVa = 0;
-        [_state allocFenceForGrLocked:false outVal:&semVal outVa:&semVa];
-        os_unfair_lock_unlock(&_state->_lock);
-        uint32_t words[64];
-        uint32_t wordCount = 0;
-        if (nnv_ffi_encode_ce_obj_fill_and_sem64(
-                words, 64, clsCe, dst->_bo.gpuVa + dst->_boOffset + range.location,
-                static_cast<uint32_t>(range.length), pat, semVa, semVal, &wordCount) == 0 && _cmdBuf) {
-            [_cmdBuf submitWords:words count:wordCount useGr:false semVal:semVal];
-            return;
+    if (_state && _state->_hasCeCh && dst->_bo.gpuVa && range.length >= 4U) {
+        NSUInteger headOff = range.location;
+        NSUInteger headLen = (4U - (headOff & 3U)) & 3U;
+        if (headLen > range.length) headLen = range.length;
+        NSUInteger midOff = headOff + headLen;
+        NSUInteger midLen = (range.length - headLen) & ~static_cast<NSUInteger>(3U);
+        NSUInteger tailOff = midOff + midLen;
+        NSUInteger tailLen = range.length - headLen - midLen;
+        void *dcpu = ((headLen || tailLen) ? [dst contents] : nullptr);
+        if (dcpu && (headLen || tailLen)) {
+            if (headLen) memset(static_cast<uint8_t *>(dcpu) + headOff, value, headLen);
+            if (tailLen) memset(static_cast<uint8_t *>(dcpu) + tailOff, value, tailLen);
+            __asm__ volatile("dsb sy" ::: "memory");
+        }
+        if (midLen > 0U && ((!headLen && !tailLen) || dcpu != nullptr)) {
+            if (dst->_bo.handle != 0) {
+                if (_cmdBuf && dst->_bo.imported) [_cmdBuf recordImportedBo:dst->_bo];
+                [_state syncBo:&dst->_bo flags:NNV_SYNC_FLAG_FOR_GPU];
+            }
+            uint32_t pat = static_cast<uint32_t>(value) * 0x01010101U;
+            uint32_t clsCe = _state->_caps.class_copy ? _state->_caps.class_copy : kNnvClassCopy;
+            os_unfair_lock_lock(&_state->_lock);
+            uint64_t semVal = 0, semVa = 0;
+            [_state allocFenceForGrLocked:false outVal:&semVal outVa:&semVa];
+            os_unfair_lock_unlock(&_state->_lock);
+            uint32_t words[64];
+            uint32_t wordCount = 0;
+            if (nnv_ffi_encode_ce_obj_fill_and_sem64(
+                    words, 64, clsCe, dst->_bo.gpuVa + dst->_boOffset + midOff,
+                    static_cast<uint32_t>(midLen), pat, semVa, semVal, &wordCount) == 0 && _cmdBuf) {
+                [_cmdBuf submitWords:words count:wordCount useGr:false semVal:semVal];
+                return;
+            }
         }
     }
     void *d = [dst contents];
     if (d) {
         memset(static_cast<uint8_t *>(d) + range.location, value, range.length);
+        if (_state && dst->_bo.handle != 0) {
+            __asm__ volatile("dsb sy" ::: "memory");
+            [_state syncBo:&dst->_bo flags:NNV_SYNC_FLAG_FOR_GPU];
+        }
     }
 }
 - (void)copyFromTexture:(id<MTLTexture>)sourceTexture toTexture:(id<MTLTexture>)destinationTexture {
@@ -6534,16 +7000,21 @@ static inline void nnv_write_cb0_uav_slot(uint32_t *cb0, uint32_t slot, NNVTextu
     if (![sourceTexture isKindOfClass:[NNVTexture class]] || ![destinationTexture isKindOfClass:[NNVTexture class]]) return;
     NNVTexture *src = (NNVTexture *)sourceTexture;
     NNVTexture *dst = (NNVTexture *)destinationTexture;
-    uint32_t bpp = nnv_bytes_per_pixel(src->_pixelFormat);
-    uint32_t rowBytes = static_cast<uint32_t>(sourceSize.width * bpp);
-    uint32_t rows = static_cast<uint32_t>(sourceSize.height);
+    const bool isBc = nnv_is_bc_format(src->_pixelFormat);
+    const uint32_t bpp = nnv_bytes_per_pixel(src->_pixelFormat);
+    const uint32_t rowBytes = nnv_row_bytes_for_mip(src->_pixelFormat, sourceSize.width);
+    const uint32_t rows = nnv_row_count_for_mip(src->_pixelFormat, sourceSize.height);
+    const uint32_t srcOX = isBc ? static_cast<uint32_t>((sourceOrigin.x / 4U) * bpp) : static_cast<uint32_t>(sourceOrigin.x * bpp);
+    const uint32_t srcOY = isBc ? static_cast<uint32_t>(sourceOrigin.y / 4U) : static_cast<uint32_t>(sourceOrigin.y);
+    const uint32_t dstOX = isBc ? static_cast<uint32_t>((destinationOrigin.x / 4U) * bpp) : static_cast<uint32_t>(destinationOrigin.x * bpp);
+    const uint32_t dstOY = isBc ? static_cast<uint32_t>(destinationOrigin.y / 4U) : static_cast<uint32_t>(destinationOrigin.y);
     NSUInteger depth = sourceSize.depth ? sourceSize.depth : 1U;
     if (rowBytes == 0 || rows == 0) return;
 
     uint32_t srcPitch = [src rowBytesForLevel:sourceLevel];
     uint32_t dstPitch = [dst rowBytesForLevel:destinationLevel];
-    NSUInteger srcH = std::max<NSUInteger>(1, src->_height >> sourceLevel);
-    NSUInteger dstH = std::max<NSUInteger>(1, dst->_height >> destinationLevel);
+    uint32_t srcRows = nnv_row_count_for_mip(src->_pixelFormat, std::max<NSUInteger>(1, src->_height >> sourceLevel));
+    uint32_t dstRows = nnv_row_count_for_mip(dst->_pixelFormat, std::max<NSUInteger>(1, dst->_height >> destinationLevel));
     uint64_t srcVaBase = [src gpuVaForLevel:sourceLevel slice:sourceSlice];
     uint64_t dstVaBase = [dst gpuVaForLevel:destinationLevel slice:destinationSlice];
     if (_state && _state->_hasCeCh && srcVaBase != 0 && dstVaBase != 0) {
@@ -6558,10 +7029,10 @@ static inline void nnv_write_cb0_uav_slot(uint32_t *cb0, uint32_t slot, NNVTextu
         uint32_t clsCe = _state->_caps.class_copy ? _state->_caps.class_copy : kNnvClassCopy;
         bool allOk = true;
         for (NSUInteger z = 0; z < depth; ++z) {
-            uint64_t sOff = (sourceOrigin.z + z) * static_cast<uint64_t>(srcPitch) * srcH +
-                            sourceOrigin.y * srcPitch + sourceOrigin.x * bpp;
-            uint64_t dOff = (destinationOrigin.z + z) * static_cast<uint64_t>(dstPitch) * dstH +
-                            destinationOrigin.y * dstPitch + destinationOrigin.x * bpp;
+            uint64_t sOff = (sourceOrigin.z + z) * static_cast<uint64_t>(srcPitch) * srcRows +
+                            static_cast<uint64_t>(srcOY) * srcPitch + srcOX;
+            uint64_t dOff = (destinationOrigin.z + z) * static_cast<uint64_t>(dstPitch) * dstRows +
+                            static_cast<uint64_t>(dstOY) * dstPitch + dstOX;
             os_unfair_lock_lock(&_state->_lock);
             uint64_t semVal = 0, semVa = 0;
             [_state allocFenceForGrLocked:false outVal:&semVal outVa:&semVa];
@@ -6590,11 +7061,11 @@ static inline void nnv_write_cb0_uav_slot(uint32_t *cb0, uint32_t slot, NNVTextu
         const uint8_t *sp = static_cast<const uint8_t *>(src->_cpuBase) + [src byteOffsetForLevel:sourceLevel slice:sourceSlice];
         uint8_t *dp = static_cast<uint8_t *>(dst->_cpuBase) + [dst byteOffsetForLevel:destinationLevel slice:destinationSlice];
         for (NSUInteger z = 0; z < depth; ++z) {
-            const uint8_t *si = sp + (sourceOrigin.z + z) * static_cast<uint64_t>(srcPitch) * srcH;
-            uint8_t *di = dp + (destinationOrigin.z + z) * static_cast<uint64_t>(dstPitch) * dstH;
+            const uint8_t *si = sp + (sourceOrigin.z + z) * static_cast<uint64_t>(srcPitch) * srcRows;
+            uint8_t *di = dp + (destinationOrigin.z + z) * static_cast<uint64_t>(dstPitch) * dstRows;
             for (uint32_t y = 0; y < rows; ++y) {
-                memcpy(di + (destinationOrigin.y + y) * dstPitch + destinationOrigin.x * bpp,
-                       si + (sourceOrigin.y + y) * srcPitch + sourceOrigin.x * bpp,
+                memcpy(di + (dstOY + y) * dstPitch + dstOX,
+                       si + (srcOY + y) * srcPitch + srcOX,
                        rowBytes);
             }
         }
@@ -6610,15 +7081,19 @@ static inline void nnv_write_cb0_uav_slot(uint32_t *cb0, uint32_t slot, NNVTextu
     if (![sourceBuffer isKindOfClass:[NNVBuffer class]] || ![destinationTexture isKindOfClass:[NNVTexture class]]) return;
     NNVBuffer *src = (NNVBuffer *)sourceBuffer;
     NNVTexture *dst = (NNVTexture *)destinationTexture;
-    uint32_t bpp = nnv_bytes_per_pixel(dst->_pixelFormat);
-    uint32_t rowBytes = static_cast<uint32_t>(sourceSize.width * bpp);
-    uint32_t rows = static_cast<uint32_t>(sourceSize.height);
+    const bool isBc = nnv_is_bc_format(dst->_pixelFormat);
+    const uint32_t bpp = nnv_bytes_per_pixel(dst->_pixelFormat);
+    const uint32_t rowBytes = nnv_row_bytes_for_mip(dst->_pixelFormat, sourceSize.width);
+    const uint32_t rows = nnv_row_count_for_mip(dst->_pixelFormat, sourceSize.height);
+    const uint32_t dstOX = isBc ? static_cast<uint32_t>((destinationOrigin.x / 4U) * bpp) : static_cast<uint32_t>(destinationOrigin.x * bpp);
+    const uint32_t dstOY = isBc ? static_cast<uint32_t>(destinationOrigin.y / 4U) : static_cast<uint32_t>(destinationOrigin.y);
     NSUInteger depth = sourceSize.depth ? sourceSize.depth : 1U;
     if (rowBytes == 0 || rows == 0) return;
+    uint32_t srcPitch = sourceBytesPerRow ? static_cast<uint32_t>(sourceBytesPerRow) : rowBytes;
     uint32_t dstPitch = [dst rowBytesForLevel:destinationLevel];
-    NSUInteger dstH = std::max<NSUInteger>(1, dst->_height >> destinationLevel);
+    uint32_t dstRows = nnv_row_count_for_mip(dst->_pixelFormat, std::max<NSUInteger>(1, dst->_height >> destinationLevel));
     uint64_t dstVaBase = [dst gpuVaForLevel:destinationLevel slice:destinationSlice];
-    uint64_t srcImgStride = sourceBytesPerImage ? sourceBytesPerImage : (sourceBytesPerRow * rows);
+    uint64_t srcImgStride = sourceBytesPerImage ? sourceBytesPerImage : (static_cast<uint64_t>(srcPitch) * rows);
     if (_state && _state->_hasCeCh && src->_bo.gpuVa != 0 && dstVaBase != 0) {
         if (src->_bo.handle != 0) {
             if (_cmdBuf) [_cmdBuf recordImportedBo:src->_bo];
@@ -6629,9 +7104,10 @@ static inline void nnv_write_cb0_uav_slot(uint32_t *cb0, uint32_t slot, NNVTextu
             [_state syncBo:&dst->_bo flags:NNV_SYNC_FLAG_FOR_GPU];
         }
         uint32_t clsCe = _state->_caps.class_copy ? _state->_caps.class_copy : kNnvClassCopy;
+        bool allOk = true;
         for (NSUInteger z = 0; z < depth; ++z) {
-            uint64_t dOff = (destinationOrigin.z + z) * static_cast<uint64_t>(dstPitch) * dstH +
-                            destinationOrigin.y * dstPitch + destinationOrigin.x * bpp;
+            uint64_t dOff = (destinationOrigin.z + z) * static_cast<uint64_t>(dstPitch) * dstRows +
+                            static_cast<uint64_t>(dstOY) * dstPitch + dstOX;
             os_unfair_lock_lock(&_state->_lock);
             uint64_t semVal = 0, semVa = 0;
             [_state allocFenceForGrLocked:false outVal:&semVal outVa:&semVa];
@@ -6640,11 +7116,35 @@ static inline void nnv_write_cb0_uav_slot(uint32_t *cb0, uint32_t slot, NNVTextu
             uint32_t wordCount = 0;
             if (nnv_ffi_encode_ce_copy_2d_and_sem64(
                     words, 64, clsCe,
-                    src->_bo.gpuVa + src->_boOffset + sourceOffset + z * srcImgStride, static_cast<uint32_t>(sourceBytesPerRow),
+                    src->_bo.gpuVa + src->_boOffset + sourceOffset + z * srcImgStride, srcPitch,
                     dstVaBase + dOff, dstPitch,
                     rowBytes, rows, semVa, semVal, &wordCount) == 0 && _cmdBuf) {
                 [_cmdBuf submitWords:words count:wordCount useGr:false semVal:semVal];
+            } else {
+                allOk = false;
+                break;
             }
+        }
+        if (allOk) {
+            [dst markModified];
+            [dst refreshTicIfAllocated];
+            return;
+        }
+    }
+    const uint8_t *scpu = static_cast<const uint8_t *>([src contents]);
+    if (scpu && dst->_cpuBase) {
+        if (_state && src->_bo.handle != 0) [_state syncBo:&src->_bo flags:NNV_SYNC_FLAG_FOR_CPU];
+        uint8_t *dp = static_cast<uint8_t *>(dst->_cpuBase) + [dst byteOffsetForLevel:destinationLevel slice:destinationSlice];
+        for (NSUInteger z = 0; z < depth; ++z) {
+            const uint8_t *si = scpu + sourceOffset + z * srcImgStride;
+            uint8_t *di = dp + (destinationOrigin.z + z) * static_cast<uint64_t>(dstPitch) * dstRows;
+            for (uint32_t y = 0; y < rows; ++y) {
+                memcpy(di + (dstOY + y) * dstPitch + dstOX, si + static_cast<uint64_t>(y) * srcPitch, rowBytes);
+            }
+        }
+        if (_state && dst->_bo.handle != 0) {
+            __asm__ volatile("dsb sy" ::: "memory");
+            [_state syncBo:&dst->_bo flags:NNV_SYNC_FLAG_FOR_GPU];
         }
         [dst markModified];
         [dst refreshTicIfAllocated];
@@ -6658,15 +7158,19 @@ static inline void nnv_write_cb0_uav_slot(uint32_t *cb0, uint32_t slot, NNVTextu
     if (![sourceTexture isKindOfClass:[NNVTexture class]] || ![destinationBuffer isKindOfClass:[NNVBuffer class]]) return;
     NNVTexture *src = (NNVTexture *)sourceTexture;
     NNVBuffer *dst = (NNVBuffer *)destinationBuffer;
-    uint32_t bpp = nnv_bytes_per_pixel(src->_pixelFormat);
-    uint32_t rowBytes = static_cast<uint32_t>(sourceSize.width * bpp);
-    uint32_t rows = static_cast<uint32_t>(sourceSize.height);
+    const bool isBc = nnv_is_bc_format(src->_pixelFormat);
+    const uint32_t bpp = nnv_bytes_per_pixel(src->_pixelFormat);
+    const uint32_t rowBytes = nnv_row_bytes_for_mip(src->_pixelFormat, sourceSize.width);
+    const uint32_t rows = nnv_row_count_for_mip(src->_pixelFormat, sourceSize.height);
+    const uint32_t srcOX = isBc ? static_cast<uint32_t>((sourceOrigin.x / 4U) * bpp) : static_cast<uint32_t>(sourceOrigin.x * bpp);
+    const uint32_t srcOY = isBc ? static_cast<uint32_t>(sourceOrigin.y / 4U) : static_cast<uint32_t>(sourceOrigin.y);
     NSUInteger depth = sourceSize.depth ? sourceSize.depth : 1U;
     if (rowBytes == 0 || rows == 0) return;
     uint32_t srcPitch = [src rowBytesForLevel:sourceLevel];
-    NSUInteger srcH = std::max<NSUInteger>(1, src->_height >> sourceLevel);
+    uint32_t dstPitch = destinationBytesPerRow ? static_cast<uint32_t>(destinationBytesPerRow) : rowBytes;
+    uint32_t srcRows = nnv_row_count_for_mip(src->_pixelFormat, std::max<NSUInteger>(1, src->_height >> sourceLevel));
     uint64_t srcVaBase = [src gpuVaForLevel:sourceLevel slice:sourceSlice];
-    uint64_t dstImgStride = destinationBytesPerImage ? destinationBytesPerImage : (destinationBytesPerRow * rows);
+    uint64_t dstImgStride = destinationBytesPerImage ? destinationBytesPerImage : (static_cast<uint64_t>(dstPitch) * rows);
     if (_state && _state->_hasCeCh && srcVaBase != 0 && dst->_bo.gpuVa != 0) {
         if (src->_bo.handle != 0) {
             if (_cmdBuf) [_cmdBuf recordImportedBo:src->_bo];
@@ -6677,9 +7181,10 @@ static inline void nnv_write_cb0_uav_slot(uint32_t *cb0, uint32_t slot, NNVTextu
             [_state syncBo:&dst->_bo flags:NNV_SYNC_FLAG_FOR_GPU];
         }
         uint32_t clsCe = _state->_caps.class_copy ? _state->_caps.class_copy : kNnvClassCopy;
+        bool allOk = true;
         for (NSUInteger z = 0; z < depth; ++z) {
-            uint64_t sOff = (sourceOrigin.z + z) * static_cast<uint64_t>(srcPitch) * srcH +
-                            sourceOrigin.y * srcPitch + sourceOrigin.x * bpp;
+            uint64_t sOff = (sourceOrigin.z + z) * static_cast<uint64_t>(srcPitch) * srcRows +
+                            static_cast<uint64_t>(srcOY) * srcPitch + srcOX;
             os_unfair_lock_lock(&_state->_lock);
             uint64_t semVal = 0, semVa = 0;
             [_state allocFenceForGrLocked:false outVal:&semVal outVa:&semVa];
@@ -6689,10 +7194,30 @@ static inline void nnv_write_cb0_uav_slot(uint32_t *cb0, uint32_t slot, NNVTextu
             if (nnv_ffi_encode_ce_copy_2d_and_sem64(
                     words, 64, clsCe,
                     srcVaBase + sOff, srcPitch,
-                    dst->_bo.gpuVa + dst->_boOffset + destinationOffset + z * dstImgStride, static_cast<uint32_t>(destinationBytesPerRow),
+                    dst->_bo.gpuVa + dst->_boOffset + destinationOffset + z * dstImgStride, dstPitch,
                     rowBytes, rows, semVa, semVal, &wordCount) == 0 && _cmdBuf) {
                 [_cmdBuf submitWords:words count:wordCount useGr:false semVal:semVal];
+            } else {
+                allOk = false;
+                break;
             }
+        }
+        if (allOk) return;
+    }
+    uint8_t *dcpu = static_cast<uint8_t *>([dst contents]);
+    if (src->_cpuBase && dcpu) {
+        if (_state && src->_bo.handle != 0) [_state syncBo:&src->_bo flags:NNV_SYNC_FLAG_FOR_CPU];
+        const uint8_t *sp = static_cast<const uint8_t *>(src->_cpuBase) + [src byteOffsetForLevel:sourceLevel slice:sourceSlice];
+        for (NSUInteger z = 0; z < depth; ++z) {
+            const uint8_t *si = sp + (sourceOrigin.z + z) * static_cast<uint64_t>(srcPitch) * srcRows;
+            uint8_t *di = dcpu + destinationOffset + z * dstImgStride;
+            for (uint32_t y = 0; y < rows; ++y) {
+                memcpy(di + static_cast<uint64_t>(y) * dstPitch, si + (srcOY + y) * srcPitch + srcOX, rowBytes);
+            }
+        }
+        if (_state && dst->_bo.handle != 0) {
+            __asm__ volatile("dsb sy" ::: "memory");
+            [_state syncBo:&dst->_bo flags:NNV_SYNC_FLAG_FOR_GPU];
         }
     }
 }
@@ -6784,6 +7309,31 @@ static inline void nnv_write_cb0_uav_slot(uint32_t *cb0, uint32_t slot, NNVTextu
                             memcpy(&u01, p01 + c * 2, 2); memcpy(&u11, p11 + c * 2, 2);
                             uint16_t uo = static_cast<uint16_t>((uint32_t(u00) + u10 + u01 + u11 + 2U) >> 2);
                             memcpy(out + c * 2, &uo, 2);
+                        }
+                    } else if (tex->_pixelFormat == MTLPixelFormatR32Float ||
+                               tex->_pixelFormat == MTLPixelFormatRG32Float ||
+                               tex->_pixelFormat == MTLPixelFormatRGBA32Float) {
+                        uint32_t ch = bpp / 4U;
+                        for (uint32_t c = 0; c < ch; ++c) {
+                            float v00, v10, v01, v11;
+                            memcpy(&v00, p00 + c * 4, 4); memcpy(&v10, p10 + c * 4, 4);
+                            memcpy(&v01, p01 + c * 4, 4); memcpy(&v11, p11 + c * 4, 4);
+                            float avg = 0.25f * (v00 + v10 + v01 + v11);
+                            memcpy(out + c * 4, &avg, 4);
+                        }
+                    } else if (nnv_is_srgb_format(tex->_pixelFormat) && (bpp == 1U || bpp == 2U || bpp == 4U)) {
+                        const uint32_t colorCh = (bpp == 4U) ? 3U : bpp;
+                        auto srgb_to_lin = [](uint8_t v) -> double {
+                            double c = static_cast<double>(v) / 255.0;
+                            return (c <= 0.04045) ? (c / 12.92) : pow((c + 0.055) / 1.055, 2.4);
+                        };
+                        for (uint32_t c = 0; c < colorCh; ++c) {
+                            double lin = 0.25 * (srgb_to_lin(p00[c]) + srgb_to_lin(p10[c]) +
+                                                 srgb_to_lin(p01[c]) + srgb_to_lin(p11[c]));
+                            out[c] = nnv_clamp_u8(nnv_linear_to_srgb(lin));
+                        }
+                        if (bpp == 4U) {
+                            out[3] = static_cast<uint8_t>((uint32_t(p00[3]) + p10[3] + p01[3] + p11[3] + 2U) >> 2);
                         }
                     } else if (bpp == 1U || bpp == 2U || bpp == 4U) {
                         for (uint32_t c = 0; c < bpp; ++c) {
@@ -8892,6 +9442,41 @@ static_assert(sizeof(NnvImageFilterArgumentSPI) == 24 && sizeof(NnvImageFilterFu
 - (id<MTLDepthStencilState>)newDepthStencilStateWithDescriptor:(MTLDepthStencilDescriptor *)descriptor {
     NNVDepthStencilState *ds = [[NNVDepthStencilState alloc] init];
     ds->_device = self;
+    if (descriptor) {
+        ds->_depthCompareFunction = descriptor.depthCompareFunction;
+        ds->_depthWriteEnabled = descriptor.isDepthWriteEnabled;
+        auto captureFace = [](MTLStencilDescriptor *sd, bool *hasActive) -> NnvStencilFaceState {
+            NnvStencilFaceState st = {};
+            st.compareFunction = MTLCompareFunctionAlways;
+            st.failureOperation = MTLStencilOperationKeep;
+            st.depthFailureOperation = MTLStencilOperationKeep;
+            st.depthStencilPassOperation = MTLStencilOperationKeep;
+            st.readMask = 0xFFU;
+            st.writeMask = 0xFFU;
+            if (sd) {
+                st.compareFunction = sd.stencilCompareFunction;
+                st.failureOperation = sd.stencilFailureOperation;
+                st.depthFailureOperation = sd.depthFailureOperation;
+                st.depthStencilPassOperation = sd.depthStencilPassOperation;
+                st.readMask = sd.readMask & 0xFFU;
+                st.writeMask = sd.writeMask & 0xFFU;
+                if (hasActive) {
+                    *hasActive = !(st.compareFunction == MTLCompareFunctionAlways &&
+                                   st.failureOperation == MTLStencilOperationKeep &&
+                                   st.depthFailureOperation == MTLStencilOperationKeep &&
+                                   st.depthStencilPassOperation == MTLStencilOperationKeep);
+                }
+            } else if (hasActive) {
+                *hasActive = false;
+            }
+            return st;
+        };
+        ds->_frontFaceStencil = captureFace(descriptor.frontFaceStencil, &ds->_hasFrontStencil);
+        ds->_backFaceStencil = captureFace(descriptor.backFaceStencil, &ds->_hasBackStencil);
+    } else {
+        ds->_depthCompareFunction = MTLCompareFunctionAlways;
+        ds->_depthWriteEnabled = NO;
+    }
     return ds;
 }
 - (id<MTLFence>)newFence {
