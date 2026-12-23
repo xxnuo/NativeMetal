@@ -49,6 +49,9 @@ impl fmt::Display for XnuNvidiaError {
 
 impl std::error::Error for XnuNvidiaError {}
 
+/// `NativeNvidiaCaps.ioCoherent` bit: kernel elides CPU cache maintenance (Tegra234 dma-coherent GA10B).
+pub const NNV_CAPS_IOCOH_NO_CPU_CMO: u32 = 1 << 1;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MappedBo {
     pub handle: u32,
@@ -328,6 +331,14 @@ impl<T: NvidiaXnuTransport> NvidiaXnuDevice<T> {
         offset_bytes: u64,
         length_bytes: u64,
     ) -> Result<(), XnuNvidiaError> {
+        // Kernel reports NNV_CAPS_IOCOH_NO_CPU_CMO when GA10B dma-coherency makes CPU
+        // dc civac redundant: CPU_ONLY syncs are then pure no-ops, so skip the IOConnect call.
+        if (sync_flags & NNV_SYNC_FLAG_CPU_ONLY) != 0
+            && (self.caps.io_coherent & NNV_CAPS_IOCOH_NO_CPU_CMO) != 0
+        {
+            core::sync::atomic::fence(Ordering::SeqCst);
+            return Ok(());
+        }
         let req = NativeNvidiaSyncBoReq {
             hdr: NativeNvidiaHeader::new(
                 NNV_SEL_SYNC_BO,
@@ -538,6 +549,52 @@ impl<T: NvidiaXnuTransport> NvidiaXnuDevice<T> {
         if got < core::mem::size_of::<NativeNvidiaWaitFenceResp>() {
             return Err(XnuNvidiaError::ShortReply {
                 expected: core::mem::size_of::<NativeNvidiaWaitFenceResp>(),
+                got,
+            });
+        }
+        if resp.status == NNV_ERR_TIMEOUT {
+            return Err(XnuNvidiaError::Timeout);
+        }
+        if resp.status != NNV_OK {
+            return Err(XnuNvidiaError::AbiStatus(resp.status));
+        }
+        Ok(resp.completed_value)
+    }
+
+    /// Block in the kernel via GA10B non-stall IRQ until the 64-bit semaphore at
+    /// `(bo_handle, offset_bytes)` reaches `target_value` or `timeout_ns` expires.
+    /// Returns `Err(XnuNvidiaError::AbiStatus(NNV_ERR_UNSUPPORTED))` when disabled
+    /// (e.g. `nvidia-gpu-irqwait=0` or storm-masked) so callers fall back to polling.
+    pub fn wait_sem(
+        &mut self,
+        bo_handle: u32,
+        offset_bytes: u64,
+        target_value: u64,
+        timeout_ns: u64,
+    ) -> Result<u64, XnuNvidiaError> {
+        if bo_handle == 0 || (offset_bytes & 7) != 0 {
+            return Err(XnuNvidiaError::InvalidArgument("invalid wait_sem bo_handle or alignment"));
+        }
+        let req = NativeNvidiaWaitSemReq {
+            hdr: NativeNvidiaHeader::new(
+                NNV_SEL_WAIT_SEM,
+                core::mem::size_of::<NativeNvidiaWaitSemReq>(),
+            ),
+            bo_handle,
+            reserved: 0,
+            offset_bytes,
+            target_value,
+            timeout_ns,
+        };
+        let mut resp = NativeNvidiaWaitSemResp::default();
+        let got = self.transport.call_struct_method(
+            NNV_SEL_WAIT_SEM,
+            as_bytes(&req),
+            as_bytes_mut(&mut resp),
+        )?;
+        if got < core::mem::size_of::<NativeNvidiaWaitSemResp>() {
+            return Err(XnuNvidiaError::ShortReply {
+                expected: core::mem::size_of::<NativeNvidiaWaitSemResp>(),
                 got,
             });
         }
@@ -857,7 +914,7 @@ impl<T: NvidiaXnuTransport> NvidiaXnuDevice<T> {
                     true,
                 );
             }
-            ce::semaphore_release_64(&mut pb, session.pb_bo.gpu_va + GOP_CE_PB_SEM_OFFSET, fv);
+            ce::semaphore_release_64_notify(&mut pb, session.pb_bo.gpu_va + GOP_CE_PB_SEM_OFFSET, fv);
 
             let words = pb.words();
             let pb_bytes = (words.len() as u64) * 4;
@@ -882,9 +939,11 @@ impl<T: NvidiaXnuTransport> NvidiaXnuDevice<T> {
             // Poll the actual CE 64-bit release semaphore in pb_bo (PTE.VOL=1, SYSMEMBAR)
             // instead of the kernel fence_page (which is never updated by CE hardware).
             let sem_ptr = (session.pb_cpu_addr + GOP_CE_PB_SEM_OFFSET) as *const u64;
-            let deadline = Instant::now() + wait_timeout;
+            // Brief spin for ultra-short blits, then GA10B nonstall-IRQ kernel sleep (fallback poll).
+            let mut deadline: Option<Instant> = None;
             let mut polls: u32 = 0;
             let mut completed = false;
+            let mut tried_irq = false;
             loop {
                 let _ = self.sync_bo(
                     session.pb_bo.handle,
@@ -898,10 +957,27 @@ impl<T: NvidiaXnuTransport> NvidiaXnuDevice<T> {
                     completed = true;
                     break;
                 }
-                if Instant::now() >= deadline {
-                    break;
-                }
                 polls = polls.saturating_add(1);
+                if polls == 9 && !tried_irq {
+                    tried_irq = true;
+                    let timeout_ns = wait_timeout.as_nanos().min(u64::MAX as u128) as u64;
+                    match self.wait_sem(session.pb_bo.handle, GOP_CE_PB_SEM_OFFSET, fv, timeout_ns) {
+                        Ok(_) => {
+                            completed = true;
+                            break;
+                        }
+                        Err(XnuNvidiaError::Timeout) => break,
+                        Err(_) => {} // Unsupported / interrupted -> fall back to polling loop
+                    }
+                }
+                if polls > 16 {
+                    let now = Instant::now();
+                    match deadline {
+                        None => deadline = Some(now + wait_timeout),
+                        Some(d) if now >= d => break,
+                        Some(_) => {}
+                    }
+                }
                 if polls <= 16 {
                     for _ in 0..16 {
                         core::hint::spin_loop();
@@ -1200,6 +1276,18 @@ mod tests {
                 }
                 NNV_SEL_WAIT_FENCE => {
                     let r = NativeNvidiaWaitFenceResp { status: 0, reserved: 0, completed_value: 77 };
+                    let b = as_bytes(&r);
+                    output[..b.len()].copy_from_slice(b);
+                    Ok(b.len())
+                }
+                NNV_SEL_WAIT_SEM => {
+                    let req = unsafe { core::ptr::read_unaligned(_input.as_ptr().cast::<NativeNvidiaWaitSemReq>()) };
+                    let (status, completed_value) = match req.target_value {
+                        999 => (NNV_ERR_TIMEOUT, 0),
+                        888 => (NNV_ERR_UNSUPPORTED, 0),
+                        v => (NNV_OK, v),
+                    };
+                    let r = NativeNvidiaWaitSemResp { status, reserved: 0, completed_value };
                     let b = as_bytes(&r);
                     output[..b.len()].copy_from_slice(b);
                     Ok(b.len())
@@ -1568,5 +1656,24 @@ mod tests {
         assert_eq!(idle_stats.timeouts, 1);
 
         dev.end_gop_ce_session(session);
+    }
+
+    #[test]
+    fn wait_sem_ok_timeout_unsupported_and_alignment() {
+        let mut dev = NvidiaXnuDevice::open(MockTransport::new(NGP_BGRX8888)).unwrap();
+        assert_eq!(dev.wait_sem(1, 0, 55, 5_000_000).unwrap(), 55);
+        assert!(matches!(dev.wait_sem(1, 8, 999, 1_000_000), Err(XnuNvidiaError::Timeout)));
+        assert!(matches!(
+            dev.wait_sem(1, 8, 888, 1_000_000),
+            Err(XnuNvidiaError::AbiStatus(NNV_ERR_UNSUPPORTED))
+        ));
+        assert!(matches!(
+            dev.wait_sem(0, 0, 1, 1_000_000),
+            Err(XnuNvidiaError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            dev.wait_sem(1, 4, 1, 1_000_000),
+            Err(XnuNvidiaError::InvalidArgument(_))
+        ));
     }
 }

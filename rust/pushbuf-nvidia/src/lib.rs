@@ -212,6 +212,7 @@ impl PushBuf {
 /// `NVC56F`/`NVC66F`/`NVC76F` GPFIFO host methods (`clc56f.h`).
 pub mod gpfifo {
     use super::*;
+    pub const NON_STALL_INTERRUPT: u32 = 0x0020;
     pub const SEM_ADDR_LO: u32 = 0x005c;
     pub const SEM_ADDR_HI: u32 = 0x0060;
     pub const SEM_PAYLOAD_LO: u32 = 0x0064;
@@ -219,13 +220,33 @@ pub mod gpfifo {
     pub const SEM_EXECUTE: u32 = 0x006c;
     pub const WFI: u32 = 0x0078;
 
+    pub const WFI_SCOPE_CURRENT: u32 = 0;
+    pub const WFI_SCOPE_ALL: u32 = 1;
+
     pub const SEM_OP_ACQUIRE: u32 = 0;
     pub const SEM_OP_RELEASE: u32 = 1;
     pub const SEM_OP_ACQ_STRICT_GEQ: u32 = 2;
     pub const SEM_RELEASE_WFI_EN: u32 = 1 << 20;
     pub const SEM_PAYLOAD_SIZE_64BIT: u32 = 1 << 24;
 
-    pub fn semaphore_release_64(pb: &mut PushBuf, subch: u32, va: u64, payload: u64, wfi: bool) {
+    /// Wait for engine idle (`NVC56F_WFI`, method `0x0078`).
+    pub fn wfi(pb: &mut PushBuf, subch: u32, scope_all: bool) {
+        pb.mthd1(subch, WFI, if scope_all { WFI_SCOPE_ALL } else { WFI_SCOPE_CURRENT });
+    }
+
+    /// Raise engine non-stalling notify interrupt (`NVC56F_NON_STALL_INTERRUPT`, method `0x0020`).
+    pub fn non_stall_interrupt(pb: &mut PushBuf, subch: u32) {
+        pb.mthd1(subch, NON_STALL_INTERRUPT, 0);
+    }
+
+    pub fn semaphore_release_64_ex(
+        pb: &mut PushBuf,
+        subch: u32,
+        va: u64,
+        payload: u64,
+        wfi: bool,
+        notify: bool,
+    ) {
         assert_eq!(va & 7, 0, "64-bit semaphore VA must be 8B aligned");
         pb.inc(
             subch,
@@ -238,6 +259,18 @@ pub mod gpfifo {
                 SEM_OP_RELEASE | SEM_PAYLOAD_SIZE_64BIT | if wfi { SEM_RELEASE_WFI_EN } else { 0 },
             ],
         );
+        if notify {
+            non_stall_interrupt(pb, subch);
+        }
+    }
+
+    pub fn semaphore_release_64(pb: &mut PushBuf, subch: u32, va: u64, payload: u64, wfi: bool) {
+        semaphore_release_64_ex(pb, subch, va, payload, wfi, false);
+    }
+
+    /// Release 64-bit host semaphore and emit `NON_STALL_INTERRUPT` to wake kernel waiters.
+    pub fn semaphore_release_64_notify(pb: &mut PushBuf, subch: u32, va: u64, payload: u64, wfi: bool) {
+        semaphore_release_64_ex(pb, subch, va, payload, wfi, true);
     }
 
     pub fn semaphore_acquire_geq_64(pb: &mut PushBuf, subch: u32, va: u64, payload: u64) {
@@ -280,6 +313,7 @@ pub mod ce {
     pub const FLUSH_ENABLE: u32 = 1 << 2;
     pub const SEM_NONE: u32 = 0 << 3;
     pub const SEM_RELEASE_ONE_WORD: u32 = 1 << 3;
+    pub const INTERRUPT_TYPE_NON_BLOCKING: u32 = 2 << 5;
     pub const SRC_PITCH: u32 = 1 << 7;
     pub const DST_PITCH: u32 = 1 << 8;
     pub const MULTI_LINE_ENABLE: u32 = 1 << 9;
@@ -506,6 +540,13 @@ pub mod ce {
         assert_eq!(sem_va & 7, 0);
         semaphore_release_32(pb, sem_va + 4, (value >> 32) as u32);
         semaphore_release_32(pb, sem_va, value as u32);
+    }
+
+    /// Release 64-bit CE semaphore, then host WFI + `NON_STALL_INTERRUPT` to wake kernel waiters.
+    pub fn semaphore_release_64_notify(pb: &mut PushBuf, sem_va: u64, value: u64) {
+        semaphore_release_64(pb, sem_va, value);
+        gpfifo::wfi(pb, SUBCH_COPY, true);
+        gpfifo::non_stall_interrupt(pb, SUBCH_COPY);
     }
 }
 
@@ -1565,6 +1606,13 @@ pub mod g3d {
         semaphore_release_32(pb, sem_va + 4, (value >> 32) as u32);
         semaphore_release_32(pb, sem_va, value as u32);
     }
+
+    /// Release 64-bit 3D semaphore, then host WFI + `NON_STALL_INTERRUPT` to wake kernel waiters.
+    pub fn semaphore_release_64_notify(pb: &mut PushBuf, sem_va: u64, value: u64) {
+        semaphore_release_64(pb, sem_va, value);
+        gpfifo::wfi(pb, SUBCH_3D, true);
+        gpfifo::non_stall_interrupt(pb, SUBCH_3D);
+    }
 }
 
 /// Hardware TMU descriptor encoders (`TIC` & `TSC`) and `TuringColor2D` GOB packer.
@@ -2552,5 +2600,40 @@ mod tests {
             && s[2] == 1024 && s[3] == 128 && s[4] == 1 && s[5] == 0));
         assert!(cw.windows(2).any(|s| s[0] == mthd_hdr_inc(SUBCH_COPY, ce::LAUNCH_DMA, 1)
             && s[1] == (ce::XFER_NON_PIPELINED | ce::SRC_PITCH | ce::MULTI_LINE_ENABLE | ce::FLUSH_ENABLE)));
+    }
+
+    #[test]
+    fn non_stall_interrupt_and_notify_release_encoding() {
+        let mut pb = PushBuf::new();
+        gpfifo::semaphore_release_64_notify(&mut pb, SUBCH_3D, 0x1_0000_0008, 0x1122_3344_5566_7788, true);
+        let w = pb.words();
+        assert_eq!(w.len(), 8);
+        assert_eq!(w[0], mthd_hdr_inc(SUBCH_3D, gpfifo::SEM_ADDR_LO, 5));
+        assert_eq!(w[5], gpfifo::SEM_OP_RELEASE | gpfifo::SEM_PAYLOAD_SIZE_64BIT | gpfifo::SEM_RELEASE_WFI_EN);
+        // Exact NVC56F_NON_STALL_INTERRUPT header for subch 0: 0x20010008.
+        assert_eq!(w[6], 0x2001_0008);
+        assert_eq!(w[7], 0);
+
+        let mut pb_plain = PushBuf::new();
+        gpfifo::semaphore_release_64(&mut pb_plain, SUBCH_3D, 0x1_0000_0008, 0x1122_3344_5566_7788, true);
+        assert_eq!(pb_plain.words().len(), 6);
+
+        let mut pb_ce = PushBuf::new();
+        ce::semaphore_release_64_notify(&mut pb_ce, 0x2_0000_0010, 42);
+        let cw = pb_ce.words();
+        assert_eq!(cw.len(), 16);
+        assert_eq!(cw[12], mthd_hdr_inc(SUBCH_COPY, gpfifo::WFI, 1));
+        assert_eq!(cw[13], gpfifo::WFI_SCOPE_ALL);
+        assert_eq!(cw[14], mthd_hdr_inc(SUBCH_COPY, gpfifo::NON_STALL_INTERRUPT, 1));
+        assert_eq!(cw[15], 0);
+
+        let mut pb_3d = PushBuf::new();
+        g3d::semaphore_release_64_notify(&mut pb_3d, 0x2_0000_0020, 99);
+        let gw = pb_3d.words();
+        assert_eq!(gw.len(), 16);
+        assert_eq!(gw[12], mthd_hdr_inc(SUBCH_3D, gpfifo::WFI, 1));
+        assert_eq!(gw[13], gpfifo::WFI_SCOPE_ALL);
+        assert_eq!(gw[14], 0x2001_0008);
+        assert_eq!(gw[15], 0);
     }
 }

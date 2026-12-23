@@ -27,6 +27,7 @@ pub const NNV_SEL_WAIT_FENCE: u32 = 8;
 pub const NNV_SEL_IMPORT_USER_RANGE: u32 = 9;
 pub const NNV_SEL_SYNC_BO: u32 = 10;
 pub const NNV_SEL_DEBUG_LOG: u32 = 11;
+pub const NNV_SEL_WAIT_SEM: u32 = 12;
 
 pub const NATIVE_NV_OPEN_TYPE_METAL: u32 = 0x4E56;
 pub const NATIVE_NV_BO_MEM_TYPE_FLAG: u32 = 0x8000_0000;
@@ -286,6 +287,25 @@ pub struct NativeNvidiaDebugLogReq {
 }
 
 #[repr(C)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct NativeNvidiaWaitSemReq {
+    pub hdr: NativeNvidiaHeader,
+    pub bo_handle: u32,
+    pub reserved: u32,
+    pub offset_bytes: u64,
+    pub target_value: u64,
+    pub timeout_ns: u64,
+}
+
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct NativeNvidiaWaitSemResp {
+    pub status: i32,
+    pub reserved: u32,
+    pub completed_value: u64,
+}
+
+#[repr(C)]
 #[derive(Clone, Copy)]
 pub struct NativeNvidiaFencePage {
     pub magic: u32,
@@ -389,6 +409,10 @@ const _: () = {
     assert!(size_of::<NativeNvidiaSyncBoReq>() <= NATIVE_NV_MIG_MAX_BYTES);
     assert!(size_of::<NativeNvidiaDebugLogReq>() == 256);
     assert!(size_of::<NativeNvidiaDebugLogReq>() <= NATIVE_NV_MIG_MAX_BYTES);
+    assert!(size_of::<NativeNvidiaWaitSemReq>() == 48);
+    assert!(size_of::<NativeNvidiaWaitSemReq>() <= NATIVE_NV_MIG_MAX_BYTES);
+    assert!(size_of::<NativeNvidiaWaitSemResp>() == 16);
+    assert!(size_of::<NativeNvidiaWaitSemResp>() <= NATIVE_NV_MIG_MAX_BYTES);
     assert!(size_of::<NativeNvidiaFencePage>() == 4096);
     assert!(size_of::<NgpMode>() == 40);
     assert!(size_of::<NgpPresent>() == 32);

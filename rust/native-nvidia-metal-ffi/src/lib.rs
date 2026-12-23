@@ -26,7 +26,7 @@ use backend_xnu_nvidia::transport::iokit::IoKitNvidiaTransport;
 use backend_xnu_nvidia::transport::IosurfaceImportDesc;
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 use backend_xnu_nvidia::{NvidiaXnuDevice, XnuNvidiaError};
-use pushbuf_nvidia::{ce, compute, encode_gpfifo_entry, g3d, tex, PushBuf, SUBCH_3D, SUBCH_COMPUTE, SUBCH_COPY};
+use pushbuf_nvidia::{ce, compute, encode_gpfifo_entry, g3d, gpfifo, tex, PushBuf, SUBCH_3D, SUBCH_COMPUTE, SUBCH_COPY};
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -437,6 +437,34 @@ pub extern "C" fn nnv_ffi_wait_fence(
     }
 }
 
+#[unsafe(no_mangle)]
+pub extern "C" fn nnv_ffi_wait_sem(
+    dev: *mut NnvDeviceHandle,
+    bo_handle: u32,
+    offset: u64,
+    target: u64,
+    timeout_ns: u64,
+) -> i32 {
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    {
+        catch_unwind(AssertUnwindSafe(|| {
+            let Some(h) = (unsafe { dev.as_mut() }) else {
+                return NNV_ERR_INVALID_ARG;
+            };
+            h.dev
+                .wait_sem(bo_handle, offset, target, timeout_ns)
+                .map(|_| NNV_OK)
+                .unwrap_or_else(map_err)
+        }))
+        .unwrap_or(NNV_ERR_HW_FAULT)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+    {
+        let _ = (dev, bo_handle, offset, target, timeout_ns);
+        NNV_ERR_UNSUPPORTED
+    }
+}
+
 fn write_pb(pb: &PushBuf, out_words: *mut u32, max_words: usize, out_word_count: *mut u32) -> i32 {
     let words = pb.words();
     if words.len() > max_words {
@@ -467,7 +495,7 @@ pub extern "C" fn nnv_ffi_encode_ce_copy_and_sem64(
     }
     let mut pb = PushBuf::new();
     ce::copy_linear(&mut pb, src_va, dst_va, len_bytes, true);
-    ce::semaphore_release_64(&mut pb, sem_va, sem_value);
+    ce::semaphore_release_64_notify(&mut pb, sem_va, sem_value);
     write_pb(&pb, out_words, max_words, out_word_count)
 }
 
@@ -487,7 +515,7 @@ pub extern "C" fn nnv_ffi_encode_ce_fill_and_sem64(
     }
     let mut pb = PushBuf::new();
     ce::fill_u32(&mut pb, dst_va, len_bytes, pattern, true);
-    ce::semaphore_release_64(&mut pb, sem_va, sem_value);
+    ce::semaphore_release_64_notify(&mut pb, sem_va, sem_value);
     write_pb(&pb, out_words, max_words, out_word_count)
 }
 
@@ -707,7 +735,7 @@ pub extern "C" fn nnv_ffi_encode_3d_clear_and_sem64(
     g3d::set_viewport_full(&mut pb, width, height);
     g3d::clear_color_target_rect(&mut pb, width, height, [r, g, b, a]);
     if sem_va != 0 {
-        g3d::semaphore_release_64(&mut pb, sem_va, sem_value);
+        g3d::semaphore_release_64_notify(&mut pb, sem_va, sem_value);
     }
     write_pb(&pb, out_words, max_words, out_word_count)
 }
@@ -779,7 +807,7 @@ pub extern "C" fn nnv_ffi_encode_3d_draw_and_sem64(
         g3d::draw_arrays(&mut pb, topology, first_vertex, vertex_count);
     }
     if sem_va != 0 {
-        g3d::semaphore_release_64(&mut pb, sem_va, sem_value);
+        g3d::semaphore_release_64_notify(&mut pb, sem_va, sem_value);
     }
     write_pb(&pb, out_words, max_words, out_word_count)
 }
@@ -1161,7 +1189,7 @@ pub extern "C" fn nnv_ffi_encode_3d_draw_ex_and_sem64(
         g3d::invalidate_shader_caches_wfi(&mut pb);
     }
     if p.sem_va != 0 {
-        g3d::semaphore_release_64(&mut pb, p.sem_va, p.sem_value);
+        g3d::semaphore_release_64_notify(&mut pb, p.sem_va, p.sem_value);
     }
     write_pb(&pb, out_words, max_words, out_word_count)
 }
@@ -1204,7 +1232,7 @@ pub extern "C" fn nnv_ffi_encode_ce_fill_2d_and_sem64(
         true,
     );
     if sem_va != 0 {
-        ce::semaphore_release_64(&mut pb, sem_va, sem_value);
+        ce::semaphore_release_64_notify(&mut pb, sem_va, sem_value);
     }
     write_pb(&pb, out_words, max_words, out_word_count)
 }
@@ -1231,7 +1259,7 @@ pub extern "C" fn nnv_ffi_encode_ce_copy_2d_and_sem64(
     pb.set_object(SUBCH_COPY, class_copy);
     ce::copy_2d(&mut pb, src_va, src_pitch, dst_va, dst_pitch, row_bytes, rows, true);
     if sem_va != 0 {
-        ce::semaphore_release_64(&mut pb, sem_va, sem_value);
+        ce::semaphore_release_64_notify(&mut pb, sem_va, sem_value);
     }
     write_pb(&pb, out_words, max_words, out_word_count)
 }
@@ -1277,7 +1305,7 @@ pub extern "C" fn nnv_ffi_encode_ce_copy_bl_pitch_and_sem64(
         true,
     );
     if sem_va != 0 {
-        ce::semaphore_release_64(&mut pb, sem_va, sem_value);
+        ce::semaphore_release_64_notify(&mut pb, sem_va, sem_value);
     }
     write_pb(&pb, out_words, max_words, out_word_count)
 }
@@ -1301,7 +1329,7 @@ pub extern "C" fn nnv_ffi_encode_ce_obj_copy_and_sem64(
     pb.set_object(SUBCH_COPY, class_copy);
     ce::copy_linear(&mut pb, src_va, dst_va, len_bytes, true);
     if sem_va != 0 {
-        ce::semaphore_release_64(&mut pb, sem_va, sem_value);
+        ce::semaphore_release_64_notify(&mut pb, sem_va, sem_value);
     }
     write_pb(&pb, out_words, max_words, out_word_count)
 }
@@ -1325,7 +1353,7 @@ pub extern "C" fn nnv_ffi_encode_ce_obj_fill_and_sem64(
     pb.set_object(SUBCH_COPY, class_copy);
     ce::fill_u32(&mut pb, dst_va, len_bytes, pattern, true);
     if sem_va != 0 {
-        ce::semaphore_release_64(&mut pb, sem_va, sem_value);
+        ce::semaphore_release_64_notify(&mut pb, sem_va, sem_value);
     }
     write_pb(&pb, out_words, max_words, out_word_count)
 }
@@ -1391,6 +1419,10 @@ pub extern "C" fn nnv_ffi_patch_and_encode_compute_qmd3_ex(
         compute::set_shader_local_memory(&mut pb, slm_va, slm_bytes_per_tpc as u64);
     }
     compute::dispatch_qmd(&mut pb, qmd_va);
+    if sem_va != 0 {
+        gpfifo::wfi(&mut pb, SUBCH_COMPUTE, true);
+        gpfifo::non_stall_interrupt(&mut pb, SUBCH_COMPUTE);
+    }
     write_pb(&pb, out_words, max_words, out_word_count)
 }
 

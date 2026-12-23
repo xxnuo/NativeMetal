@@ -114,6 +114,12 @@ int32_t nnv_ffi_wait_fence(
     uint64_t target_value,
     uint32_t timeout_ms,
     uint64_t *out_completed);
+int32_t nnv_ffi_wait_sem(
+    NnvDeviceHandle *dev,
+    uint32_t bo_handle,
+    uint64_t offset,
+    uint64_t target,
+    uint64_t timeout_ns);
 
 int32_t nnv_ffi_encode_ce_copy_and_sem64(
     uint32_t *out_words,
