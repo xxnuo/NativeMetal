@@ -33,6 +33,7 @@ pub const NATIVE_NV_BO_MEM_TYPE_FLAG: u32 = 0x8000_0000;
 
 pub const NNV_SYNC_FLAG_FOR_GPU: u32 = 1 << 0;
 pub const NNV_SYNC_FLAG_FOR_CPU: u32 = 1 << 1;
+pub const NNV_SYNC_FLAG_CPU_ONLY: u32 = 1 << 2;
 
 pub const NNV_OK: i32 = 0;
 pub const NNV_ERR_INVALID_ARG: i32 = -1;
@@ -50,6 +51,7 @@ pub const NNV_MEM_FLAG_BIG_PAGE_64K: u32 = 1 << 2;
 pub const NNV_MEM_FLAG_VOLATILE: u32 = 1 << 3;
 pub const NNV_MEM_FLAG_PRIVILEGED: u32 = 1 << 4;
 pub const NNV_MEM_FLAG_USER_VISIBLE: u32 = 1 << 5;
+pub const NNV_MEM_FLAG_GOP_SCANOUT: u32 = 1 << 6;
 
 pub const NNV_PAGE_SIZE_4K: u32 = 4096;
 pub const NNV_PAGE_SIZE_16K_XNU: u32 = 16384;

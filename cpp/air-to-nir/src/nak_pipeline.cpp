@@ -2335,6 +2335,76 @@ const char *nm_nak_compiler_revision(void) {
     return kNakRevision;
 }
 
+NmAirStatus nm_nak_shader_clone(const NmNakCompiledShader *src,
+                                NmNakCompiledShader *dst) {
+    if (!src || !dst) return NM_AIR_ERR_INVALID_ARGUMENT;
+    if (src == dst) return NM_AIR_OK;
+    std::memset(dst, 0, sizeof(*dst));
+
+    auto dup_raw = [](const void *ptr, size_t elem_size, size_t count, bool &oom) -> void * {
+        if (!ptr || count == 0) return nullptr;
+        void *p = std::malloc(elem_size * count);
+        if (!p) {
+            oom = true;
+            return nullptr;
+        }
+        std::memcpy(p, ptr, elem_size * count);
+        return p;
+    };
+    auto dup_cstr = [](const char *s, size_t len, bool &oom) -> char * {
+        if (!s) return nullptr;
+        const size_t n = (len > 0) ? len : std::strlen(s);
+        char *p = static_cast<char *>(std::malloc(n + 1));
+        if (!p) {
+            oom = true;
+            return nullptr;
+        }
+        if (n > 0) std::memcpy(p, s, n);
+        p[n] = '\0';
+        return p;
+    };
+
+    bool oom = false;
+    dst->meta = src->meta;
+    if (src->sass_bytes && src->sass_byte_count > 0) {
+        dst->sass_bytes = static_cast<uint8_t *>(dup_raw(src->sass_bytes, 1, src->sass_byte_count, oom));
+        dst->sass_byte_count = dst->sass_bytes ? src->sass_byte_count : 0;
+    }
+    if (src->asm_utf8) {
+        dst->asm_utf8 = dup_cstr(src->asm_utf8, src->asm_bytes, oom);
+        dst->asm_bytes = dst->asm_utf8 ? src->asm_bytes : 0;
+    }
+    if (src->nir_utf8) {
+        dst->nir_utf8 = dup_cstr(src->nir_utf8, src->nir_bytes, oom);
+        dst->nir_bytes = dst->nir_utf8 ? src->nir_bytes : 0;
+    }
+    if (src->error_detail_utf8) {
+        dst->error_detail_utf8 = dup_cstr(src->error_detail_utf8, 0, oom);
+    }
+
+    dst->bindings = static_cast<NmAirBinding *>(
+        dup_raw(src->bindings, sizeof(NmAirBinding), src->binding_count, oom));
+    dst->binding_count = dst->bindings ? src->binding_count : 0;
+    dst->inputs = static_cast<NmAirIoSlot *>(
+        dup_raw(src->inputs, sizeof(NmAirIoSlot), src->input_count, oom));
+    dst->input_count = dst->inputs ? src->input_count : 0;
+    dst->outputs = static_cast<NmAirIoSlot *>(
+        dup_raw(src->outputs, sizeof(NmAirIoSlot), src->output_count, oom));
+    dst->output_count = dst->outputs ? src->output_count : 0;
+    dst->func_constants = static_cast<NmAirFuncConstInfo *>(
+        dup_raw(src->func_constants, sizeof(NmAirFuncConstInfo), src->func_constant_count, oom));
+    dst->func_constant_count = dst->func_constants ? src->func_constant_count : 0;
+    dst->inline_samplers = static_cast<NmAirInlineSamplerInfo *>(
+        dup_raw(src->inline_samplers, sizeof(NmAirInlineSamplerInfo), src->inline_sampler_count, oom));
+    dst->inline_sampler_count = dst->inline_samplers ? src->inline_sampler_count : 0;
+
+    if (oom) {
+        nm_nak_shader_free(dst);
+        return NM_AIR_ERR_OUT_OF_MEMORY;
+    }
+    return NM_AIR_OK;
+}
+
 void nm_nak_shader_free(NmNakCompiledShader *shader) {
     if (!shader) return;
     std::free(shader->sass_bytes);

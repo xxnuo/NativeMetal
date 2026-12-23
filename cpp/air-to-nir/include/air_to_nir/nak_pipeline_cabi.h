@@ -128,6 +128,10 @@ NmAirStatus nm_nak_metallib_inspect_argument_buffer(const uint8_t *metallib_byte
                                                     NmAirInspectedArgBuf *out_argbuf);
 void        nm_nak_free_inspected_argument_buffer(NmAirInspectedArgBuf *argbuf);
 
+/* Thread-safe for concurrent calls sharing a single live NmNakCompiler* (matching Mesa NAK's
+ * immutable nak_compiler contract: each compile owns independent bitcode/NIR/NAK state while
+ * glsl_type singleton tables and fc_cache are mutex-guarded).
+ * Callers must keep `compiler` alive until all in-flight compile calls have returned. */
 NmAirStatus nm_nak_compile(NmNakCompiler *compiler,
                            const NmAirCompileRequest *req,
                            NmNakCompiledShader *out_shader);
@@ -137,6 +141,11 @@ NmAirStatus nm_nak_compile_linked(NmNakCompiler *compiler,
                                   const NmNakVaryingLink *vs_out_varyings,
                                   uint32_t vs_out_varying_count,
                                   NmNakCompiledShader *out_shader);
+
+/* Deep-copy an NmNakCompiledShader (SASS binary, optional asm/NIR/error text, and reflection
+ * tables) so coalesced concurrent callers own independent buffers freed via nm_nak_shader_free(). */
+NmAirStatus nm_nak_shader_clone(const NmNakCompiledShader *src,
+                                NmNakCompiledShader *dst);
 
 void        nm_nak_shader_free(NmNakCompiledShader *shader);
 

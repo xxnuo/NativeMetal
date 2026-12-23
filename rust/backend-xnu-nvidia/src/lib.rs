@@ -285,6 +285,42 @@ impl<T: NvidiaXnuTransport> NvidiaXnuDevice<T> {
         })
     }
 
+    pub fn import_gop_scanout(&mut self, size_bytes: u64) -> Result<MappedBo, XnuNvidiaError> {
+        if size_bytes == 0 || (size_bytes & 0xFFF) != 0 {
+            return Err(XnuNvidiaError::InvalidArgument("invalid GOP scanout size"));
+        }
+        let req = NativeNvidiaImportUserRangeReq {
+            hdr: NativeNvidiaHeader::new(
+                NNV_SEL_IMPORT_USER_RANGE,
+                core::mem::size_of::<NativeNvidiaImportUserRangeReq>(),
+            ),
+            user_addr: 0,
+            size_bytes,
+            mem_flags: NNV_MEM_FLAG_COHERENT | NNV_MEM_FLAG_VOLATILE | NNV_MEM_FLAG_GOP_SCANOUT,
+            page_size_bytes: NNV_PAGE_SIZE_4K,
+        };
+        let mut resp = NativeNvidiaImportUserRangeResp::default();
+        let got = self.transport.call_struct_method(
+            NNV_SEL_IMPORT_USER_RANGE,
+            as_bytes(&req),
+            as_bytes_mut(&mut resp),
+        )?;
+        if got < core::mem::size_of::<NativeNvidiaImportUserRangeResp>() {
+            return Err(XnuNvidiaError::ShortReply {
+                expected: core::mem::size_of::<NativeNvidiaImportUserRangeResp>(),
+                got,
+            });
+        }
+        if resp.status != NNV_OK {
+            return Err(XnuNvidiaError::AbiStatus(resp.status));
+        }
+        Ok(MappedBo {
+            handle: resp.bo_handle,
+            gpu_va: resp.gpu_va,
+            bytes: resp.mapped_bytes,
+        })
+    }
+
     pub fn sync_bo(
         &mut self,
         bo_handle: u32,
@@ -586,34 +622,47 @@ impl<T: NvidiaXnuTransport> NvidiaXnuDevice<T> {
             return Err(XnuNvidiaError::InvalidArgument("GOP mode bytes smaller than frame"));
         }
 
-        let (scanout_addr, scanout_size) = self.transport.gop_map_scanout()?;
-        if (scanout_addr & 0xFFF) != 0 || scanout_size < mode.bytes {
-            let _ = self.transport.gop_unmap_scanout(scanout_addr);
-            return Err(XnuNvidiaError::InvalidArgument("GOP scanout mapping misaligned or too small"));
-        }
-        let scanout_bo = match self.import_user_range(
-            scanout_addr,
-            mode.bytes,
-            NNV_MEM_FLAG_COHERENT | NNV_MEM_FLAG_USER_VISIBLE,
-            NNV_PAGE_SIZE_4K,
-        ) {
-            Ok(bo) => bo,
-            Err(e) => {
-                let _ = self.transport.gop_unmap_scanout(scanout_addr);
-                return Err(e);
+        // Prefer kernel-direct GOP scanout import (NNV_MEM_FLAG_GOP_SCANOUT, user_addr=0)
+        // so XNU imports the IODeviceMemory directly without bouncing through a userspace
+        // VM range or creating a cacheable alias; fall back to userspace mapping for mocks/older kernels.
+        let (scanout_addr, scanout_bo) = match self.import_gop_scanout(mode.bytes) {
+            Ok(bo) => (0u64, bo),
+            Err(_) => {
+                let (addr, scanout_size) = self.transport.gop_map_scanout()?;
+                if (addr & 0xFFF) != 0 || scanout_size < mode.bytes {
+                    let _ = self.transport.gop_unmap_scanout(addr);
+                    return Err(XnuNvidiaError::InvalidArgument(
+                        "GOP scanout mapping misaligned or too small",
+                    ));
+                }
+                let bo = match self.import_user_range(
+                    addr,
+                    mode.bytes,
+                    NNV_MEM_FLAG_COHERENT | NNV_MEM_FLAG_USER_VISIBLE,
+                    NNV_PAGE_SIZE_4K,
+                ) {
+                    Ok(bo) => bo,
+                    Err(e) => {
+                        let _ = self.transport.gop_unmap_scanout(addr);
+                        return Err(e);
+                    }
+                };
+                (addr, bo)
             }
         };
 
         let pb_alloc = match self.alloc_bo(
             GOP_CE_PB_BO_BYTES,
-            NNV_MEM_FLAG_COHERENT | NNV_MEM_FLAG_USER_VISIBLE,
+            NNV_MEM_FLAG_COHERENT | NNV_MEM_FLAG_USER_VISIBLE | NNV_MEM_FLAG_VOLATILE,
             NNV_PAGE_SIZE_4K,
         ) {
             Ok(a) => a,
             Err(e) => {
                 let _ = self.unmap_bo(scanout_bo.gpu_va, scanout_bo.bytes);
                 let _ = self.free_bo(scanout_bo.handle);
-                let _ = self.transport.gop_unmap_scanout(scanout_addr);
+                if scanout_addr != 0 {
+                    let _ = self.transport.gop_unmap_scanout(scanout_addr);
+                }
                 return Err(e);
             }
         };
@@ -622,14 +671,16 @@ impl<T: NvidiaXnuTransport> NvidiaXnuDevice<T> {
             NNV_PAGE_SIZE_4K,
             0,
             GOP_CE_PB_BO_BYTES,
-            NNV_MEM_FLAG_COHERENT | NNV_MEM_FLAG_USER_VISIBLE,
+            NNV_MEM_FLAG_COHERENT | NNV_MEM_FLAG_USER_VISIBLE | NNV_MEM_FLAG_VOLATILE,
         ) {
             Ok(m) => m,
             Err(e) => {
                 let _ = self.free_bo(pb_alloc.bo_handle);
                 let _ = self.unmap_bo(scanout_bo.gpu_va, scanout_bo.bytes);
                 let _ = self.free_bo(scanout_bo.handle);
-                let _ = self.transport.gop_unmap_scanout(scanout_addr);
+                if scanout_addr != 0 {
+                    let _ = self.transport.gop_unmap_scanout(scanout_addr);
+                }
                 return Err(e);
             }
         };
@@ -641,7 +692,9 @@ impl<T: NvidiaXnuTransport> NvidiaXnuDevice<T> {
                 let _ = self.free_bo(pb_bo.handle);
                 let _ = self.unmap_bo(scanout_bo.gpu_va, scanout_bo.bytes);
                 let _ = self.free_bo(scanout_bo.handle);
-                let _ = self.transport.gop_unmap_scanout(scanout_addr);
+                if scanout_addr != 0 {
+                    let _ = self.transport.gop_unmap_scanout(scanout_addr);
+                }
                 return Err(XnuNvidiaError::InvalidArgument("CE pushbuf CPU map too small"));
             }
             Err(e) => {
@@ -649,11 +702,22 @@ impl<T: NvidiaXnuTransport> NvidiaXnuDevice<T> {
                 let _ = self.free_bo(pb_bo.handle);
                 let _ = self.unmap_bo(scanout_bo.gpu_va, scanout_bo.bytes);
                 let _ = self.free_bo(scanout_bo.handle);
-                let _ = self.transport.gop_unmap_scanout(scanout_addr);
+                if scanout_addr != 0 {
+                    let _ = self.transport.gop_unmap_scanout(scanout_addr);
+                }
                 return Err(e);
             }
         };
         let _ = pb_cpu_size;
+        unsafe {
+            core::ptr::write_volatile((pb_cpu_addr + GOP_CE_PB_SEM_OFFSET) as *mut u64, 0u64);
+        }
+        let _ = self.sync_bo(
+            pb_bo.handle,
+            NNV_SYNC_FLAG_FOR_GPU | NNV_SYNC_FLAG_CPU_ONLY,
+            GOP_CE_PB_SEM_OFFSET,
+            64,
+        );
 
         let ce_channel = match self.create_channel(self.classes.copy, 64, fence_slot) {
             Ok(ch) => ch,
@@ -663,7 +727,9 @@ impl<T: NvidiaXnuTransport> NvidiaXnuDevice<T> {
                 let _ = self.free_bo(pb_bo.handle);
                 let _ = self.unmap_bo(scanout_bo.gpu_va, scanout_bo.bytes);
                 let _ = self.free_bo(scanout_bo.handle);
-                let _ = self.transport.gop_unmap_scanout(scanout_addr);
+                if scanout_addr != 0 {
+                    let _ = self.transport.gop_unmap_scanout(scanout_addr);
+                }
                 return Err(e);
             }
         };
@@ -766,7 +832,9 @@ impl<T: NvidiaXnuTransport> NvidiaXnuDevice<T> {
             .resolve_swap_import(session, swap)
             .map_err(|_| K_IO_RETURN_ERROR)?;
         let res = (|| -> Result<(), XnuNvidiaError> {
+            let t0 = Instant::now();
             self.sync_bo(src_bo.handle, NNV_SYNC_FLAG_FOR_GPU, 0, 0)?;
+            let t_src = Instant::now();
             session.fence_value = session.fence_value.wrapping_add(1).max(1);
             let fv = session.fence_value;
 
@@ -803,9 +871,65 @@ impl<T: NvidiaXnuTransport> NvidiaXnuDevice<T> {
                     words.len(),
                 );
             }
-            self.sync_bo(session.pb_bo.handle, NNV_SYNC_FLAG_FOR_GPU, 0, 0)?;
+            let pb_sync_len = (pb_bytes + 63) & !63;
+            self.sync_bo(
+                session.pb_bo.handle,
+                NNV_SYNC_FLAG_FOR_GPU | NNV_SYNC_FLAG_CPU_ONLY,
+                0,
+                pb_sync_len,
+            )?;
             self.submit_pushbuf(&session.ce_channel, session.pb_bo.gpu_va, &pb, fv)?;
-            let _ = self.wait_fence(session.ce_channel.fence_slot, fv, wait_timeout)?;
+            // Poll the actual CE 64-bit release semaphore in pb_bo (PTE.VOL=1, SYSMEMBAR)
+            // instead of the kernel fence_page (which is never updated by CE hardware).
+            let sem_ptr = (session.pb_cpu_addr + GOP_CE_PB_SEM_OFFSET) as *const u64;
+            let deadline = Instant::now() + wait_timeout;
+            let mut polls: u32 = 0;
+            let mut completed = false;
+            loop {
+                let _ = self.sync_bo(
+                    session.pb_bo.handle,
+                    NNV_SYNC_FLAG_FOR_CPU | NNV_SYNC_FLAG_CPU_ONLY,
+                    GOP_CE_PB_SEM_OFFSET,
+                    64,
+                );
+                fence(Ordering::Acquire);
+                let got = unsafe { read_volatile(sem_ptr) };
+                if got >= fv {
+                    completed = true;
+                    break;
+                }
+                if Instant::now() >= deadline {
+                    break;
+                }
+                polls = polls.saturating_add(1);
+                if polls <= 16 {
+                    for _ in 0..16 {
+                        core::hint::spin_loop();
+                    }
+                } else if polls <= 64 {
+                    std::thread::yield_now();
+                } else {
+                    std::thread::sleep(Duration::from_micros(100));
+                }
+            }
+            if !completed {
+                return Err(XnuNvidiaError::Timeout);
+            }
+            let t_ce = Instant::now();
+            // Flush GA10B L2 to DRAM so NVDisplay NISO scanout reads fresh pixels immediately.
+            let _ = self.sync_bo(session.scanout_bo.handle, NNV_SYNC_FLAG_FOR_CPU, 0, 0);
+            let t_l2 = Instant::now();
+            if fv == 1 || (fv % 120) == 0 {
+                let msg = format!(
+                    "fb-gpu CE swap #{} total={}us src={}us ce={}us l2={}us",
+                    fv,
+                    t_l2.duration_since(t0).as_micros(),
+                    t_src.duration_since(t0).as_micros(),
+                    t_ce.duration_since(t_src).as_micros(),
+                    t_l2.duration_since(t_ce).as_micros(),
+                );
+                self.debug_log(&msg);
+            }
             Ok(())
         })();
 
@@ -881,7 +1005,9 @@ impl<T: NvidiaXnuTransport> NvidiaXnuDevice<T> {
         let _ = self.free_bo(session.pb_bo.handle);
         let _ = self.unmap_bo(session.scanout_bo.gpu_va, session.scanout_bo.bytes);
         let _ = self.free_bo(session.scanout_bo.handle);
-        let _ = self.transport.gop_unmap_scanout(session.scanout_cpu_addr);
+        if session.scanout_cpu_addr != 0 {
+            let _ = self.transport.gop_unmap_scanout(session.scanout_cpu_addr);
+        }
     }
 }
 
@@ -1078,7 +1204,7 @@ mod tests {
                     output[..b.len()].copy_from_slice(b);
                     Ok(b.len())
                 }
-                NNV_SEL_FREE_BO | NNV_SEL_UNMAP_BO | NNV_SEL_DESTROY_CHANNEL => Ok(0),
+                NNV_SEL_FREE_BO | NNV_SEL_UNMAP_BO | NNV_SEL_DESTROY_CHANNEL | NNV_SEL_DEBUG_LOG => Ok(0),
                 _ => Err(XnuNvidiaError::Unsupported("unknown selector")),
             }
         }
@@ -1167,7 +1293,9 @@ mod tests {
         completed: Vec<(u64, u32)>,
         submitted_dwords: Vec<Vec<u32>>,
         imports: u32,
+        direct_gop_imports: u32,
         syncs: u32,
+        sync_for_cpu: u32,
     }
 
     impl CeHandoffMock {
@@ -1185,7 +1313,9 @@ mod tests {
                 completed: Vec::new(),
                 submitted_dwords: Vec::new(),
                 imports: 0,
+                direct_gop_imports: 0,
                 syncs: 0,
+                sync_for_cpu: 0,
             }
         }
     }
@@ -1250,12 +1380,15 @@ mod tests {
                 NNV_SEL_IMPORT_USER_RANGE => {
                     self.imports += 1;
                     let req = unsafe { core::ptr::read_unaligned(input.as_ptr().cast::<NativeNvidiaImportUserRangeReq>()) };
+                    if (req.mem_flags & NNV_MEM_FLAG_GOP_SCANOUT) != 0 && req.user_addr == 0 {
+                        self.direct_gop_imports += 1;
+                    }
                     let h = self.next_handle;
                     self.next_handle += 1;
                     let va = self.next_va;
                     self.next_va += 0x100_0000;
                     let r = NativeNvidiaImportUserRangeResp {
-                        status: 0,
+                        status: NNV_OK,
                         bo_handle: h,
                         gpu_va: va,
                         mapped_bytes: req.size_bytes,
@@ -1266,6 +1399,12 @@ mod tests {
                 }
                 NNV_SEL_SYNC_BO => {
                     self.syncs += 1;
+                    let req = unsafe { core::ptr::read_unaligned(input.as_ptr().cast::<NativeNvidiaSyncBoReq>()) };
+                    if (req.sync_flags & NNV_SYNC_FLAG_FOR_CPU) != 0
+                        && (req.sync_flags & NNV_SYNC_FLAG_CPU_ONLY) == 0
+                    {
+                        self.sync_for_cpu += 1;
+                    }
                     let r = NativeNvidiaSyncBoResp { status: 0, reserved: 0 };
                     let b = as_bytes(&r);
                     output[..b.len()].copy_from_slice(b);
@@ -1293,6 +1432,14 @@ mod tests {
                     let slice = unsafe { core::slice::from_raw_parts(ptr, dwords_cnt) };
                     self.submitted_dwords.push(slice.to_vec());
                     self.fence_box.completed[59] = req.fence_value;
+                    unsafe {
+                        let sem_ptr = self
+                            .pb_mem
+                            .as_mut_ptr()
+                            .add(GOP_CE_PB_SEM_OFFSET as usize)
+                            .cast::<u64>();
+                        core::ptr::write_volatile(sem_ptr, req.fence_value);
+                    }
                     let r = NativeNvidiaSubmitResp {
                         status: 0,
                         gp_put: self.submitted_dwords.len() as u32,
@@ -1302,7 +1449,7 @@ mod tests {
                     output[..b.len()].copy_from_slice(b);
                     Ok(b.len())
                 }
-                NNV_SEL_FREE_BO | NNV_SEL_UNMAP_BO | NNV_SEL_DESTROY_CHANNEL => Ok(0),
+                NNV_SEL_FREE_BO | NNV_SEL_UNMAP_BO | NNV_SEL_DESTROY_CHANNEL | NNV_SEL_DEBUG_LOG => Ok(0),
                 _ => Err(XnuNvidiaError::Unsupported("unexpected selector")),
             }
         }
@@ -1357,6 +1504,7 @@ mod tests {
         let mut session = dev.begin_gop_ce_session(59).unwrap();
         assert_eq!(session.mode().stride, 8192);
         assert_eq!(dev.transport.imports, 1); // scanout imported once
+        assert_eq!(dev.transport.direct_gop_imports, 1); // used kernel-direct GOP_SCANOUT import
 
         // Swap 1: 1920x1080 BGRA, src stride 7680 -> dst stride 8192 (uses CE copy_2d)
         dev.transport.swaps.push_back(NgpSwap {
@@ -1400,6 +1548,7 @@ mod tests {
         assert_eq!(stats.failed, 1);
         assert_eq!(stats.last_sequence, 3);
         assert_eq!(dev.transport.imports, 2); // scanout + cached id 7
+        assert_eq!(dev.transport.sync_for_cpu, 2); // L2 flushed after each presented CE swap
         assert_eq!(session.cached_import_count(), 1);
         assert_eq!(
             dev.transport.completed,

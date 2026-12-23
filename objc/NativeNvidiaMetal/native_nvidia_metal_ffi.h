@@ -139,8 +139,9 @@ void nnv_ffi_encode_gpfifo_entry(
     int32_t no_prefetch,
     NnvGpfifoEntry *out_entry);
 
-#define NNV_SYNC_FLAG_FOR_GPU 1U
-#define NNV_SYNC_FLAG_FOR_CPU 2U
+#define NNV_SYNC_FLAG_FOR_GPU  1U
+#define NNV_SYNC_FLAG_FOR_CPU  2U
+#define NNV_SYNC_FLAG_CPU_ONLY 4U
 
 int32_t nnv_ffi_map_bo_cpu(
     NnvDeviceHandle *dev,

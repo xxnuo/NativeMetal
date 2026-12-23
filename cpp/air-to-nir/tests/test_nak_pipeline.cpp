@@ -5,14 +5,17 @@
 #include "air_to_nir/nak_pipeline_cabi.h"
 #include "cleanroom_sibling_mtlb_fixture.hpp"
 
+#include <atomic>
 #include <cassert>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <dirent.h>
+#include <filesystem>
 #include <fstream>
 #include <string>
 #include <sys/stat.h>
+#include <thread>
 #include <unistd.h>
 #include <vector>
 
@@ -548,9 +551,70 @@ int main(int argc, char **argv) {
                      "linked FS SASS must not interpolate a[0x80]");
         std::printf("[PASS] VS->FS named varying linkage: v_texcoord0->0, v_color->1 (IPA a[0x90])\n");
 
+        // 4. Shader clone + concurrent multi-threaded nm_nak_compile_cached_linked sharing one NmNakCompiler*
+        NmNakCompiledShader fsh_clone{};
+        check_or_die(nm_nak_shader_clone(&fsh, &fsh_clone) == NM_AIR_OK, "nm_nak_shader_clone");
+        check_or_die(fsh_clone.sass_byte_count == fsh.sass_byte_count &&
+                     fsh_clone.sass_bytes != fsh.sass_bytes &&
+                     std::memcmp(fsh_clone.sass_bytes, fsh.sass_bytes, fsh.sass_byte_count) == 0,
+                     "cloned SASS independent & identical");
+        check_or_die(fsh_clone.input_count == fsh.input_count, "cloned input count");
+        nm_nak_shader_free(&fsh_clone);
+
         nm_nak_shader_free(&vsh);
         nm_nak_shader_free(&fsh);
         nm_nak_compiler_destroy(comp);
+    }
+
+    // 4b. Multi-threaded parallel nm_nak_compile_cached_linked sharing one live NmNakCompiler*
+    {
+        NmNakCompiler *comp = nullptr;
+        check_or_die(nm_nak_compiler_create(NM_AIR_CHIP_NVIDIA_GA10B, &comp) == NM_AIR_OK, "mt comp create");
+        const auto mtlb = nm_test_fixture::build_synthetic_mtlb({
+            {"fc_spec_fs", 1, nm_test_fixture::kBcFcSpecialized, sizeof(nm_test_fixture::kBcFcSpecialized), true},
+        });
+        const std::filesystem::path cdir = std::filesystem::path("/home/xxnuo/projects/UniXNU/.tmp/test-nak-mt-cache");
+        std::filesystem::remove_all(cdir);
+        std::atomic<int> failures{0};
+        std::vector<std::thread> threads;
+        for (int t = 0; t < 4; ++t) {
+            threads.emplace_back([&, t]() {
+                NmAirFuncConstValue fc{};
+                fc.index = 0;
+                fc.type = NM_AIR_FC_UINT32;
+                fc.size = 4;
+                const uint32_t fc_val = static_cast<uint32_t>(t % 2);
+                std::memcpy(fc.data, &fc_val, 4);
+
+                NmAirCompileRequest req{};
+                req.metallib_bytes = mtlb.data();
+                req.metallib_size = mtlb.size();
+                req.function_name = "fc_spec_fs";
+                req.func_constants = &fc;
+                req.func_constant_count = 1;
+
+                NmNakCompiledShader out{};
+                int hit = 0;
+                NmAirStatus st = nm_nak_compile_cached_linked(comp, cdir.c_str(), &req, nullptr, 0, &out, &hit);
+                if (st != NM_AIR_OK || !out.sass_bytes || out.sass_byte_count == 0) {
+                    failures.fetch_add(1);
+                } else {
+                    NmNakCompiledShader dup{};
+                    if (nm_nak_shader_clone(&out, &dup) != NM_AIR_OK ||
+                        dup.sass_byte_count != out.sass_byte_count ||
+                        std::memcmp(dup.sass_bytes, out.sass_bytes, out.sass_byte_count) != 0) {
+                        failures.fetch_add(1);
+                    }
+                    nm_nak_shader_free(&dup);
+                }
+                nm_nak_shader_free(&out);
+            });
+        }
+        for (auto &th : threads) th.join();
+        check_or_die(failures.load() == 0, "parallel nm_nak_compile_cached_linked failed");
+        std::filesystem::remove_all(cdir);
+        nm_nak_compiler_destroy(comp);
+        std::printf("[PASS] 4-thread parallel nm_nak_compile_cached_linked + nm_nak_shader_clone\n");
     }
 
     std::printf("ALL NAK PIPELINE TESTS PASSED\n");
