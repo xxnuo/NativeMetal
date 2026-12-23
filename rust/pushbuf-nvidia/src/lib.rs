@@ -213,7 +213,15 @@ impl PushBuf {
 pub mod gpfifo {
     use super::*;
     pub const NON_STALL_INTERRUPT: u32 = 0x0020;
+    pub const MEM_OP_A: u32 = 0x0028;
+    pub const MEM_OP_B: u32 = 0x002c;
+    pub const MEM_OP_C: u32 = 0x0030;
+    pub const MEM_OP_D: u32 = 0x0034;
+    pub const SET_REFERENCE: u32 = 0x0050;
     pub const SEM_ADDR_LO: u32 = 0x005c;
+    pub const MEM_OP_D_OP_SHIFT: u32 = 27;
+    pub const MEM_OP_MEMBAR: u32 = 0x05;
+    pub const MEM_OP_L2_SYSMEM_INVALIDATE: u32 = 0x0e;
     pub const SEM_ADDR_HI: u32 = 0x0060;
     pub const SEM_PAYLOAD_LO: u32 = 0x0064;
     pub const SEM_PAYLOAD_HI: u32 = 0x0068;
@@ -237,6 +245,21 @@ pub mod gpfifo {
     /// Raise engine non-stalling notify interrupt (`NVC56F_NON_STALL_INTERRUPT`, method `0x0020`).
     pub fn non_stall_interrupt(pb: &mut PushBuf, subch: u32) {
         pb.mthd1(subch, NON_STALL_INTERRUPT, 0);
+    }
+
+    /// Emit `NVC56F_SET_REFERENCE` (method `0x0050`): WFI + SYS_MEMBAR on pre-Hopper/Ampere (`nvk`).
+    pub fn set_reference(pb: &mut PushBuf, subch: u32, val: u32) {
+        pb.mthd1(subch, SET_REFERENCE, val);
+    }
+
+    /// Emit `NVC56F_MEM_OP_A..D` (`0x0028..0x0034`).
+    pub fn mem_op(pb: &mut PushBuf, subch: u32, op: u32) {
+        pb.inc(subch, MEM_OP_A, &[0, 0, 0, op << MEM_OP_D_OP_SHIFT]);
+    }
+
+    /// In-band GPU L2 sysmem clean-line invalidate (`NVC76F_MEM_OP_D_OPERATION_L2_SYSMEM_INVALIDATE`).
+    pub fn l2_sysmem_invalidate(pb: &mut PushBuf, subch: u32) {
+        mem_op(pb, subch, MEM_OP_L2_SYSMEM_INVALIDATE);
     }
 
     pub fn semaphore_release_64_ex(
@@ -544,6 +567,7 @@ pub mod ce {
 
     /// Release 64-bit CE semaphore, then host WFI + `NON_STALL_INTERRUPT` to wake kernel waiters.
     pub fn semaphore_release_64_notify(pb: &mut PushBuf, sem_va: u64, value: u64) {
+        gpfifo::set_reference(pb, SUBCH_COPY, 0);
         semaphore_release_64(pb, sem_va, value);
         gpfifo::wfi(pb, SUBCH_COPY, true);
         gpfifo::non_stall_interrupt(pb, SUBCH_COPY);
@@ -1609,6 +1633,8 @@ pub mod g3d {
 
     /// Release 64-bit 3D semaphore, then host WFI + `NON_STALL_INTERRUPT` to wake kernel waiters.
     pub fn semaphore_release_64_notify(pb: &mut PushBuf, sem_va: u64, value: u64) {
+        gpfifo::wfi(pb, SUBCH_3D, true);
+        gpfifo::set_reference(pb, SUBCH_3D, 0);
         semaphore_release_64(pb, sem_va, value);
         gpfifo::wfi(pb, SUBCH_3D, true);
         gpfifo::non_stall_interrupt(pb, SUBCH_3D);
@@ -2621,19 +2647,28 @@ mod tests {
         let mut pb_ce = PushBuf::new();
         ce::semaphore_release_64_notify(&mut pb_ce, 0x2_0000_0010, 42);
         let cw = pb_ce.words();
-        assert_eq!(cw.len(), 16);
-        assert_eq!(cw[12], mthd_hdr_inc(SUBCH_COPY, gpfifo::WFI, 1));
-        assert_eq!(cw[13], gpfifo::WFI_SCOPE_ALL);
-        assert_eq!(cw[14], mthd_hdr_inc(SUBCH_COPY, gpfifo::NON_STALL_INTERRUPT, 1));
-        assert_eq!(cw[15], 0);
+        assert_eq!(cw.len(), 18);
+        assert_eq!(cw[0], mthd_hdr_inc(SUBCH_COPY, gpfifo::SET_REFERENCE, 1));
+        assert_eq!(cw[1], 0);
+        assert_eq!(cw[14], mthd_hdr_inc(SUBCH_COPY, gpfifo::WFI, 1));
+        assert_eq!(cw[15], gpfifo::WFI_SCOPE_ALL);
+        assert_eq!(cw[16], mthd_hdr_inc(SUBCH_COPY, gpfifo::NON_STALL_INTERRUPT, 1));
+        assert_eq!(cw[17], 0);
 
         let mut pb_3d = PushBuf::new();
         g3d::semaphore_release_64_notify(&mut pb_3d, 0x2_0000_0020, 99);
         let gw = pb_3d.words();
-        assert_eq!(gw.len(), 16);
-        assert_eq!(gw[12], mthd_hdr_inc(SUBCH_3D, gpfifo::WFI, 1));
-        assert_eq!(gw[13], gpfifo::WFI_SCOPE_ALL);
-        assert_eq!(gw[14], 0x2001_0008);
-        assert_eq!(gw[15], 0);
+        assert_eq!(gw.len(), 20);
+        assert_eq!(gw[0], mthd_hdr_inc(SUBCH_3D, gpfifo::WFI, 1));
+        assert_eq!(gw[2], mthd_hdr_inc(SUBCH_3D, gpfifo::SET_REFERENCE, 1));
+        assert_eq!(gw[16], mthd_hdr_inc(SUBCH_3D, gpfifo::WFI, 1));
+        assert_eq!(gw[17], gpfifo::WFI_SCOPE_ALL);
+        assert_eq!(gw[18], 0x2001_0008);
+        assert_eq!(gw[19], 0);
+
+        let mut pb_inval = PushBuf::new();
+        gpfifo::l2_sysmem_invalidate(&mut pb_inval, SUBCH_3D);
+        let iw = pb_inval.words();
+        assert_eq!(iw, &[mthd_hdr_inc(SUBCH_3D, gpfifo::MEM_OP_A, 4), 0, 0, 0, gpfifo::MEM_OP_L2_SYSMEM_INVALIDATE << 27]);
     }
 }

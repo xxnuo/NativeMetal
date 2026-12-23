@@ -889,14 +889,20 @@ impl<T: NvidiaXnuTransport> NvidiaXnuDevice<T> {
             .resolve_swap_import(session, swap)
             .map_err(|_| K_IO_RETURN_ERROR)?;
         let res = (|| -> Result<(), XnuNvidiaError> {
+            let inband_l2 = (self.caps.io_coherent & NNV_CAPS_IOCOH_NO_CPU_CMO) != 0;
             let t0 = Instant::now();
-            self.sync_bo(src_bo.handle, NNV_SYNC_FLAG_FOR_GPU, 0, 0)?;
+            if !inband_l2 {
+                self.sync_bo(src_bo.handle, NNV_SYNC_FLAG_FOR_GPU, 0, 0)?;
+            }
             let t_src = Instant::now();
             session.fence_value = session.fence_value.wrapping_add(1).max(1);
             let fv = session.fence_value;
 
             let mut pb = PushBuf::with_capacity(64);
             pb.set_object(SUBCH_COPY, self.classes.copy);
+            if inband_l2 {
+                pushbuf_nvidia::gpfifo::l2_sysmem_invalidate(&mut pb, SUBCH_COPY);
+            }
             if swap.stride == session.mode.stride && row_bytes as u64 == session.mode.stride {
                 let total = row_bytes
                     .checked_mul(swap.height)
@@ -992,8 +998,11 @@ impl<T: NvidiaXnuTransport> NvidiaXnuDevice<T> {
                 return Err(XnuNvidiaError::Timeout);
             }
             let t_ce = Instant::now();
-            // Flush GA10B L2 to DRAM so NVDisplay NISO scanout reads fresh pixels immediately.
-            let _ = self.sync_bo(session.scanout_bo.handle, NNV_SYNC_FLAG_FOR_CPU, 0, 0);
+            // When inband_l2 is active, scanout_bo is PTE.VOL=1 (bypasses L2) and CE copy + sem64
+            // already ran FLUSH_ENABLE + SET_REFERENCE(0) (SYS_MEMBAR), so no kernel L2 flush is needed.
+            if !inband_l2 {
+                let _ = self.sync_bo(session.scanout_bo.handle, NNV_SYNC_FLAG_FOR_CPU, 0, 0);
+            }
             let t_l2 = Instant::now();
             if fv == 1 || (fv % 120) == 0 {
                 let msg = format!(
