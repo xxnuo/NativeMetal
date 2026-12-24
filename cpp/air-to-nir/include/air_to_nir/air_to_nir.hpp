@@ -52,6 +52,9 @@ struct LoweringOptions {
     bool binning_pass = false;
     bool capture_nir = false;
     bool capture_disasm = false;
+    bool use_nv_tensor_hmma = false;      // Lower simdgroup_matrix_8x8 FP16 MMA to NVIDIA SM75+ HMMA + MOVM
+    bool native_32_lane_subgroup = false; // Hardware warp is natively 32 lanes (NVIDIA); no virtual-sgm restrictions
+    bool allow_64bit_buf_offset = false;  // Preserve 64-bit GEP byte_offset for >4 GiB Device/Constant buffers (NVIDIA NAK)
     uint32_t raster_sample_count = 1u;
     uint32_t local_size_override[3] = {0, 0, 0};
     uint32_t global_addr_buffer_mask = 0u;

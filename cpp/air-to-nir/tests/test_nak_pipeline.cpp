@@ -42,6 +42,8 @@ struct ModBuilder {
     }
     uint32_t t_void() { AirType t; t.kind = TypeKind::Void; return add_type(t); }
     uint32_t t_int(uint32_t b) { AirType t; t.kind = TypeKind::Integer; t.bit_width = b; return add_type(t); }
+    uint32_t t_half() { AirType t; t.kind = TypeKind::Half; return add_type(t); }
+    uint32_t t_bf16() { AirType t; t.kind = TypeKind::BFloat16; return add_type(t); }
     uint32_t t_float() { AirType t; t.kind = TypeKind::Float; return add_type(t); }
     uint32_t t_vec(uint32_t elem, uint64_t n) { AirType t; t.kind = TypeKind::Vector; t.elem_type = elem; t.count = n; return add_type(t); }
     uint32_t t_ptr(uint32_t elem, uint32_t as) { AirType t; t.kind = TypeKind::Pointer; t.elem_type = elem; t.addr_space = as; return add_type(t); }
@@ -50,6 +52,30 @@ struct ModBuilder {
     }
     uint32_t t_fn(uint32_t ret, std::vector<uint32_t> params) {
         AirType t; t.kind = TypeKind::Function; t.elem_type = ret; t.fields = std::move(params); return add_type(t);
+    }
+    uint32_t add_const_int(uint32_t tid, uint64_t v) {
+        AirConstant c; c.kind = ValueKind::ConstInt; c.type_id = tid; c.int_val = v;
+        const uint32_t cidx = static_cast<uint32_t>(mod.constants.size());
+        mod.constants.push_back(c);
+        const uint32_t vid = static_cast<uint32_t>(mod.values.size());
+        mod.values.push_back(AirValueRef{ValueKind::ConstInt, tid, cidx});
+        return vid;
+    }
+    uint32_t add_const_vec_u64(uint32_t vtid, std::vector<uint64_t> data) {
+        AirConstant c; c.kind = ValueKind::ConstDataSeq; c.type_id = vtid; c.data = std::move(data);
+        const uint32_t cidx = static_cast<uint32_t>(mod.constants.size());
+        mod.constants.push_back(c);
+        const uint32_t vid = static_cast<uint32_t>(mod.values.size());
+        mod.values.push_back(AirValueRef{ValueKind::ConstDataSeq, vtid, cidx});
+        return vid;
+    }
+    uint32_t add_const_half_zero(uint32_t tid) {
+        AirConstant c; c.kind = ValueKind::ConstFloat; c.type_id = tid; c.int_val = 0;
+        const uint32_t cidx = static_cast<uint32_t>(mod.constants.size());
+        mod.constants.push_back(c);
+        const uint32_t vid = static_cast<uint32_t>(mod.values.size());
+        mod.values.push_back(AirValueRef{ValueKind::ConstFloat, tid, cidx});
+        return vid;
     }
     uint32_t add_const_float(uint32_t tid, float fval) {
         uint32_t bits = 0; std::memcpy(&bits, &fval, 4);
@@ -68,7 +94,7 @@ struct ModBuilder {
         mod.values.push_back(AirValueRef{ValueKind::ConstUndef, tid, cidx});
         return vid;
     }
-    uint32_t add_func(const std::string &name, uint32_t fn_tid) {
+    uint32_t add_func(const std::string &name, uint32_t fn_tid, bool is_decl = false) {
         const uint32_t p_tid = t_ptr(fn_tid, 0);
         const uint32_t fidx = static_cast<uint32_t>(mod.functions.size());
         const uint32_t vid = static_cast<uint32_t>(mod.values.size());
@@ -77,7 +103,7 @@ struct ModBuilder {
         fn.value_id = vid;
         fn.func_type_id = fn_tid;
         fn.ptr_type_id = p_tid;
-        fn.is_declaration = false;
+        fn.is_declaration = is_decl;
         mod.functions.push_back(std::move(fn));
         mod.values.push_back(AirValueRef{ValueKind::Function, p_tid, fidx});
         return fidx;
@@ -615,6 +641,273 @@ int main(int argc, char **argv) {
         std::filesystem::remove_all(cdir);
         nm_nak_compiler_destroy(comp);
         std::printf("[PASS] 4-thread parallel nm_nak_compile_cached_linked + nm_nak_shader_clone\n");
+    }
+
+    // 5. Ampere SM87 Tensor Core HMMA + MOVM + M-fusion + K-fusion + NNV_TENSOR_HMMA A/B toggle
+    {
+        auto count_occ = [](const char *hay, const char *needle) -> int {
+            if (!hay || !needle) return 0;
+            std::string s(hay);
+            int c = 0;
+            size_t pos = 0, n = std::strlen(needle);
+            while ((pos = s.find(needle, pos)) != std::string::npos) {
+                ++c;
+                pos += n;
+            }
+            return c;
+        };
+
+        auto build_sgm_tile_cs = [&](ModBuilder &mb, bool f16_acc, bool transpose_b,
+                                     bool two_m_tiles, bool two_k_steps, bool with_simd_sum) -> AirEntryPointMeta {
+            const uint32_t tv = mb.t_void();
+            const uint32_t ti64 = mb.t_int(64);
+            const uint32_t tv2i64 = mb.t_vec(ti64, 2);
+            const uint32_t tf16 = mb.t_half();
+            const uint32_t tf32 = mb.t_float();
+            const uint32_t tacc_elem = f16_acc ? tf16 : tf32;
+            const uint32_t tmat_ab = mb.t_vec(tf16, 64);
+            const uint32_t tmat_c = mb.t_vec(tacc_elem, 64);
+            const uint32_t tp_ab = mb.t_ptr(tf16, 1);
+            const uint32_t tp_c = mb.t_ptr(tacc_elem, 1);
+
+            const uint32_t fn_init = mb.add_func(
+                f16_acc ? "air.simdgroup_matrix_8x8_init_filled.v64f16.f16"
+                        : "air.simdgroup_matrix_8x8_init_filled.v64f32.f32",
+                mb.t_fn(tmat_c, {tacc_elem}), true);
+            const uint32_t fn_ld = mb.add_func(
+                "air.simdgroup_matrix_8x8_load.v64f16.p1f16",
+                mb.t_fn(tmat_ab, {tp_ab, tv2i64, tv2i64, tv2i64}), true);
+            const uint32_t fn_mac = mb.add_func(
+                f16_acc ? "air.simdgroup_matrix_8x8_multiply_accumulate.v64f16.v64f16.v64f16.v64f16"
+                        : "air.simdgroup_matrix_8x8_multiply_accumulate.v64f32.v64f16.v64f16.v64f32",
+                mb.t_fn(tmat_c, {tmat_ab, tmat_ab, tmat_c}), true);
+            const uint32_t fn_st = mb.add_func(
+                f16_acc ? "air.simdgroup_matrix_8x8_store.v64f16.p1f16"
+                        : "air.simdgroup_matrix_8x8_store.v64f32.p1f32",
+                mb.t_fn(tv, {tmat_c, tp_c, tv2i64, tv2i64, tv2i64}), true);
+            const uint32_t fn_sum = with_simd_sum
+                ? mb.add_func("air.simd_sum.f32", mb.t_fn(tf32, {tf32}), true)
+                : UINT32_MAX;
+
+            const uint32_t c_zero = f16_acc ? mb.add_const_half_zero(tf16) : mb.add_const_float(tf32, 0.0f);
+            const uint32_t c_one_f32 = mb.add_const_float(tf32, 1.0f);
+            const uint32_t c_bounds = mb.add_const_vec_u64(tv2i64, {16, 16});
+            const uint32_t c_stride_rm = mb.add_const_vec_u64(tv2i64, {1, 16});
+            const uint32_t c_stride_cm = mb.add_const_vec_u64(tv2i64, {16, 1});
+            const uint32_t c_orig00 = mb.add_const_vec_u64(tv2i64, {0, 0});
+            const uint32_t c_orig08 = mb.add_const_vec_u64(tv2i64, {0, 8});
+            const uint32_t c_orig80 = mb.add_const_vec_u64(tv2i64, {8, 0});
+            const uint32_t c_orig88 = mb.add_const_vec_u64(tv2i64, {8, 8});
+
+            const uint32_t fidx = mb.add_func("sgm_tensor_cs", mb.t_fn(tv, {tp_ab, tp_ab, tp_c}));
+            mb.begin_func_body(fidx);
+            const uint32_t pA = mb.mod.functions[fidx].arg_value_ids[0];
+            const uint32_t pB = mb.mod.functions[fidx].arg_value_ids[1];
+            const uint32_t pC = mb.mod.functions[fidx].arg_value_ids[2];
+
+            auto emit_call = [&](uint32_t callee_fidx, uint32_t rtid, std::vector<uint32_t> ops, bool has_res = true) {
+                AirInst ci;
+                ci.kind = InstKind::Call;
+                ci.type_id = rtid;
+                ci.callee_val_id = mb.mod.functions[callee_fidx].value_id;
+                ci.operands = std::move(ops);
+                return mb.emit(fidx, 0, std::move(ci), has_res);
+            };
+
+            uint32_t init_scalar = c_zero;
+            if (with_simd_sum) {
+                init_scalar = emit_call(fn_sum, tf32, {c_one_f32});
+            }
+            uint32_t acc0 = emit_call(fn_init, tmat_c, {init_scalar});
+            uint32_t acc1 = two_m_tiles ? emit_call(fn_init, tmat_c, {c_zero}) : 0u;
+
+            const uint32_t b_stride = transpose_b ? c_stride_cm : c_stride_rm;
+            const int nsteps = two_k_steps ? 2 : 1;
+            for (int k = 0; k < nsteps; ++k) {
+                const uint32_t orig_a0 = (k == 0) ? c_orig00 : c_orig80;
+                const uint32_t orig_a1 = (k == 0) ? c_orig08 : c_orig88;
+                const uint32_t orig_b  = (k == 0) ? c_orig00 : c_orig08;
+                uint32_t a0 = emit_call(fn_ld, tmat_ab, {pA, c_bounds, c_stride_rm, orig_a0});
+                uint32_t a1 = two_m_tiles ? emit_call(fn_ld, tmat_ab, {pA, c_bounds, c_stride_rm, orig_a1}) : 0u;
+                uint32_t b0 = emit_call(fn_ld, tmat_ab, {pB, c_bounds, b_stride, orig_b});
+                acc0 = emit_call(fn_mac, tmat_c, {a0, b0, acc0});
+                if (two_m_tiles) {
+                    acc1 = emit_call(fn_mac, tmat_c, {a1, b0, acc1});
+                }
+            }
+            emit_call(fn_st, tv, {acc0, pC, c_bounds, c_stride_rm, c_orig00}, false);
+            if (two_m_tiles) {
+                emit_call(fn_st, tv, {acc1, pC, c_bounds, c_stride_rm, c_orig08}, false);
+            }
+            AirInst ret; ret.kind = InstKind::Ret; ret.type_id = tv;
+            mb.emit(fidx, 0, ret, false);
+            mb.mod.precompute_type_layouts();
+
+            AirEntryPointMeta ep;
+            ep.stage = AirStage::Compute;
+            ep.func_name = "sgm_tensor_cs";
+            ep.func_val_id = mb.mod.functions[fidx].value_id;
+            ep.reqd_workgroup_size[0] = 32;
+            ep.reqd_workgroup_size[1] = 1;
+            ep.reqd_workgroup_size[2] = 1;
+            ep.inputs = {make_buf_arg(0, 0, 1, 1), make_buf_arg(1, 1, 1, 1), make_buf_arg(2, 2, 1, 2)};
+            return ep;
+        };
+
+        NmNakCompiler *comp = nullptr;
+        check_or_die(nm_nak_compiler_create(NM_AIR_CHIP_NVIDIA_GA10B, &comp) == NM_AIR_OK, "tensor comp create");
+
+        // 5a. Single 8x8 F16xF16+F32 -> HMMA.1688 + MOVM (and A/B scalar toggle)
+        {
+            ModBuilder mb;
+            AirEntryPointMeta ep = build_sgm_tile_cs(mb, false, false, false, false, false);
+            LoweringOptions hopts;
+            hopts.bindless = false;
+            hopts.allow_fp16 = false;
+            hopts.native_32_lane_subgroup = true;
+            hopts.use_nv_tensor_hmma = true;
+            hopts.capture_disasm = true;
+            NmNakCompiledShader sh_hmma{};
+            check_or_die(nm::air::compile_air_module_to_nak(comp, mb.mod, ep, hopts, &sh_hmma) == NM_AIR_OK,
+                         "sgm 8x8 HMMA compile");
+            check_or_die(count_occ(sh_hmma.asm_utf8, "hmma.m16n8k8.f32") == 1, "8x8 emits 1 hmma.m16n8k8.f32");
+            check_or_die(count_occ(sh_hmma.asm_utf8, "movm.16.m8n8.trans") == 1, "8x8 emits 1 movm");
+            check_or_die(count_occ(sh_hmma.asm_utf8, "shfl.") == 0, "8x8 HMMA emits 0 shfl");
+            check_or_die(sh_hmma.meta.num_spills_to_mem == 0 && sh_hmma.meta.num_gprs <= 32, "8x8 HMMA reg pressure");
+            nm_nak_shader_free(&sh_hmma);
+
+            hopts.use_nv_tensor_hmma = false;
+            NmNakCompiledShader sh_scalar{};
+            check_or_die(nm::air::compile_air_module_to_nak(comp, mb.mod, ep, hopts, &sh_scalar) == NM_AIR_OK,
+                         "sgm 8x8 scalar A/B compile");
+            check_or_die(count_occ(sh_scalar.asm_utf8, "hmma.") == 0, "scalar A/B emits 0 hmma");
+            check_or_die(count_occ(sh_scalar.asm_utf8, "ffma") >= 14 && count_occ(sh_scalar.asm_utf8, "shfl.") >= 10,
+                         "scalar A/B emits shfl+ffma");
+            nm_nak_shader_free(&sh_scalar);
+        }
+
+        // 5b. 16x8 F16xF16+F16 -> M-fusion merges 2x8x8 into 1x HMMA.1688.F16 + 1x MOVM
+        {
+            ModBuilder mb;
+            AirEntryPointMeta ep = build_sgm_tile_cs(mb, true, false, true, false, false);
+            LoweringOptions hopts;
+            hopts.bindless = false;
+            hopts.allow_fp16 = false;
+            hopts.native_32_lane_subgroup = true;
+            hopts.use_nv_tensor_hmma = true;
+            hopts.capture_disasm = true;
+            NmNakCompiledShader sh{};
+            check_or_die(nm::air::compile_air_module_to_nak(comp, mb.mod, ep, hopts, &sh) == NM_AIR_OK,
+                         "sgm 16x8 F16 M-fuse compile");
+            check_or_die(count_occ(sh.asm_utf8, "hmma.m16n8k8.f16") == 1, "M-fuse 2->1 hmma.m16n8k8.f16");
+            check_or_die(count_occ(sh.asm_utf8, "movm.16.m8n8.trans") == 1, "M-fuse dedups 2->1 movm");
+            check_or_die(sh.meta.num_spills_to_mem == 0, "M-fuse 0 spills");
+            nm_nak_shader_free(&sh);
+        }
+
+        // 5c. 16x8x16 with transposed B -> MOVM(MOVM) cancelled (0 movm) + M-fuse + K-fuse -> 1x HMMA.16816.F32!
+        {
+            ModBuilder mb;
+            AirEntryPointMeta ep = build_sgm_tile_cs(mb, false, true, true, true, false);
+            LoweringOptions hopts;
+            hopts.bindless = false;
+            hopts.allow_fp16 = false;
+            hopts.native_32_lane_subgroup = true;
+            hopts.use_nv_tensor_hmma = true;
+            hopts.capture_disasm = true;
+            NmNakCompiledShader sh{};
+            check_or_die(nm::air::compile_air_module_to_nak(comp, mb.mod, ep, hopts, &sh) == NM_AIR_OK,
+                         "sgm 16x8x16 Bt compile");
+            check_or_die(count_occ(sh.asm_utf8, "hmma.m16n8k16.f32") == 1, "M+K fuse 4->1 hmma.m16n8k16.f32");
+            check_or_die(count_occ(sh.asm_utf8, "hmma.m16n8k8") == 0, "no leftover hmma.m16n8k8");
+            check_or_die(count_occ(sh.asm_utf8, "movm.") == 0, "MOVM(MOVM) cancelled for transpose B");
+            check_or_die(sh.meta.num_spills_to_mem == 0, "16x8x16 0 spills");
+            nm_nak_shader_free(&sh);
+        }
+
+        // 5d. Fused simd_sum + simdgroup_matrix (native 32-lane warp) + NNV_TENSOR_HMMA rev isolation
+        {
+            ModBuilder mb;
+            AirEntryPointMeta ep = build_sgm_tile_cs(mb, false, false, false, false, true);
+            LoweringOptions hopts;
+            hopts.bindless = false;
+            hopts.allow_fp16 = false;
+            hopts.native_32_lane_subgroup = true;
+            hopts.use_nv_tensor_hmma = true;
+            hopts.capture_disasm = true;
+            NmNakCompiledShader sh{};
+            check_or_die(nm::air::compile_air_module_to_nak(comp, mb.mod, ep, hopts, &sh) == NM_AIR_OK,
+                         "fused simd_sum + sgm HMMA compile");
+            check_or_die(count_occ(sh.asm_utf8, "hmma.m16n8k8.f32") == 1, "fused simd_sum emits hmma");
+            nm_nak_shader_free(&sh);
+
+            setenv("NNV_TENSOR_HMMA", "1", 1);
+            std::string rev1 = nm_nak_compiler_revision();
+            setenv("NNV_TENSOR_HMMA", "0", 1);
+            std::string rev0 = nm_nak_compiler_revision();
+            unsetenv("NNV_TENSOR_HMMA");
+            check_or_die(rev1 != rev0, "NNV_TENSOR_HMMA toggle must change revision/cache key");
+        }
+
+        nm_nak_compiler_destroy(comp);
+        std::printf("[PASS] GA10B SM87 Tensor Core HMMA.1688/16816 + MOVM cancel + M/K-fusion + A/B toggle\n");
+    }
+
+    // 6. 64-bit buffer addressing (>4 GiB BO GEP offset + 64-bit cb0 size bounds check)
+    {
+        ModBuilder mb;
+        const uint32_t tv = mb.t_void();
+        const uint32_t ti32 = mb.t_int(32);
+        const uint32_t ti64 = mb.t_int(64);
+        const uint32_t tp64 = mb.t_ptr(ti64, 1);
+        const uint32_t c_page_elems = mb.add_const_int(ti64, 512u); // 512 * 8B = 4096B/page; tid up to 4M -> 16 GiB!
+        const uint32_t fidx = mb.add_func("stamp_16gb_cs", mb.t_fn(tv, {tp64, ti32}));
+        mb.begin_func_body(fidx);
+        const uint32_t buf = mb.mod.functions[fidx].arg_value_ids[0];
+        const uint32_t tid = mb.mod.functions[fidx].arg_value_ids[1];
+
+        AirInst zext; zext.kind = InstKind::Cast; zext.opcode = 1 /* ZExt */; zext.type_id = ti64; zext.operands = {tid};
+        const uint32_t tid64 = mb.emit(fidx, 0, zext);
+        AirInst mul; mul.kind = InstKind::BinOp; mul.opcode = 2 /* MUL */; mul.type_id = ti64; mul.operands = {tid64, c_page_elems};
+        const uint32_t eidx = mb.emit(fidx, 0, mul);
+        AirInst gep; gep.kind = InstKind::Gep; gep.type_id = tp64; gep.aux_type_id = ti64; gep.operands = {buf, eidx};
+        const uint32_t p = mb.emit(fidx, 0, gep);
+        AirInst st; st.kind = InstKind::Store; st.type_id = tv; st.alignment = 8; st.operands = {p, tid64};
+        mb.emit(fidx, 0, st, false);
+        AirInst ret; ret.kind = InstKind::Ret; ret.type_id = tv;
+        mb.emit(fidx, 0, ret, false);
+        mb.mod.precompute_type_layouts();
+
+        AirEntryPointMeta ep;
+        ep.stage = AirStage::Compute;
+        ep.func_name = "stamp_16gb_cs";
+        ep.func_val_id = mb.mod.functions[fidx].value_id;
+        ep.reqd_workgroup_size[0] = 64; ep.reqd_workgroup_size[1] = 1; ep.reqd_workgroup_size[2] = 1;
+        AirArgMeta a1; a1.arg_index = 1; a1.kind = AirArgKind::ThreadPosInGrid;
+        ep.inputs = {make_buf_arg(0, 0, 1, 2), a1};
+
+        NmNakCompiler *comp = nullptr;
+        check_or_die(nm_nak_compiler_create(NM_AIR_CHIP_NVIDIA_GA10B, &comp) == NM_AIR_OK, "buf64 comp create");
+        LoweringOptions opts;
+        opts.bindless = false;
+        opts.allow_fp16 = false;
+        opts.native_32_lane_subgroup = true;
+        opts.allow_64bit_buf_offset = true;
+        opts.capture_disasm = true;
+        opts.capture_nir = true;
+        NmNakCompiledShader sh{};
+        check_or_die(nm::air::compile_air_module_to_nak(comp, mb.mod, ep, opts, &sh) == NM_AIR_OK, "stamp_16gb_cs compile");
+        const std::string asms = sh.asm_utf8 ? sh.asm_utf8 : "";
+        check_or_die(asms.find("c[0x0][+0x8]") != std::string::npos || asms.find("c[0x0][0x8]") != std::string::npos,
+                     "64-bit cb0 size low word loaded");
+        check_or_die(asms.find("c[0x0][+0xc]") != std::string::npos || asms.find("c[0x0][0xc]") != std::string::npos ||
+                     asms.find("ldc.b64") != std::string::npos || asms.find("uldc.64") != std::string::npos,
+                     "64-bit cb0 size high word loaded");
+        check_or_die(asms.find("iadd3.x") != std::string::npos, "64-bit carry addition for >4 GiB buffer address");
+        check_or_die(asms.find("st.global.a64") != std::string::npos, "64-bit global store emitted");
+        nm_nak_shader_free(&sh);
+        nm_nak_compiler_destroy(comp);
+        std::printf("[PASS] GA10B SM87 64-bit buffer addressing (>4 GiB GEP + 64-bit cb0 size bounds check)\n");
     }
 
     std::printf("ALL NAK PIPELINE TESTS PASSED\n");
