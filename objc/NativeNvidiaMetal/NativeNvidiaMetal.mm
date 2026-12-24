@@ -427,6 +427,27 @@ static inline uint32_t nnv_pack_swizzle12(MTLTextureSwizzleChannels sw) {
     return 0x1000U | c0 | (c1 << 3U) | (c2 << 6U) | (c3 << 9U);
 }
 
+static inline MTLTextureSwizzle nnv_code_to_swizzle_ch(uint32_t code, MTLTextureSwizzle fallback) {
+    switch (code) {
+        case 0U: return MTLTextureSwizzleRed;
+        case 1U: return MTLTextureSwizzleGreen;
+        case 2U: return MTLTextureSwizzleBlue;
+        case 3U: return MTLTextureSwizzleAlpha;
+        case 4U: return MTLTextureSwizzleZero;
+        case 5U: return MTLTextureSwizzleOne;
+        default: return fallback;
+    }
+}
+
+static inline MTLTextureSwizzleChannels nnv_unpack_swizzle12(uint32_t swiz12) {
+    const uint32_t s = swiz12 ? (swiz12 & 0xFFFU) : 0x688U;
+    return MTLTextureSwizzleChannelsMake(
+        nnv_code_to_swizzle_ch((s >> 0U) & 7U, MTLTextureSwizzleRed),
+        nnv_code_to_swizzle_ch((s >> 3U) & 7U, MTLTextureSwizzleGreen),
+        nnv_code_to_swizzle_ch((s >> 6U) & 7U, MTLTextureSwizzleBlue),
+        nnv_code_to_swizzle_ch((s >> 9U) & 7U, MTLTextureSwizzleAlpha));
+}
+
 static inline uint32_t nnv_compose_swizzle12(uint32_t parentSwiz, uint32_t childSwiz) {
     uint32_t p = parentSwiz ? (parentSwiz & 0xFFFU) : 0x688U;
     uint32_t c = childSwiz ? (childSwiz & 0xFFFU) : 0x688U;
@@ -918,6 +939,10 @@ static void nnv_klog(const char *fmt, ...) {
     va_start(ap, fmt);
     vsnprintf(buf, sizeof(buf), fmt, ap);
     va_end(ap);
+    static const bool sStderrLog = (getenv("NNV_STDERR_LOG") != nullptr);
+    if (sStderrLog) {
+        fprintf(stderr, "[NNV] %s\n", buf);
+    }
     if (!nnv_debug_enabled() && !nnv_is_important_klog(buf)) {
         return;
     }
@@ -1476,6 +1501,7 @@ struct NnvNakInFlightCompile {
     bool _inbandL2;
     bool _disableComputeBlit;
     uint32_t _spinUs;
+    uint32_t _defaultWaitTimeoutMs;
     std::atomic<bool> _irqWaitDisabled;
     std::atomic<bool> _l2InvalPending;
     std::atomic<bool> _blitCopyWarmStarted;
@@ -1488,6 +1514,7 @@ struct NnvNakInFlightCompile {
     dispatch_queue_t _completionQueue;
     std::atomic<uint64_t> _commitSeq;
     std::atomic<uint64_t> _completedCommitSeq;
+    std::atomic<uint64_t> _allocatedBytes;
     NSMutableDictionary<NSString *, NSData *> *_compiledCache;
     NSMutableDictionary<NSString *, id> *_stitchedLibCache;
     dispatch_source_t _memPressureSource;
@@ -1497,7 +1524,9 @@ struct NnvNakInFlightCompile {
 - (std::shared_ptr<NmNakCompiler>)acquireCompiler;
 - (void)releaseCompiler:(std::shared_ptr<NmNakCompiler>)comp dropOnIdle:(bool)dropOnIdle;
 - (bool)allocAndMapBo:(uint64_t)bytes flags:(uint32_t)flags needCpu:(bool)needCpu out:(NnvBoAlloc *)outBo;
+- (bool)allocAndMapLargeBo:(uint64_t)bytes flags:(uint32_t)flags out:(NnvBoAlloc *)outBo outMmapPtr:(void **)outMmapPtr outMmapLen:(uint64_t *)outMmapLen;
 - (bool)importRange:(uint64_t)userAddr bytes:(uint64_t)bytes out:(NnvBoAlloc *)outBo;
+- (bool)importRange:(uint64_t)userAddr bytes:(uint64_t)bytes flags:(uint32_t)flags out:(NnvBoAlloc *)outBo;
 - (void)releaseBo:(NnvBoAlloc *)bo;
 - (void)syncBo:(const NnvBoAlloc *)bo flags:(uint32_t)flags;
 - (void)syncHandle:(uint32_t)handle flags:(uint32_t)flags offset:(uint64_t)off length:(uint64_t)len;
@@ -1572,6 +1601,9 @@ static bool nnv_is_small_helper_proc(void) {
     _disableComputeBlit = (cbEnv && cbEnv[0] == '0');
     const char *spinEnv = getenv("NNV_SPIN_US");
     _spinUs = (spinEnv && spinEnv[0] != '\0') ? static_cast<uint32_t>(strtoul(spinEnv, nullptr, 10)) : 50U;
+    const char *toEnv = getenv("NNV_WAIT_TIMEOUT_MS");
+    uint32_t defTo = (toEnv && toEnv[0] != '\0') ? static_cast<uint32_t>(strtoul(toEnv, nullptr, 10)) : 5000U;
+    _defaultWaitTimeoutMs = std::clamp<uint32_t>(defTo, 500U, 60000U);
     _irqWaitDisabled.store(getenv("NNV_FORCE_POLL") != nullptr, std::memory_order_relaxed);
     _l2InvalPending.store(false, std::memory_order_relaxed);
     _blitCopyWarmStarted.store(false, std::memory_order_relaxed);
@@ -1590,6 +1622,7 @@ static bool nnv_is_small_helper_proc(void) {
     }
     _commitSeq.store(0ULL, std::memory_order_relaxed);
     _completedCommitSeq.store(0ULL, std::memory_order_relaxed);
+    _allocatedBytes.store(0ULL, std::memory_order_relaxed);
     _compiledCache = [[NSMutableDictionary alloc] init];
     _stitchedLibCache = [[NSMutableDictionary alloc] init];
     nnv_resolve_cache_dir(_cacheDir, sizeof(_cacheDir));
@@ -1903,15 +1936,37 @@ static bool nnv_is_small_helper_proc(void) {
             outBo->cpuMapped = true;
         }
     }
+    _allocatedBytes.fetch_add(outBo->bytes, std::memory_order_relaxed);
     return true;
 }
 
-- (bool)importRange:(uint64_t)userAddr bytes:(uint64_t)bytes out:(NnvBoAlloc *)outBo {
+- (bool)allocAndMapLargeBo:(uint64_t)bytes flags:(uint32_t)flags out:(NnvBoAlloc *)outBo outMmapPtr:(void **)outMmapPtr outMmapLen:(uint64_t *)outMmapLen {
+    if (!_hw || !outBo || !outMmapPtr || !outMmapLen || bytes == 0) return false;
+    memset(outBo, 0, sizeof(*outBo));
+    *outMmapPtr = nullptr;
+    *outMmapLen = 0ULL;
+    const uint64_t alignedLen = nnv_align_up(bytes, kNnvPageSize16k);
+    void *ptr = mmap(nullptr, static_cast<size_t>(alignedLen),
+                     PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (ptr == MAP_FAILED || !ptr) {
+        return false;
+    }
+    if (![self importRange:reinterpret_cast<uint64_t>(ptr) bytes:alignedLen flags:flags out:outBo]) {
+        munmap(ptr, static_cast<size_t>(alignedLen));
+        return false;
+    }
+    *outMmapPtr = ptr;
+    *outMmapLen = alignedLen;
+    return true;
+}
+
+- (bool)importRange:(uint64_t)userAddr bytes:(uint64_t)bytes flags:(uint32_t)flags out:(NnvBoAlloc *)outBo {
     if (!_hw || !outBo || userAddr == 0 || bytes == 0) return false;
     memset(outBo, 0, sizeof(*outBo));
     NnvMappedBo mapped = {};
+    const uint32_t pageHint = (bytes >= (2ULL << 20U)) ? 65536U : kNnvPageSize4k;
     int32_t rc = nnv_ffi_import_user_range(
-        _hw, userAddr, bytes, kNnvMemCoherent, kNnvPageSize4k, &mapped);
+        _hw, userAddr, bytes, flags, pageHint, &mapped);
     if (rc != 0 || mapped.bo_handle == 0 || mapped.gpu_va == 0) {
         return false;
     }
@@ -1922,7 +1977,12 @@ static bool nnv_is_small_helper_proc(void) {
     outBo->cpuSize = bytes;
     outBo->imported = true;
     outBo->cpuMapped = false;
+    _allocatedBytes.fetch_add(outBo->bytes, std::memory_order_relaxed);
     return true;
+}
+
+- (bool)importRange:(uint64_t)userAddr bytes:(uint64_t)bytes out:(NnvBoAlloc *)outBo {
+    return [self importRange:userAddr bytes:bytes flags:kNnvMemCoherent out:outBo];
 }
 
 - (void)releaseBo:(NnvBoAlloc *)bo {
@@ -1938,6 +1998,7 @@ static bool nnv_is_small_helper_proc(void) {
         os_unfair_lock_lock(&_lock);
     }
     if (bo->handle == 0) return;
+    const uint64_t freedBytes = bo->bytes;
     if (bo->cpuMapped && bo->cpuAddr != 0) {
         nnv_ffi_unmap_bo_cpu(_hw, bo->handle, bo->cpuAddr);
     }
@@ -1945,6 +2006,11 @@ static bool nnv_is_small_helper_proc(void) {
         nnv_ffi_unmap_bo(_hw, bo->gpuVa, bo->bytes);
     }
     nnv_ffi_free_bo(_hw, bo->handle);
+    if (freedBytes > 0ULL) {
+        uint64_t cur = _allocatedBytes.load(std::memory_order_relaxed);
+        while (cur > 0ULL && !_allocatedBytes.compare_exchange_weak(
+            cur, (cur > freedBytes) ? (cur - freedBytes) : 0ULL, std::memory_order_relaxed)) {}
+    }
     memset(bo, 0, sizeof(*bo));
 }
 
@@ -2012,6 +2078,7 @@ static bool nnv_is_small_helper_proc(void) {
 
 - (bool)waitForFenceForGr:(bool)useGr value:(uint64_t)semVal timeoutMs:(uint32_t)timeoutMs {
     if (semVal == 0ULL || !_semBo.cpuMapped || !_semBo.cpuAddr) return true;
+    const uint32_t effTimeoutMs = std::max<uint32_t>(timeoutMs, _defaultWaitTimeoutMs);
     std::atomic<uint64_t> &doneAtom = useGr ? _completedGrFence : _completedCeFence;
     if (doneAtom.load(std::memory_order_acquire) >= semVal) return true;
     const uint64_t semOff = useGr ? 0ULL : 64ULL;
@@ -2045,7 +2112,7 @@ static bool nnv_is_small_helper_proc(void) {
             if (spinDeadlineNs == 0ULL) {
                 const uint64_t tNow = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
                 spinDeadlineNs = tNow + spinBudgetNs;
-                deadlineNs = tNow + static_cast<uint64_t>(timeoutMs) * 1000000ULL;
+                deadlineNs = tNow + static_cast<uint64_t>(effTimeoutMs) * 1000000ULL;
             }
             if ((poll & 7U) != 0U || clock_gettime_nsec_np(CLOCK_UPTIME_RAW) < spinDeadlineNs) {
                 for (int y = 0; y < 16; ++y) __asm__ volatile("yield" ::: "memory");
@@ -2054,7 +2121,7 @@ static bool nnv_is_small_helper_proc(void) {
         }
         // Prefer GA10B nonstall-IRQ kernel sleep (0 CPU burn, 0 usleep polling).
         if (!_irqWaitDisabled.load(std::memory_order_acquire)) {
-            uint64_t remNs = static_cast<uint64_t>(timeoutMs) * 1000000ULL;
+            uint64_t remNs = static_cast<uint64_t>(effTimeoutMs) * 1000000ULL;
             if (deadlineNs != 0ULL) {
                 const uint64_t nowNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
                 if (nowNs >= deadlineNs) break;
@@ -2093,7 +2160,7 @@ static bool nnv_is_small_helper_proc(void) {
         }
         const uint64_t nowNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
         if (deadlineNs == 0ULL) {
-            deadlineNs = nowNs + static_cast<uint64_t>(timeoutMs) * 1000000ULL;
+            deadlineNs = nowNs + static_cast<uint64_t>(effTimeoutMs) * 1000000ULL;
         } else if (nowNs >= deadlineNs) {
             break;
         }
@@ -2555,6 +2622,12 @@ static inline NNVDeviceState *nnv_state(id dev) {
 // Buffer
 // ============================================================================
 @class NNVTexture;
+@protocol NNVHeapReclaimSPI <NSObject>
+- (void)_reclaimAliasableRangeOffset:(uint64_t)offset size:(uint64_t)size;
+@end
+
+static constexpr uint64_t kNnvMaxBufferBytes      = 32ULL * 1024ULL * 1024ULL * 1024ULL;
+static constexpr uint64_t kNnvLargeBoThreshold    = 64ULL * 1024ULL * 1024ULL;
 
 @interface NNVBuffer : NNVObject {
 @public
@@ -2563,18 +2636,24 @@ static inline NNVDeviceState *nnv_state(id dev) {
     NNVDeviceState *_state;
     NnvBoAlloc _bo;
     NSUInteger _boOffset;
+    NSUInteger _heapAllocSize;
     bool _ownsBo;
+    bool _aliasable;
     NSUInteger _length;
     MTLResourceOptions _options;
     void *_hostFallback;
     bool _ownsFallback;
+    void *_mmapPtr;
+    uint64_t _mmapLen;
     void *_noCopyPtr;
     void (^_noCopyDeallocator)(void *, NSUInteger);
+    IOSurfaceRef _iosurface;
 }
 - (instancetype)initWithState:(NNVDeviceState *)state length:(NSUInteger)length options:(MTLResourceOptions)options initialBytes:(const void *)bytes;
 - (instancetype)initWithState:(NNVDeviceState *)state bytesNoCopy:(void *)ptr length:(NSUInteger)length options:(MTLResourceOptions)options deallocator:(void (^)(void *, NSUInteger))deallocator;
 - (instancetype)initWithState:(NNVDeviceState *)state bytesNoCopy:(void *)ptr length:(NSUInteger)length options:(MTLResourceOptions)options;
 - (instancetype)initWithState:(NNVDeviceState *)state iosurface:(IOSurfaceRef)surface;
+- (instancetype)initWithState:(NNVDeviceState *)state heap:(id<MTLHeap>)heap bo:(const NnvBoAlloc &)bo offset:(NSUInteger)offset length:(NSUInteger)length allocSize:(NSUInteger)allocSize options:(MTLResourceOptions)options;
 - (instancetype)initWithState:(NNVDeviceState *)state heap:(id<MTLHeap>)heap bo:(const NnvBoAlloc &)bo offset:(NSUInteger)offset length:(NSUInteger)length options:(MTLResourceOptions)options;
 - (uint64_t)effectiveGpuVa;
 @end
@@ -2584,6 +2663,10 @@ static inline NNVDeviceState *nnv_state(id dev) {
 + (const char *)nnvSecondaryRefClass { return "_MTLBuffer"; }
 
 - (instancetype)initWithState:(NNVDeviceState *)state length:(NSUInteger)length options:(MTLResourceOptions)options initialBytes:(const void *)bytes {
+    if (length > kNnvMaxBufferBytes) {
+        nnv_klog("newBufferWithLength OOM/cap rejected len=%llu", (unsigned long long)length);
+        return nil;
+    }
     self = [super init];
     if (!self) return nil;
     _state = state;
@@ -2595,12 +2678,53 @@ static inline NNVDeviceState *nnv_state(id dev) {
         [state warmBlitCopyPsoAsync];
     }
     NSUInteger allocLen = length ? length : 16U;
-    os_unfair_lock_lock(&state->_lock);
-    bool hwOk = [state allocAndMapBo:allocLen flags:kNnvMemCoherent needCpu:true out:&_bo];
-    os_unfair_lock_unlock(&state->_lock);
-    if (!hwOk || !_bo.cpuMapped) {
-        _hostFallback = calloc(1, allocLen);
-        _ownsFallback = (_hostFallback != nullptr);
+    bool hwOk = false;
+    if (state && state->_hw) {
+        if (allocLen > kNnvLargeBoThreshold) {
+            // Multi-GB buffers use userspace anonymous mmap + streaming zero-copy GMMU import
+            // (zero kernel_map KVA pressure, scatter-gather non-contiguous pages, safe OOM return).
+            os_unfair_lock_lock(&state->_lock);
+            hwOk = [state allocAndMapLargeBo:allocLen flags:kNnvMemCoherent out:&_bo outMmapPtr:&_mmapPtr outMmapLen:&_mmapLen];
+            os_unfair_lock_unlock(&state->_lock);
+            if (hwOk && _mmapPtr) {
+                _hostFallback = _mmapPtr;
+            }
+        } else {
+            os_unfair_lock_lock(&state->_lock);
+            hwOk = [state allocAndMapBo:allocLen flags:kNnvMemCoherent needCpu:true out:&_bo];
+            if (!hwOk && allocLen > (16ULL << 20U)) {
+                hwOk = [state allocAndMapLargeBo:allocLen flags:kNnvMemCoherent out:&_bo outMmapPtr:&_mmapPtr outMmapLen:&_mmapLen];
+                if (hwOk && _mmapPtr) _hostFallback = _mmapPtr;
+            }
+            os_unfair_lock_unlock(&state->_lock);
+        }
+        if (!hwOk || (!_bo.cpuMapped && !_hostFallback)) {
+            if (_bo.handle != 0) {
+                os_unfair_lock_lock(&state->_lock);
+                [state releaseBo:&_bo];
+                os_unfair_lock_unlock(&state->_lock);
+            }
+            if (_mmapPtr && _mmapLen > 0ULL) {
+                munmap(_mmapPtr, static_cast<size_t>(_mmapLen));
+                _mmapPtr = nullptr;
+                _mmapLen = 0ULL;
+            }
+            nnv_klog("newBufferWithLength GPU alloc failed len=%llu", (unsigned long long)length);
+            return nil;
+        }
+    } else {
+        if (allocLen > kNnvLargeBoThreshold) {
+            uint64_t mlen = nnv_align_up(allocLen, kNnvPageSize16k);
+            void *p = mmap(nullptr, static_cast<size_t>(mlen), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+            if (p == MAP_FAILED || !p) return nil;
+            _mmapPtr = p;
+            _mmapLen = mlen;
+            _hostFallback = p;
+        } else {
+            _hostFallback = calloc(1, allocLen);
+            _ownsFallback = (_hostFallback != nullptr);
+            if (!_hostFallback) return nil;
+        }
     }
     void *dst = [self contents];
     if (dst && bytes && length > 0) {
@@ -2614,6 +2738,7 @@ static inline NNVDeviceState *nnv_state(id dev) {
 }
 
 - (instancetype)initWithState:(NNVDeviceState *)state bytesNoCopy:(void *)ptr length:(NSUInteger)length options:(MTLResourceOptions)options deallocator:(void (^)(void *, NSUInteger))deallocator {
+    if (!ptr || length == 0 || length > (48ULL << 30U)) return nil;
     self = [super init];
     if (!self) return nil;
     _state = state;
@@ -2623,8 +2748,14 @@ static inline NNVDeviceState *nnv_state(id dev) {
     _ownsBo = true;
     _hostFallback = nullptr;
     _ownsFallback = false;
+    if (!state || !state->_hw) {
+        _hostFallback = ptr;
+        _noCopyPtr = ptr;
+        _noCopyDeallocator = deallocator ? [deallocator copy] : nil;
+        return self;
+    }
     bool imported = false;
-    if (state && ptr && length > 0) {
+    {
         uint64_t rawAddr = reinterpret_cast<uint64_t>(ptr);
         uint64_t alignedAddr = rawAddr & ~0xFFFULL;
         uint64_t pageDelta = rawAddr - alignedAddr;
@@ -2640,27 +2771,25 @@ static inline NNVDeviceState *nnv_state(id dev) {
         }
     }
     if (!imported || _bo.gpuVa == 0) {
+        // Never duplicate multi-GB NoCopy buffers via memcpy: fail cleanly so caller retains ownership.
+        if (length > kNnvLargeBoThreshold) {
+            nnv_klog("newBufferWithBytesNoCopy zero-copy import failed len=%llu ptr=%p",
+                     (unsigned long long)length, ptr);
+            return nil;
+        }
         NSUInteger allocLen = length ? length : 16U;
         bool hwOk = false;
-        if (state) {
-            os_unfair_lock_lock(&state->_lock);
-            hwOk = [state allocAndMapBo:allocLen flags:kNnvMemCoherent needCpu:true out:&_bo];
-            os_unfair_lock_unlock(&state->_lock);
-        }
+        os_unfair_lock_lock(&state->_lock);
+        hwOk = [state allocAndMapBo:allocLen flags:kNnvMemCoherent needCpu:true out:&_bo];
+        os_unfair_lock_unlock(&state->_lock);
         if (hwOk && _bo.cpuMapped && _bo.cpuAddr) {
-            if (ptr && length > 0) {
-                memcpy(reinterpret_cast<void *>(_bo.cpuAddr), ptr, length);
-                __asm__ volatile("dsb sy" ::: "memory");
-                [state syncHandle:_bo.handle flags:NNV_SYNC_FLAG_FOR_GPU offset:0 length:_bo.bytes];
-            }
+            memcpy(reinterpret_cast<void *>(_bo.cpuAddr), ptr, length);
+            __asm__ volatile("dsb sy" ::: "memory");
+            [state syncHandle:_bo.handle flags:NNV_SYNC_FLAG_FOR_GPU offset:0 length:_bo.bytes];
         } else {
-            _hostFallback = ptr ? malloc(allocLen) : calloc(1, allocLen);
-            _ownsFallback = (_hostFallback != nullptr);
-            if (_hostFallback && ptr && length > 0) {
-                memcpy(_hostFallback, ptr, length);
-            }
+            return nil;
         }
-        if (ptr && deallocator) {
+        if (deallocator) {
             deallocator(ptr, length);
         }
     }
@@ -2679,6 +2808,8 @@ static inline NNVDeviceState *nnv_state(id dev) {
     _options = MTLResourceStorageModeShared;
     _ownsBo = true;
     if (surface) {
+        CFRetain(surface);
+        _iosurface = surface;
         void *base = nullptr;
         size_t sz = 0u;
         if (IOSurfaceLock(surface, kIOSurfaceLockReadOnly, nullptr) == kIOReturnSuccess) {
@@ -2698,7 +2829,7 @@ static inline NNVDeviceState *nnv_state(id dev) {
     return self;
 }
 
-- (instancetype)initWithState:(NNVDeviceState *)state heap:(id<MTLHeap>)heap bo:(const NnvBoAlloc &)bo offset:(NSUInteger)offset length:(NSUInteger)length options:(MTLResourceOptions)options {
+- (instancetype)initWithState:(NNVDeviceState *)state heap:(id<MTLHeap>)heap bo:(const NnvBoAlloc &)bo offset:(NSUInteger)offset length:(NSUInteger)length allocSize:(NSUInteger)allocSize options:(MTLResourceOptions)options {
     self = [super init];
     if (!self) return nil;
     _state = state;
@@ -2706,13 +2837,26 @@ static inline NNVDeviceState *nnv_state(id dev) {
     _heap = heap;
     _bo = bo;
     _boOffset = offset;
+    _heapAllocSize = allocSize;
     _ownsBo = false;
+    _aliasable = false;
     _length = length;
     _options = options;
+    if (!bo.cpuMapped && bo.cpuAddr != 0) {
+        _hostFallback = reinterpret_cast<void *>(bo.cpuAddr + offset);
+    }
     return self;
 }
 
+- (instancetype)initWithState:(NNVDeviceState *)state heap:(id<MTLHeap>)heap bo:(const NnvBoAlloc &)bo offset:(NSUInteger)offset length:(NSUInteger)length options:(MTLResourceOptions)options {
+    return [self initWithState:state heap:heap bo:bo offset:offset length:length allocSize:length options:options];
+}
+
 - (void)dealloc {
+    id<MTLHeap> h = _heap;
+    if (h && !_aliasable && _heapAllocSize > 0U && [h respondsToSelector:@selector(_reclaimAliasableRangeOffset:size:)]) {
+        [(id<NNVHeapReclaimSPI>)h _reclaimAliasableRangeOffset:_boOffset size:_heapAllocSize];
+    }
     void (^deallocBlk)(void *, NSUInteger) = _noCopyDeallocator;
     void *rawPtr = _noCopyPtr;
     NSUInteger len = _length;
@@ -2723,11 +2867,20 @@ static inline NNVDeviceState *nnv_state(id dev) {
         [_state releaseBo:&_bo];
         os_unfair_lock_unlock(&_state->_lock);
     }
+    if (_mmapPtr && _mmapLen > 0ULL) {
+        munmap(_mmapPtr, static_cast<size_t>(_mmapLen));
+        _mmapPtr = nullptr;
+        _mmapLen = 0ULL;
+    }
     if (deallocBlk) {
         deallocBlk(rawPtr, len);
     }
     if (_ownsFallback && _hostFallback) {
         free(_hostFallback);
+    }
+    if (_iosurface) {
+        CFRelease(_iosurface);
+        _iosurface = nullptr;
     }
 }
 
@@ -2736,7 +2889,7 @@ static inline NNVDeviceState *nnv_state(id dev) {
 }
 - (id<MTLDevice>)device { return _device; }
 - (NSUInteger)length { return _length; }
-- (NSUInteger)allocatedSize { return _ownsBo ? (_bo.bytes ? _bo.bytes : _length) : _length; }
+- (NSUInteger)allocatedSize { return _ownsBo ? (_bo.bytes ? _bo.bytes : _length) : (_heapAllocSize ? _heapAllocSize : _length); }
 - (void *)contents { return _bo.cpuMapped ? reinterpret_cast<void *>(_bo.cpuAddr + _boOffset) : _hostFallback; }
 - (uint64_t)gpuAddress { return [self effectiveGpuVa]; }
 - (MTLStorageMode)storageMode { return MTLStorageModeShared; }
@@ -2761,9 +2914,41 @@ static inline NNVDeviceState *nnv_state(id dev) {
 - (id<MTLResource>)rootResource { return (id<MTLResource>)self; }
 - (id<MTLHeap>)heap { return _heap; }
 - (NSUInteger)heapOffset { return _heap ? _boOffset : 0U; }
-- (void)makeAliasable {}
-- (BOOL)isAliasable { return NO; }
-- (BOOL)isShareable { return NO; }
+- (void)makeAliasable {
+    id<MTLHeap> h = _heap;
+    if (!h || _aliasable) return;
+    _aliasable = true;
+    if (_heapAllocSize > 0U && [h respondsToSelector:@selector(_reclaimAliasableRangeOffset:size:)]) {
+        [(id<NNVHeapReclaimSPI>)h _reclaimAliasableRangeOffset:_boOffset size:_heapAllocSize];
+    }
+}
+- (BOOL)isAliasable { return _aliasable ? YES : NO; }
+- (BOOL)doesAliasResource:(id<MTLResource>)resource {
+    if (!resource || !_heap) return NO;
+    id<MTLHeap> otherHeap = [resource heap];
+    if (!otherHeap || otherHeap != _heap) return NO;
+    const uint64_t s0 = static_cast<uint64_t>(_boOffset);
+    const uint64_t e0 = s0 + static_cast<uint64_t>(_heapAllocSize ? _heapAllocSize : _length);
+    const uint64_t s1 = static_cast<uint64_t>([resource heapOffset]);
+    const uint64_t e1 = s1 + static_cast<uint64_t>([resource allocatedSize]);
+    return (s0 < e1) && (s1 < e0);
+}
+- (BOOL)doesAliasAnyResources:(const id<MTLResource> *)resources count:(NSUInteger)count {
+    if (!resources || count == 0) return NO;
+    for (NSUInteger i = 0; i < count; ++i) {
+        if ([self doesAliasResource:resources[i]]) return YES;
+    }
+    return NO;
+}
+- (BOOL)doesAliasAllResources:(const id<MTLResource> *)resources count:(NSUInteger)count {
+    if (!resources || count == 0) return NO;
+    for (NSUInteger i = 0; i < count; ++i) {
+        if (![self doesAliasResource:resources[i]]) return NO;
+    }
+    return YES;
+}
+- (IOSurfaceRef)iosurface { return _iosurface; }
+- (BOOL)isShareable { return _iosurface != nullptr; }
 @end
 
 // Metal SPI: shared texture handle around IOSurface (matches IOGPUMetalTexture).
@@ -2791,6 +2976,8 @@ static inline NNVDeviceState *nnv_state(id dev) {
     MTLTextureUsage _usage;
     NSUInteger _bytesPerRow;
     NSUInteger _boOffset;
+    NSUInteger _heapAllocSize;
+    bool _aliasable;
     NSUInteger _baseLevel;
     NSUInteger _baseSlice;
     NSUInteger _rootWidth;
@@ -2831,6 +3018,7 @@ static inline NNVDeviceState *nnv_state(id dev) {
     uint64_t _ticSyncedGen;
 }
 - (instancetype)initWithState:(NNVDeviceState *)state descriptor:(MTLTextureDescriptor *)desc;
+- (instancetype)initWithState:(NNVDeviceState *)state heap:(id<MTLHeap>)heap bo:(const NnvBoAlloc &)bo offset:(NSUInteger)offset allocSize:(NSUInteger)allocSize descriptor:(MTLTextureDescriptor *)desc;
 - (instancetype)initWithState:(NNVDeviceState *)state heap:(id<MTLHeap>)heap bo:(const NnvBoAlloc &)bo offset:(NSUInteger)offset descriptor:(MTLTextureDescriptor *)desc;
 - (instancetype)initWithState:(NNVDeviceState *)state descriptor:(MTLTextureDescriptor *)desc iosurface:(IOSurfaceRef)surface plane:(NSUInteger)plane;
 - (instancetype)initViewFromTexture:(NNVTexture *)parent pixelFormat:(MTLPixelFormat)fmt type:(MTLTextureType)type levels:(NSRange)levelRange slices:(NSRange)sliceRange swizzle:(uint32_t)childSwiz;
@@ -2922,7 +3110,7 @@ static inline uint32_t nnv_swizzle_for_desc(MTLTextureDescriptor *desc) {
     return self;
 }
 
-- (instancetype)initWithState:(NNVDeviceState *)state heap:(id<MTLHeap>)heap bo:(const NnvBoAlloc &)bo offset:(NSUInteger)offset descriptor:(MTLTextureDescriptor *)desc {
+- (instancetype)initWithState:(NNVDeviceState *)state heap:(id<MTLHeap>)heap bo:(const NnvBoAlloc &)bo offset:(NSUInteger)offset allocSize:(NSUInteger)allocSize descriptor:(MTLTextureDescriptor *)desc {
     self = [super init];
     if (!self || !desc) return nil;
     _state = state;
@@ -2964,9 +3152,15 @@ static inline uint32_t nnv_swizzle_for_desc(MTLTextureDescriptor *desc) {
         : sliceBytes;
     _bo = bo;
     _boOffset = offset;
+    _heapAllocSize = allocSize;
     _ownsBo = false;
-    _cpuBase = bo.cpuMapped ? reinterpret_cast<void *>(bo.cpuAddr + offset) : nullptr;
+    _aliasable = false;
+    _cpuBase = (bo.cpuMapped || bo.cpuAddr != 0ULL) ? reinterpret_cast<void *>(bo.cpuAddr + offset) : nullptr;
     return self;
+}
+
+- (instancetype)initWithState:(NNVDeviceState *)state heap:(id<MTLHeap>)heap bo:(const NnvBoAlloc &)bo offset:(NSUInteger)offset descriptor:(MTLTextureDescriptor *)desc {
+    return [self initWithState:state heap:heap bo:bo offset:offset allocSize:0U descriptor:desc];
 }
 
 - (instancetype)initWithState:(NNVDeviceState *)state descriptor:(MTLTextureDescriptor *)desc iosurface:(IOSurfaceRef)surface plane:(NSUInteger)plane {
@@ -3188,6 +3382,10 @@ static inline uint32_t nnv_swizzle_for_desc(MTLTextureDescriptor *desc) {
 }
 
 - (void)dealloc {
+    id<MTLHeap> h = _heap;
+    if (h && !_aliasable && _heapAllocSize > 0U && [h respondsToSelector:@selector(_reclaimAliasableRangeOffset:size:)]) {
+        [(id<NNVHeapReclaimSPI>)h _reclaimAliasableRangeOffset:_boOffset size:_heapAllocSize];
+    }
     if (_state && _primaryTicSlot != 0U) {
         [_state waitAllPendingTimeoutMs:500U];
         [_state freePrimaryTicSlot:_primaryTicSlot];
@@ -3579,15 +3777,20 @@ static inline uint32_t nnv_swizzle_for_desc(MTLTextureDescriptor *desc) {
 - (NSUInteger)bufferOffset { return _boOffset; }
 - (NSUInteger)bufferBytesPerRow { return _bytesPerRow; }
 - (BOOL)isFramebufferOnly { return NO; }
+- (BOOL)isDrawable { return NO; }
 - (NSUInteger)protectionOptions { return 0; }
 - (void)setProtectionOptions:(NSUInteger)opts {}
 - (void)setResponsibleProcess:(int)pid {}
 - (int)responsibleProcess { return 0; }
-- (void)setPurgeableState:(MTLPurgeableState)state {}
+- (MTLPurgeableState)setPurgeableState:(MTLPurgeableState)state { (void)state; return MTLPurgeableStateNonVolatile; }
 - (MTLStorageMode)storageMode { return MTLStorageModeShared; }
 - (MTLCPUCacheMode)cpuCacheMode { return MTLCPUCacheModeDefaultCache; }
 - (MTLHazardTrackingMode)hazardTrackingMode { return MTLHazardTrackingModeDefault; }
-- (NSUInteger)allocatedSize { return _bo.bytes ? _bo.bytes : (_bytesPerRow * _height); }
+- (NSUInteger)allocatedSize {
+    if (_heapAllocSize > 0U) return _heapAllocSize;
+    if (_ownsBo && _bo.bytes > 0ULL) return static_cast<NSUInteger>(_bo.bytes);
+    return _bo.bytes ? static_cast<NSUInteger>(_bo.bytes) : (_bytesPerRow * _height);
+}
 
 - (void)replaceRegion:(MTLRegion)region mipmapLevel:(NSUInteger)level slice:(NSUInteger)slice withBytes:(const void *)pixelBytes bytesPerRow:(NSUInteger)bytesPerRow bytesPerImage:(NSUInteger)bytesPerImage {
     if (!_cpuBase || !pixelBytes) return;
@@ -3703,12 +3906,45 @@ static inline uint32_t nnv_swizzle_for_desc(MTLTextureDescriptor *desc) {
     if (cur->_parentBuffer) return (id<MTLResource>)cur->_parentBuffer;
     return (id<MTLResource>)cur;
 }
+- (MTLTextureSwizzleChannels)swizzle { return nnv_unpack_swizzle12(_swizzle12); }
+- (uint32_t)swizzleKey { return _swizzle12 ? (_swizzle12 & 0xFFFU) : 0x688U; }
 - (NSUInteger)parentRelativeLevel { return _baseLevel; }
 - (NSUInteger)parentRelativeSlice { return _baseSlice; }
 - (id<MTLHeap>)heap { return _heap; }
 - (NSUInteger)heapOffset { return _heap ? _boOffset : 0U; }
-- (void)makeAliasable {}
-- (BOOL)isAliasable { return NO; }
+- (void)makeAliasable {
+    id<MTLHeap> h = _heap;
+    if (!h || _aliasable) return;
+    _aliasable = true;
+    if (_heapAllocSize > 0U && [h respondsToSelector:@selector(_reclaimAliasableRangeOffset:size:)]) {
+        [(id<NNVHeapReclaimSPI>)h _reclaimAliasableRangeOffset:_boOffset size:_heapAllocSize];
+    }
+}
+- (BOOL)isAliasable { return _aliasable ? YES : NO; }
+- (BOOL)doesAliasResource:(id<MTLResource>)resource {
+    if (!resource || !_heap) return NO;
+    id<MTLHeap> otherHeap = [resource heap];
+    if (!otherHeap || otherHeap != _heap) return NO;
+    const uint64_t s0 = static_cast<uint64_t>(_boOffset);
+    const uint64_t e0 = s0 + static_cast<uint64_t>([self allocatedSize]);
+    const uint64_t s1 = static_cast<uint64_t>([resource heapOffset]);
+    const uint64_t e1 = s1 + static_cast<uint64_t>([resource allocatedSize]);
+    return (s0 < e1) && (s1 < e0);
+}
+- (BOOL)doesAliasAnyResources:(const id<MTLResource> *)resources count:(NSUInteger)count {
+    if (!resources || count == 0) return NO;
+    for (NSUInteger i = 0; i < count; ++i) {
+        if ([self doesAliasResource:resources[i]]) return YES;
+    }
+    return NO;
+}
+- (BOOL)doesAliasAllResources:(const id<MTLResource> *)resources count:(NSUInteger)count {
+    if (!resources || count == 0) return NO;
+    for (NSUInteger i = 0; i < count; ++i) {
+        if (![self doesAliasResource:resources[i]]) return NO;
+    }
+    return YES;
+}
 - (BOOL)isShareable { return _iosurface != nullptr; }
 - (MTLSharedTextureHandle *)newSharedTextureHandle {
     if (!_iosurface || _iosurfacePlane != 0 || _parentTexture || _parentBuffer) return nil;
@@ -4800,7 +5036,7 @@ static BOOL nnv_extract_fc_values(NNVFunction *fn, std::vector<NmAirFuncConstVal
     return [self newArgumentEncoderWithBufferIndex:bufferIndex reflection:reflection];
 }
 - (const char *)unpackedFilePath { return nullptr; }
-- (NSData *)bitCodeHash { return nil; }
+- (const void *)bitCodeHash { return _bitCodeHash; }
 - (NSString *)filePath { return nil; }
 - (NSInteger)lineNumber { return 0; }
 - (NSString *)unpackedFilePathString { return nil; }
@@ -5974,35 +6210,90 @@ struct NnvStencilFaceState {
 + (const char *)nnvRefClass { return "MTLArchitecture"; }
 @end
 
-@interface NNVHeap : NNVObject {
+static inline uint64_t nnv_compute_texture_heap_bytes(MTLTextureDescriptor *desc) {
+    if (!desc) return 4096ULL;
+    const MTLTextureType tt = desc.textureType;
+    const MTLPixelFormat fmt = desc.pixelFormat;
+    const NSUInteger w = std::max<NSUInteger>(1, desc.width);
+    const NSUInteger h = std::max<NSUInteger>(1, desc.height);
+    const NSUInteger d = std::max<NSUInteger>(1, desc.depth);
+    const NSUInteger mips = std::min<NSUInteger>(16, std::max<NSUInteger>(1, desc.mipmapLevelCount));
+    const NSUInteger slices = nnv_tex_total_slices(tt, desc.arrayLength);
+    uint64_t sliceBytes = 0ULL;
+    for (NSUInteger m = 0; m < mips; ++m) {
+        NSUInteger mw = std::max<NSUInteger>(1, w >> m);
+        NSUInteger mh = std::max<NSUInteger>(1, h >> m);
+        NSUInteger md = (tt == MTLTextureType3D) ? std::max<NSUInteger>(1, d >> m) : 1U;
+        uint64_t rb = nnv_align_up(nnv_row_bytes_for_mip(fmt, mw), 128ULL);
+        uint64_t rows = nnv_row_count_for_mip(fmt, mh);
+        sliceBytes = nnv_align_up(sliceBytes + rb * rows * md, 128ULL);
+    }
+    uint64_t total = (tt == MTLTextureType3D) ? sliceBytes : (sliceBytes * slices);
+    return nnv_align_up(std::max<uint64_t>(total, 4096ULL), 4096ULL);
+}
+
+@interface NNVHeap : NNVObject <NNVHeapReclaimSPI> {
 @public
     __weak id _device;
     NNVDeviceState *_state;
     NnvBoAlloc _bo;
+    void *_mmapPtr;
+    uint64_t _mmapLen;
     NSUInteger _size;
-    NSUInteger _bumpOffset;
+    os_unfair_lock _heapLock;
+    std::vector<std::pair<uint64_t, uint64_t>> _freeRanges;
+    uint64_t _usedBytes;
     MTLStorageMode _storageMode;
     MTLCPUCacheMode _cpuCacheMode;
     MTLHazardTrackingMode _hazardTrackingMode;
     MTLResourceOptions _resourceOptions;
     MTLHeapType _type;
 }
+- (void)_initFreeList;
+- (BOOL)_allocateOffset:(uint64_t *)outOffset size:(uint64_t)size align:(uint64_t)align explicitOffset:(NSUInteger)explicitOff hasExplicitOffset:(BOOL)hasExplicit;
+- (void)_reclaimAliasableRangeOffset:(uint64_t)offset size:(uint64_t)size;
 @end
 @implementation NNVHeap
 + (const char *)nnvRefClass { return "IOGPUMetalHeap"; }
 + (const char *)nnvSecondaryRefClass { return "_MTLHeap"; }
+- (instancetype)init {
+    self = [super init];
+    if (self) {
+        _heapLock = OS_UNFAIR_LOCK_INIT;
+    }
+    return self;
+}
+- (void)_initFreeList {
+    os_unfair_lock_lock(&_heapLock);
+    _freeRanges.clear();
+    if (_size > 0U) {
+        _freeRanges.push_back({0ULL, static_cast<uint64_t>(_size)});
+    }
+    _usedBytes = 0ULL;
+    os_unfair_lock_unlock(&_heapLock);
+}
 - (void)dealloc {
     if (_state && _bo.handle != 0) {
         os_unfair_lock_lock(&_state->_lock);
         [_state releaseBo:&_bo];
         os_unfair_lock_unlock(&_state->_lock);
     }
+    if (_mmapPtr && _mmapLen > 0ULL) {
+        munmap(_mmapPtr, static_cast<size_t>(_mmapLen));
+        _mmapPtr = nullptr;
+        _mmapLen = 0ULL;
+    }
 }
 - (id<MTLDevice>)device { return _device; }
 - (NSUInteger)size { return _size; }
-- (NSUInteger)allocatedSize { return _bo.bytes ? _bo.bytes : _size; }
-- (NSUInteger)usedSize { return _bumpOffset; }
-- (NSUInteger)currentAllocatedSize { return _bo.bytes ? _bo.bytes : _size; }
+- (NSUInteger)allocatedSize { return _bo.bytes ? static_cast<NSUInteger>(_bo.bytes) : _size; }
+- (NSUInteger)usedSize {
+    os_unfair_lock_lock(&_heapLock);
+    NSUInteger u = static_cast<NSUInteger>(_usedBytes);
+    os_unfair_lock_unlock(&_heapLock);
+    return u;
+}
+- (NSUInteger)currentAllocatedSize { return _bo.bytes ? static_cast<NSUInteger>(_bo.bytes) : _size; }
 - (uint64_t)gpuAddress { return _bo.gpuVa; }
 - (MTLStorageMode)storageMode { return _storageMode; }
 - (MTLCPUCacheMode)cpuCacheMode { return _cpuCacheMode; }
@@ -6016,56 +6307,158 @@ struct NnvStencilFaceState {
 - (void)setResponsibleProcess:(int)pid {}
 - (int)responsibleProcess { return 0; }
 - (NSUInteger)maxAvailableSizeWithAlignment:(NSUInteger)alignment {
-    NSUInteger a = std::max<NSUInteger>(alignment, 1U);
-    NSUInteger cur = static_cast<NSUInteger>(nnv_align_up(_bumpOffset, a));
-    return (_size > cur) ? (_size - cur) : 0U;
+    const uint64_t effAlign = (alignment > 256U && (alignment & (alignment - 1U)) == 0U)
+        ? static_cast<uint64_t>(alignment) : 256ULL;
+    os_unfair_lock_lock(&_heapLock);
+    uint64_t best = 0ULL;
+    for (const auto &r : _freeRanges) {
+        const uint64_t alignedStart = (r.first + effAlign - 1ULL) & ~(effAlign - 1ULL);
+        if (alignedStart < r.second) {
+            const uint64_t avail = r.second - alignedStart;
+            if (avail > best) best = avail;
+        }
+    }
+    os_unfair_lock_unlock(&_heapLock);
+    return static_cast<NSUInteger>(best);
+}
+- (BOOL)_allocateOffset:(uint64_t *)outOffset
+                   size:(uint64_t)size
+                  align:(uint64_t)align
+         explicitOffset:(NSUInteger)explicitOff
+      hasExplicitOffset:(BOOL)hasExplicit {
+    if (!outOffset || size == 0ULL || align == 0ULL || (align & (align - 1ULL)) != 0ULL) return NO;
+    os_unfair_lock_lock(&_heapLock);
+    if (_size == 0U || size > _size) {
+        os_unfair_lock_unlock(&_heapLock);
+        return NO;
+    }
+    if (hasExplicit) {
+        const uint64_t off = static_cast<uint64_t>(explicitOff);
+        if ((off & (align - 1ULL)) != 0ULL || off > _size || size > _size - off) {
+            os_unfair_lock_unlock(&_heapLock);
+            return NO;
+        }
+        const uint64_t end = off + size;
+        std::vector<std::pair<uint64_t, uint64_t>> next;
+        next.reserve(_freeRanges.size() + 1U);
+        for (const auto &r : _freeRanges) {
+            if (r.second <= off || r.first >= end) {
+                next.push_back(r);
+            } else {
+                if (r.first < off) next.push_back({r.first, off});
+                if (r.second > end) next.push_back({end, r.second});
+            }
+        }
+        _freeRanges.swap(next);
+        uint64_t freeTotal = 0ULL;
+        for (const auto &r : _freeRanges) freeTotal += (r.second - r.first);
+        _usedBytes = (_size > freeTotal) ? (_size - freeTotal) : 0ULL;
+        *outOffset = off;
+        os_unfair_lock_unlock(&_heapLock);
+        return YES;
+    }
+    for (size_t i = 0U; i < _freeRanges.size(); ++i) {
+        const uint64_t rStart = _freeRanges[i].first;
+        const uint64_t rEnd = _freeRanges[i].second;
+        const uint64_t alignedStart = (rStart + align - 1ULL) & ~(align - 1ULL);
+        if (alignedStart <= rEnd && size <= rEnd - alignedStart) {
+            const uint64_t allocEnd = alignedStart + size;
+            _freeRanges.erase(_freeRanges.begin() + static_cast<ptrdiff_t>(i));
+            if (alignedStart > rStart) {
+                _freeRanges.push_back({rStart, alignedStart});
+            }
+            if (allocEnd < rEnd) {
+                _freeRanges.push_back({allocEnd, rEnd});
+            }
+            std::sort(_freeRanges.begin(), _freeRanges.end());
+            uint64_t freeTotal = 0ULL;
+            for (const auto &r : _freeRanges) freeTotal += (r.second - r.first);
+            _usedBytes = (_size > freeTotal) ? (_size - freeTotal) : 0ULL;
+            *outOffset = alignedStart;
+            os_unfair_lock_unlock(&_heapLock);
+            return YES;
+        }
+    }
+    os_unfair_lock_unlock(&_heapLock);
+    return NO;
+}
+- (void)_reclaimAliasableRangeOffset:(uint64_t)offset size:(uint64_t)size {
+    if (size == 0ULL) return;
+    os_unfair_lock_lock(&_heapLock);
+    if (offset >= _size) {
+        os_unfair_lock_unlock(&_heapLock);
+        return;
+    }
+    const uint64_t end = std::min<uint64_t>(_size, offset + size);
+    _freeRanges.push_back({offset, end});
+    std::sort(_freeRanges.begin(), _freeRanges.end());
+    std::vector<std::pair<uint64_t, uint64_t>> merged;
+    merged.reserve(_freeRanges.size());
+    for (const auto &r : _freeRanges) {
+        if (!merged.empty() && r.first <= merged.back().second) {
+            if (r.second > merged.back().second) merged.back().second = r.second;
+        } else {
+            merged.push_back(r);
+        }
+    }
+    _freeRanges.swap(merged);
+    uint64_t freeTotal = 0ULL;
+    for (const auto &r : _freeRanges) freeTotal += (r.second - r.first);
+    _usedBytes = (_size > freeTotal) ? (_size - freeTotal) : 0ULL;
+    os_unfair_lock_unlock(&_heapLock);
 }
 - (id<MTLBuffer>)newBufferWithLength:(NSUInteger)length options:(MTLResourceOptions)options {
-    NSUInteger need = static_cast<NSUInteger>(nnv_align_up(std::max<NSUInteger>(length, 16U), 4096U));
-    NSUInteger off = static_cast<NSUInteger>(nnv_align_up(_bumpOffset, 4096U));
-    if (_bo.handle != 0 && off + need <= _size) {
-        _bumpOffset = off + need;
-        return [[NNVBuffer alloc] initWithState:_state heap:(id<MTLHeap>)self bo:_bo offset:off length:length options:options];
+    if (length == 0U) return nil;
+    const uint64_t need = nnv_align_up(std::max<uint64_t>(length, 256ULL), 256ULL);
+    uint64_t off = 0ULL;
+    if (![self _allocateOffset:&off size:need align:256ULL explicitOffset:0U hasExplicitOffset:NO]) {
+        return nil;
     }
-    NNVBuffer *b = [[NNVBuffer alloc] initWithState:_state length:length options:options initialBytes:nullptr];
-    if (b) b->_heap = (id<MTLHeap>)self;
-    return b;
+    return [[NNVBuffer alloc] initWithState:_state heap:(id<MTLHeap>)self bo:_bo
+                                     offset:static_cast<NSUInteger>(off)
+                                     length:length
+                                  allocSize:static_cast<NSUInteger>(need)
+                                    options:options];
 }
 - (id<MTLBuffer>)newBufferWithLength:(NSUInteger)length options:(MTLResourceOptions)options offset:(NSUInteger)offset {
-    if (_bo.handle != 0 && offset + length <= _size) {
-        if (offset + length > _bumpOffset) _bumpOffset = static_cast<NSUInteger>(nnv_align_up(offset + length, 4096U));
-        return [[NNVBuffer alloc] initWithState:_state heap:(id<MTLHeap>)self bo:_bo offset:offset length:length options:options];
+    if (length == 0U) return nil;
+    const uint64_t need = nnv_align_up(std::max<uint64_t>(length, 256ULL), 256ULL);
+    uint64_t off = 0ULL;
+    if (![self _allocateOffset:&off size:need align:256ULL explicitOffset:offset hasExplicitOffset:YES]) {
+        return nil;
     }
-    return [self newBufferWithLength:length options:options];
+    return [[NNVBuffer alloc] initWithState:_state heap:(id<MTLHeap>)self bo:_bo
+                                     offset:static_cast<NSUInteger>(off)
+                                     length:length
+                                  allocSize:static_cast<NSUInteger>(need)
+                                    options:options];
 }
 - (id<MTLBuffer>)newBufferWithLength:(NSUInteger)length options:(MTLResourceOptions)options atOffset:(NSUInteger)offset {
     return [self newBufferWithLength:length options:options offset:offset];
 }
 - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)desc {
     if (!desc) return nil;
-    uint64_t row = nnv_align_up(nnv_row_bytes_for_mip(desc.pixelFormat, std::max<NSUInteger>(1, desc.width)), 128ULL);
-    uint64_t rows = nnv_row_count_for_mip(desc.pixelFormat, std::max<NSUInteger>(1, desc.height));
-    uint64_t d = std::max<NSUInteger>(1, desc.depth);
-    uint64_t arr = nnv_tex_total_slices(desc.textureType, desc.arrayLength);
-    uint64_t sz = row * rows * d * arr;
-    if (desc.mipmapLevelCount > 1U) sz = (sz * 3ULL) / 2ULL;
-    NSUInteger need = static_cast<NSUInteger>(nnv_align_up(std::max<uint64_t>(sz, 4096ULL), 4096ULL));
-    NSUInteger off = static_cast<NSUInteger>(nnv_align_up(_bumpOffset, 4096U));
-    if (_bo.handle != 0 && off + need <= _size) {
-        _bumpOffset = off + need;
-        return [[NNVTexture alloc] initWithState:_state heap:(id<MTLHeap>)self bo:_bo offset:off descriptor:desc];
+    const uint64_t need = nnv_compute_texture_heap_bytes(desc);
+    uint64_t off = 0ULL;
+    if (![self _allocateOffset:&off size:need align:4096ULL explicitOffset:0U hasExplicitOffset:NO]) {
+        return nil;
     }
-    NNVTexture *t = [[NNVTexture alloc] initWithState:_state descriptor:desc];
-    if (t) t->_heap = (id<MTLHeap>)self;
-    return t;
+    return [[NNVTexture alloc] initWithState:_state heap:(id<MTLHeap>)self bo:_bo
+                                      offset:static_cast<NSUInteger>(off)
+                                   allocSize:static_cast<NSUInteger>(need)
+                                  descriptor:desc];
 }
 - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)desc offset:(NSUInteger)offset {
-    if (_bo.handle != 0 && desc && offset < _size) {
-        uint64_t end = nnv_align_up(offset + 4096ULL, 4096ULL);
-        if (end > _bumpOffset && end <= _size) _bumpOffset = static_cast<NSUInteger>(end);
-        return [[NNVTexture alloc] initWithState:_state heap:(id<MTLHeap>)self bo:_bo offset:offset descriptor:desc];
+    if (!desc) return nil;
+    const uint64_t need = nnv_compute_texture_heap_bytes(desc);
+    uint64_t off = 0ULL;
+    if (![self _allocateOffset:&off size:need align:4096ULL explicitOffset:offset hasExplicitOffset:YES]) {
+        return nil;
     }
-    return [self newTextureWithDescriptor:desc];
+    return [[NNVTexture alloc] initWithState:_state heap:(id<MTLHeap>)self bo:_bo
+                                      offset:static_cast<NSUInteger>(off)
+                                   allocSize:static_cast<NSUInteger>(need)
+                                  descriptor:desc];
 }
 - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)desc atOffset:(NSUInteger)offset {
     return [self newTextureWithDescriptor:desc offset:offset];
@@ -6534,10 +6927,10 @@ static inline void nnv_write_cb0_uav_slot(uint32_t *cb0, uint32_t slot, NNVTextu
     memset(cb0, 0, NM_NAK_CB0_ROOT_SIZE_BYTES);
     for (uint32_t i = 0; i < NM_NAK_CB0_MAX_BUF_SLOTS; ++i) {
         uint64_t va = zeroVa;
-        uint32_t sz = static_cast<uint32_t>(kNnvScratchZeroBytes);
+        uint64_t sz64 = kNnvScratchZeroBytes;
         if (inVas[i] != 0) {
             va = inVas[i];
-            sz = std::max<uint32_t>(inLens[i], 16U);
+            sz64 = std::max<uint64_t>(inLens[i], 16ULL);
         } else if (bufs[i] && bufs[i]->_bo.gpuVa != 0 && (bufs[i]->_boOffset + offs[i]) < bufs[i]->_bo.bytes) {
             if (bufs[i]->_bo.handle != 0 && _state) {
                 if (_cmdBuf) [_cmdBuf recordImportedBo:bufs[i]->_bo];
@@ -6546,12 +6939,12 @@ static inline void nnv_write_cb0_uav_slot(uint32_t *cb0, uint32_t slot, NNVTextu
             va = bufs[i]->_bo.gpuVa + bufs[i]->_boOffset + offs[i];
             uint64_t avail = bufs[i]->_bo.bytes - (bufs[i]->_boOffset + offs[i]);
             if (bufs[i]->_length > offs[i]) avail = std::min<uint64_t>(avail, bufs[i]->_length - offs[i]);
-            sz = static_cast<uint32_t>(std::min<uint64_t>(avail, 0xFFFFFFFFULL));
+            sz64 = avail;
         }
         cb0[i * 4 + 0] = static_cast<uint32_t>(va);
         cb0[i * 4 + 1] = static_cast<uint32_t>(va >> 32);
-        cb0[i * 4 + 2] = sz;
-        cb0[i * 4 + 3] = 0U;
+        cb0[i * 4 + 2] = static_cast<uint32_t>(sz64);
+        cb0[i * 4 + 3] = static_cast<uint32_t>(sz64 >> 32);
     }
     const uint32_t texBase = NM_NAK_CB0_TEX_OFFSET / 4U;
     for (uint32_t i = 0; i < NM_NAK_CB0_MAX_TEX_SLOTS; ++i) {
@@ -7308,10 +7701,26 @@ static inline void nnv_write_cb0_uav_slot(uint32_t *cb0, uint32_t slot, NNVTextu
     (void)stages;
     [self useResources:resources count:count usage:usage];
 }
-- (void)useHeap:(id<MTLHeap>)heap {}
-- (void)useHeap:(id<MTLHeap>)heap stages:(MTLRenderStages)stages {}
-- (void)useHeaps:(const id<MTLHeap> *)heaps count:(NSUInteger)count {}
-- (void)useHeaps:(const id<MTLHeap> *)heaps count:(NSUInteger)count stages:(MTLRenderStages)stages {}
+- (void)useHeap:(id<MTLHeap>)heap {
+    if (!_state || ![heap isKindOfClass:[NNVHeap class]]) return;
+    NNVHeap *h = (NNVHeap *)heap;
+    if (_cmdBuf) [_cmdBuf retainObj:h];
+    if (h->_bo.handle != 0) {
+        if (_cmdBuf) [_cmdBuf recordImportedBo:h->_bo];
+        [_state syncBo:&h->_bo flags:NNV_SYNC_FLAG_FOR_GPU];
+    }
+}
+- (void)useHeap:(id<MTLHeap>)heap stages:(MTLRenderStages)stages {
+    (void)stages;
+    [self useHeap:heap];
+}
+- (void)useHeaps:(const id<MTLHeap> *)heaps count:(NSUInteger)count {
+    for (NSUInteger i = 0; i < count; ++i) [self useHeap:(heaps ? heaps[i] : nil)];
+}
+- (void)useHeaps:(const id<MTLHeap> *)heaps count:(NSUInteger)count stages:(MTLRenderStages)stages {
+    (void)stages;
+    [self useHeaps:heaps count:count];
+}
 - (void)memoryBarrierWithScope:(MTLBarrierScope)scope afterStages:(MTLRenderStages)after beforeStages:(MTLRenderStages)before {}
 - (void)memoryBarrierWithResources:(const id<MTLResource> *)resources count:(NSUInteger)count afterStages:(MTLRenderStages)after beforeStages:(MTLRenderStages)before {}
 - (void)textureBarrier {}
@@ -7450,10 +7859,10 @@ static inline void nnv_write_cb0_uav_slot(uint32_t *cb0, uint32_t slot, NNVTextu
     memset(cb0Words, 0, NM_NAK_CB0_ROOT_SIZE_BYTES);
     for (uint32_t i = 0; i < NM_NAK_CB0_MAX_BUF_SLOTS; ++i) {
         uint64_t va = zeroVa;
-        uint32_t sz = static_cast<uint32_t>(kNnvScratchZeroBytes);
+        uint64_t sz64 = kNnvScratchZeroBytes;
         if (_inlineVa[i] != 0) {
             va = _inlineVa[i];
-            sz = std::max<uint32_t>(_inlineLen[i], 16U);
+            sz64 = std::max<uint64_t>(_inlineLen[i], 16ULL);
         } else if (_buffers[i] && _buffers[i]->_bo.gpuVa != 0 && (_buffers[i]->_boOffset + _offsets[i]) < _buffers[i]->_bo.bytes) {
             if (_buffers[i]->_bo.handle != 0) {
                 if (_cmdBuf) [_cmdBuf recordImportedBo:_buffers[i]->_bo];
@@ -7462,12 +7871,12 @@ static inline void nnv_write_cb0_uav_slot(uint32_t *cb0, uint32_t slot, NNVTextu
             va = _buffers[i]->_bo.gpuVa + _buffers[i]->_boOffset + _offsets[i];
             uint64_t avail = _buffers[i]->_bo.bytes - (_buffers[i]->_boOffset + _offsets[i]);
             if (_buffers[i]->_length > _offsets[i]) avail = std::min<uint64_t>(avail, _buffers[i]->_length - _offsets[i]);
-            sz = static_cast<uint32_t>(std::min<uint64_t>(avail, 0xFFFFFFFFULL));
+            sz64 = avail;
         }
         cb0Words[i * 4 + 0] = static_cast<uint32_t>(va);
         cb0Words[i * 4 + 1] = static_cast<uint32_t>(va >> 32);
-        cb0Words[i * 4 + 2] = sz;
-        cb0Words[i * 4 + 3] = 0U;
+        cb0Words[i * 4 + 2] = static_cast<uint32_t>(sz64);
+        cb0Words[i * 4 + 3] = static_cast<uint32_t>(sz64 >> 32);
     }
     // num_workgroups at NM_NAK_CB0_NUM_WG_OFFSET (512, dword 128).
     const uint32_t nwgBase = NM_NAK_CB0_NUM_WG_OFFSET / 4U;
@@ -7652,8 +8061,18 @@ static inline void nnv_write_cb0_uav_slot(uint32_t *cb0, uint32_t slot, NNVTextu
 - (void)useResources:(const id<MTLResource> *)resources count:(NSUInteger)count usage:(MTLResourceUsage)usage {
     for (NSUInteger i = 0; i < count; ++i) [self useResource:(resources ? resources[i] : nil) usage:usage];
 }
-- (void)useHeap:(id<MTLHeap>)heap {}
-- (void)useHeaps:(const id<MTLHeap> *)heaps count:(NSUInteger)count {}
+- (void)useHeap:(id<MTLHeap>)heap {
+    if (!_state || ![heap isKindOfClass:[NNVHeap class]]) return;
+    NNVHeap *h = (NNVHeap *)heap;
+    if (_cmdBuf) [_cmdBuf retainObj:h];
+    if (h->_bo.handle != 0) {
+        if (_cmdBuf) [_cmdBuf recordImportedBo:h->_bo];
+        [_state syncBo:&h->_bo flags:NNV_SYNC_FLAG_FOR_GPU];
+    }
+}
+- (void)useHeaps:(const id<MTLHeap> *)heaps count:(NSUInteger)count {
+    for (NSUInteger i = 0; i < count; ++i) [self useHeap:(heaps ? heaps[i] : nil)];
+}
 - (void)memoryBarrierWithScope:(MTLBarrierScope)scope {}
 - (void)memoryBarrierWithResources:(const id<MTLResource> *)resources count:(NSUInteger)count {}
 - (void)pushDebugGroup:(NSString *)string {}
@@ -7675,6 +8094,19 @@ static inline void nnv_write_cb0_uav_slot(uint32_t *cb0, uint32_t slot, NNVTextu
 }
 - (void)copyFromBuffer:(id<MTLBuffer>)sourceBuffer sourceOffset:(NSUInteger)sourceOffset toBuffer:(id<MTLBuffer>)destinationBuffer destinationOffset:(NSUInteger)destinationOffset size:(NSUInteger)size {
     if (![sourceBuffer isKindOfClass:[NNVBuffer class]] || ![destinationBuffer isKindOfClass:[NNVBuffer class]] || size == 0) return;
+    static constexpr NSUInteger kMaxBlitChunk = 256ULL * 1024ULL * 1024ULL;
+    if (size > kMaxBlitChunk) {
+        // Chunk multi-GB copies into 256 MiB dispatches so compute uint32 indices & CE 32-bit length never overflow.
+        NSUInteger copied = 0;
+        while (copied < size) {
+            NSUInteger chunk = std::min<NSUInteger>(kMaxBlitChunk, size - copied);
+            [self copyFromBuffer:sourceBuffer sourceOffset:(sourceOffset + copied)
+                        toBuffer:destinationBuffer destinationOffset:(destinationOffset + copied)
+                            size:chunk];
+            copied += chunk;
+        }
+        return;
+    }
     NNVBuffer *src = (NNVBuffer *)sourceBuffer;
     NNVBuffer *dst = (NNVBuffer *)destinationBuffer;
     if (_cmdBuf) {
@@ -7743,6 +8175,16 @@ static inline void nnv_write_cb0_uav_slot(uint32_t *cb0, uint32_t slot, NNVTextu
 }
 - (void)fillBuffer:(id<MTLBuffer>)buffer range:(NSRange)range value:(uint8_t)value {
     if (![buffer isKindOfClass:[NNVBuffer class]] || range.length == 0) return;
+    static constexpr NSUInteger kMaxFillChunk = 256ULL * 1024ULL * 1024ULL;
+    if (range.length > kMaxFillChunk) {
+        NSUInteger filled = 0;
+        while (filled < range.length) {
+            NSUInteger chunk = std::min<NSUInteger>(kMaxFillChunk, range.length - filled);
+            [self fillBuffer:buffer range:NSMakeRange(range.location + filled, chunk) value:value];
+            filled += chunk;
+        }
+        return;
+    }
     NNVBuffer *dst = (NNVBuffer *)buffer;
     if (_cmdBuf) [_cmdBuf retainObj:dst];
     if (_state && _state->_hasCeCh && dst->_bo.gpuVa && range.length >= 4U) {
@@ -10009,7 +10451,7 @@ static_assert(sizeof(NnvImageFilterArgumentSPI) == 24 && sizeof(NnvImageFilterFu
 - (NSUInteger)maxTextureLayers { return 2048; }
 - (NSUInteger)maxTextureBufferWidth { return 65536; }
 - (NSUInteger)maxTotalComputeThreadsPerThreadgroup { return 1024; }
-- (NSUInteger)maxComputeThreadgroupMemory { return 32768; }
+- (NSUInteger)maxComputeThreadgroupMemory { return 49152; }
 - (NSUInteger)maxComputeThreadgroupMemoryAlignmentBytes { return 16; }
 - (NSUInteger)maxConstantBufferArguments { return 31; }
 - (NSUInteger)maxFunctionConstantIndices { return 65536; }
@@ -10195,12 +10637,55 @@ static_assert(sizeof(NnvImageFilterArgumentSPI) == 24 && sizeof(NnvImageFilterFu
 - (BOOL)supportsPullModelInterpolation { return YES; }
 - (BOOL)supportsShaderBarycentricCoordinates { return YES; }
 - (uint64_t)recommendedMaxWorkingSetSize {
-    return NSProcessInfo.processInfo.physicalMemory / 3ULL * 2ULL;
+    static uint64_t sCapBytes = 0ULL;
+    static dispatch_once_t sCapOnce;
+    dispatch_once(&sCapOnce, ^{
+        const uint64_t phys = NSProcessInfo.processInfo.physicalMemory;
+        const char *prog = getprogname();
+        const bool isWs = (prog && strcmp(prog, "WindowServer") == 0);
+        uint64_t cap = 0ULL;
+        if (isWs) {
+            cap = (phys >= (24ULL << 30U)) ? (2048ULL << 20U) : (512ULL << 20U);
+        } else if (phys >= (48ULL << 30U)) {
+            // 64 GiB Jetson AGX Orin UMA: expose ~48 GiB working set for MLX / llama.cpp / PyTorch MPS / Blender.
+            cap = (phys / 4ULL) * 3ULL;
+        } else {
+            cap = (phys / 3ULL) * 2ULL;
+        }
+        NNVDeviceState *st = nnv_state(self);
+        if (st && st->_caps.va_range_end > st->_caps.va_range_start) {
+            const uint64_t vaCap = ((st->_caps.va_range_end - st->_caps.va_range_start) * 3ULL) / 4ULL;
+            if (vaCap > 0ULL && cap > vaCap) cap = vaCap;
+        }
+        const char *env = getenv("NNV_WORKING_SET_MB");
+        if (env && env[0] != '\0') {
+            unsigned long long mb = strtoull(env, nullptr, 10);
+            if (mb >= 128ULL && mb <= 65536ULL) cap = mb * 1024ULL * 1024ULL;
+        }
+        sCapBytes = cap;
+    });
+    return sCapBytes;
 }
 - (NSUInteger)maxThreadgroupMemoryLength { return 49152U; }
-- (NSUInteger)maxBufferLength { return 256ULL * 1024ULL * 1024ULL; }
+- (NSUInteger)maxBufferLength {
+    const uint64_t phys = NSProcessInfo.processInfo.physicalMemory;
+    uint64_t limit = kNnvMaxBufferBytes; // 32 GiB on 64 GiB Orin
+    const uint64_t physCap = (phys / 4ULL) * 3ULL;
+    if (physCap > 0ULL && physCap < limit) {
+        limit = physCap;
+    }
+    NNVDeviceState *st = nnv_state(self);
+    if (st && st->_caps.va_range_end > st->_caps.va_range_start) {
+        const uint64_t vaHalf = (st->_caps.va_range_end - st->_caps.va_range_start) / 2ULL;
+        if (vaHalf > 0ULL && vaHalf < limit) limit = vaHalf;
+    }
+    return static_cast<NSUInteger>(limit);
+}
 - (MTLSize)maxThreadsPerThreadgroup { return MTLSizeMake(1024, 1024, 64); }
-- (NSUInteger)currentAllocatedSize { return 0; }
+- (NSUInteger)currentAllocatedSize {
+    NNVDeviceState *st = nnv_state(self);
+    return st ? static_cast<NSUInteger>(st->_allocatedBytes.load(std::memory_order_relaxed)) : 0U;
+}
 - (NSUInteger)minimumLinearTextureAlignmentForPixelFormat:(MTLPixelFormat)format { return 256U; }
 - (NSUInteger)minimumTextureBufferAlignmentForPixelFormat:(MTLPixelFormat)format { return 256U; }
 - (MTLReadWriteTextureTier)readWriteTextureSupport { return MTLReadWriteTextureTier2; }
@@ -10223,7 +10708,18 @@ static_assert(sizeof(NnvImageFilterArgumentSPI) == 24 && sizeof(NnvImageFilterFu
             return YES;
         case MTLGPUFamilyApple3: {
             const char *prog = getprogname();
-            return (prog && strcmp(prog, "WindowServer") == 0);
+            if (prog && strcmp(prog, "WindowServer") == 0) return YES;
+            static const bool sApple7 = (getenv("NNV_TEST_APPLE7") != nullptr && getenv("NNV_TEST_APPLE7")[0] == '1');
+            return sApple7 ? YES : NO;
+        }
+        case MTLGPUFamilyApple1:
+        case MTLGPUFamilyApple2:
+        case MTLGPUFamilyApple4:
+        case MTLGPUFamilyApple5:
+        case MTLGPUFamilyApple6:
+        case MTLGPUFamilyApple7: {
+            static const bool sApple7 = (getenv("NNV_TEST_APPLE7") != nullptr && getenv("NNV_TEST_APPLE7")[0] == '1');
+            return sApple7 ? YES : NO;
         }
         default:
             return NO;
@@ -10576,39 +11072,53 @@ static_assert(sizeof(NnvImageFilterArgumentSPI) == 24 && sizeof(NnvImageFilterFu
 }
 - (MTLSizeAndAlign)heapTextureSizeAndAlignWithDescriptor:(MTLTextureDescriptor *)desc {
     if (!desc) return {4096U, 4096U};
-    uint64_t w = std::max<uint64_t>(1ULL, desc.width);
-    uint64_t h = std::max<uint64_t>(1ULL, desc.height);
-    uint64_t d = std::max<uint64_t>(1ULL, desc.depth);
-    uint64_t arr = nnv_tex_total_slices(desc.textureType, desc.arrayLength);
-    uint64_t row = nnv_align_up(nnv_row_bytes_for_mip(desc.pixelFormat, w), 128ULL);
-    uint64_t rows = nnv_row_count_for_mip(desc.pixelFormat, h);
-    uint64_t sz = row * rows * d * arr;
-    if (desc.mipmapLevelCount > 1U) sz = (sz * 3ULL) / 2ULL;
-    sz = nnv_align_up(std::max<uint64_t>(sz, 4096ULL), 4096ULL);
-    return {static_cast<NSUInteger>(sz), 4096U};
+    return {static_cast<NSUInteger>(nnv_compute_texture_heap_bytes(desc)), 4096U};
 }
 - (MTLSizeAndAlign)heapBufferSizeAndAlignWithLength:(NSUInteger)length options:(MTLResourceOptions)options {
     (void)options;
-    NSUInteger sz = static_cast<NSUInteger>(nnv_align_up(std::max<uint64_t>(length, 4096ULL), 4096ULL));
-    return {sz, 4096U};
+    NSUInteger sz = static_cast<NSUInteger>(nnv_align_up(std::max<uint64_t>(length, 256ULL), 256ULL));
+    return {sz, 256U};
 }
 - (id<MTLHeap>)newHeapWithDescriptor:(MTLHeapDescriptor *)descriptor {
+    NSUInteger reqSz = descriptor ? std::max<NSUInteger>(descriptor.size, kNnvPageSize16k) : kNnvPageSize16k;
+    if (reqSz > kNnvMaxBufferBytes) return nil;
     NNVHeap *h = [[NNVHeap alloc] init];
+    if (!h) return nil;
     h->_device = self;
     h->_state = nnv_state(self);
-    NSUInteger reqSz = descriptor ? std::max<NSUInteger>(descriptor.size, kNnvPageSize16k) : kNnvPageSize16k;
     h->_size = static_cast<NSUInteger>(nnv_align_up(reqSz, kNnvPageSize16k));
     h->_storageMode = descriptor ? descriptor.storageMode : MTLStorageModeShared;
     h->_cpuCacheMode = descriptor ? descriptor.cpuCacheMode : MTLCPUCacheModeDefaultCache;
     h->_hazardTrackingMode = descriptor ? descriptor.hazardTrackingMode : MTLHazardTrackingModeDefault;
     h->_resourceOptions = descriptor ? descriptor.resourceOptions : MTLResourceStorageModeShared;
     h->_type = descriptor ? descriptor.type : MTLHeapTypeAutomatic;
-    if (h->_state) {
+    if (h->_state && h->_state->_hw) {
+        bool ok = false;
         os_unfair_lock_lock(&h->_state->_lock);
-        (void)[h->_state allocAndMapBo:h->_size flags:kNnvMemCoherent needCpu:true out:&h->_bo];
+        if (h->_size > kNnvLargeBoThreshold) {
+            ok = [h->_state allocAndMapLargeBo:h->_size flags:kNnvMemCoherent out:&h->_bo outMmapPtr:&h->_mmapPtr outMmapLen:&h->_mmapLen];
+        } else {
+            ok = [h->_state allocAndMapBo:h->_size flags:kNnvMemCoherent needCpu:true out:&h->_bo];
+            if (!ok && h->_size > (16ULL << 20U)) {
+                ok = [h->_state allocAndMapLargeBo:h->_size flags:kNnvMemCoherent out:&h->_bo outMmapPtr:&h->_mmapPtr outMmapLen:&h->_mmapLen];
+            }
+        }
         os_unfair_lock_unlock(&h->_state->_lock);
+        if (!ok) {
+            return nil;
+        }
+    } else {
+        void *p = mmap(nullptr, h->_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+        if (p == MAP_FAILED || !p) return nil;
+        h->_mmapPtr = p;
+        h->_mmapLen = h->_size;
+        h->_bo.cpuAddr = reinterpret_cast<uint64_t>(p);
+        h->_bo.cpuSize = h->_size;
+        h->_bo.bytes = h->_size;
+        h->_bo.cpuMapped = true;
     }
-    return h;
+    [h _initFreeList];
+    return (id<MTLHeap>)h;
 }
 
 - (id<MTLLibrary>)_newLibraryFromMetallibNSData:(NSData *)data error:(NSError **)error {
@@ -11598,6 +12108,32 @@ static void nnv_register_spi_protocols(void) {
             const char *protoName;
         };
         const Entry entries[] = {
+            // Public Metal protocols required by MPS (e.g. MPSCommandBufferImageCache checks conformsToProtocol:MTLCommandBuffer).
+            {"NNVCommandQueue", "MTLCommandQueue"},
+            {"NNVCommandBuffer", "MTLCommandBuffer"},
+            {"NNVBuffer", "MTLResource"},
+            {"NNVBuffer", "MTLBuffer"},
+            {"NNVTexture", "MTLResource"},
+            {"NNVTexture", "MTLTexture"},
+            {"NNVHeap", "MTLHeap"},
+            {"NNVRenderCommandEncoder", "MTLCommandEncoder"},
+            {"NNVRenderCommandEncoder", "MTLRenderCommandEncoder"},
+            {"NNVComputeCommandEncoder", "MTLCommandEncoder"},
+            {"NNVComputeCommandEncoder", "MTLComputeCommandEncoder"},
+            {"NNVBlitCommandEncoder", "MTLCommandEncoder"},
+            {"NNVBlitCommandEncoder", "MTLBlitCommandEncoder"},
+            {"NNVRenderPipelineState", "MTLRenderPipelineState"},
+            {"NNVComputePipelineState", "MTLComputePipelineState"},
+            {"NNVSamplerState", "MTLSamplerState"},
+            {"NNVDepthStencilState", "MTLDepthStencilState"},
+            {"NNVFence", "MTLFence"},
+            {"NNVSharedEvent", "MTLEvent"},
+            {"NNVSharedEvent", "MTLSharedEvent"},
+            {"NNVLibrary", "MTLLibrary"},
+            {"NNVFunction", "MTLFunction"},
+            {"NNVResidencySet", "MTLResidencySet"},
+            {"NNVArgumentEncoder", "MTLArgumentEncoder"},
+            // Private Metal SPI protocols.
             {"NNVCommandQueue", "MTLCommandQueueSPI"},
             {"NNVCommandBuffer", "MTLCommandBufferSPI"},
             {"NNVBuffer", "MTLResourceSPI"},
@@ -11775,12 +12311,12 @@ static void nnv_apply_default_ci_mps_env(void) {
     dispatch_once(&once, ^{
         char bootargs[2048] = {};
         size_t len = sizeof(bootargs) - 1u;
-        bool enableMps = false;
+        bool disableMps = false;
         if (sysctlbyname("kern.bootargs", bootargs, &len, nullptr, 0) == 0 && len > 0u) {
             bootargs[std::min<size_t>(len, sizeof(bootargs) - 1u)] = '\0';
-            enableMps = nnv_bootargs_has_token(bootargs, "ci-mps=1");
+            disableMps = nnv_bootargs_has_token(bootargs, "ci-mps=0");
         }
-        if (!enableMps) {
+        if (disableMps) {
             setenv("CI_ENABLE_MPS", "0", 0);
         }
     });

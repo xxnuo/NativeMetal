@@ -1239,7 +1239,7 @@ mod tests {
         fn call_struct_method(
             &mut self,
             selector: u32,
-            _input: &[u8],
+            input: &[u8],
             output: &mut [u8],
         ) -> Result<usize, XnuNvidiaError> {
             match selector {
@@ -1251,15 +1251,44 @@ mod tests {
                 NNV_SEL_ALLOC_BO => {
                     let h = self.next_handle;
                     self.next_handle += 1;
-                    let r = NativeNvidiaAllocBoResp { status: 0, bo_handle: h, allocated_bytes: 16384, phys_addr_hint: 0x9000_0000 };
+                    let mut req = NativeNvidiaAllocBoReq::default();
+                    if input.len() >= core::mem::size_of::<NativeNvidiaAllocBoReq>() {
+                        as_bytes_mut(&mut req).copy_from_slice(&input[..core::mem::size_of::<NativeNvidiaAllocBoReq>()]);
+                    }
+                    let sz = if req.size_bytes > 0 { req.size_bytes } else { 16384 };
+                    let r = NativeNvidiaAllocBoResp { status: 0, bo_handle: h, allocated_bytes: sz, phys_addr_hint: 0x9000_0000 };
                     let b = as_bytes(&r);
                     output[..b.len()].copy_from_slice(b);
                     Ok(b.len())
                 }
                 NNV_SEL_MAP_BO => {
+                    let mut req = NativeNvidiaMapBoReq::default();
+                    if input.len() >= core::mem::size_of::<NativeNvidiaMapBoReq>() {
+                        as_bytes_mut(&mut req).copy_from_slice(&input[..core::mem::size_of::<NativeNvidiaMapBoReq>()]);
+                    }
+                    let sz = if req.length_bytes > 0 { req.length_bytes } else { 16384 };
                     let va = self.next_va;
-                    self.next_va += 16384;
-                    let r = NativeNvidiaMapBoResp { status: 0, reserved: 0, gpu_va: va, mapped_bytes: 16384 };
+                    self.next_va += sz;
+                    let r = NativeNvidiaMapBoResp { status: 0, reserved: 0, gpu_va: va, mapped_bytes: sz };
+                    let b = as_bytes(&r);
+                    output[..b.len()].copy_from_slice(b);
+                    Ok(b.len())
+                }
+                NNV_SEL_IMPORT_USER_RANGE => {
+                    let mut req = NativeNvidiaImportUserRangeReq::default();
+                    if input.len() >= core::mem::size_of::<NativeNvidiaImportUserRangeReq>() {
+                        as_bytes_mut(&mut req).copy_from_slice(&input[..core::mem::size_of::<NativeNvidiaImportUserRangeReq>()]);
+                    }
+                    let h = self.next_handle;
+                    self.next_handle += 1;
+                    let va = self.next_va;
+                    self.next_va += req.size_bytes;
+                    let r = NativeNvidiaImportUserRangeResp {
+                        status: 0,
+                        bo_handle: h,
+                        gpu_va: va,
+                        mapped_bytes: req.size_bytes,
+                    };
                     let b = as_bytes(&r);
                     output[..b.len()].copy_from_slice(b);
                     Ok(b.len())
@@ -1290,7 +1319,7 @@ mod tests {
                     Ok(b.len())
                 }
                 NNV_SEL_WAIT_SEM => {
-                    let req = unsafe { core::ptr::read_unaligned(_input.as_ptr().cast::<NativeNvidiaWaitSemReq>()) };
+                    let req = unsafe { core::ptr::read_unaligned(input.as_ptr().cast::<NativeNvidiaWaitSemReq>()) };
                     let (status, completed_value) = match req.target_value {
                         999 => (NNV_ERR_TIMEOUT, 0),
                         888 => (NNV_ERR_UNSUPPORTED, 0),
@@ -1684,5 +1713,27 @@ mod tests {
             dev.wait_sem(1, 4, 1, 1_000_000),
             Err(XnuNvidiaError::InvalidArgument(_))
         ));
+    }
+
+    #[test]
+    fn multi_gb_alloc_map_and_import_64bit_sizes() {
+        let mut dev = NvidiaXnuDevice::open(MockTransport::new(NGP_BGRX8888)).unwrap();
+        let sz_16g: u64 = 16u64 << 30;
+        let bo = dev.alloc_bo(sz_16g, NNV_MEM_FLAG_COHERENT, NNV_PAGE_SIZE_4K).unwrap();
+        assert_eq!(bo.allocated_bytes, sz_16g);
+        let mapped = dev
+            .map_bo(bo.bo_handle, NNV_PAGE_SIZE_64K, 0, sz_16g, NNV_MEM_FLAG_COHERENT)
+            .unwrap();
+        assert_eq!(mapped.bytes, sz_16g);
+        dev.unmap_bo(mapped.gpu_va, sz_16g).unwrap();
+        dev.free_bo(bo.bo_handle).unwrap();
+
+        let sz_32g: u64 = 32u64 << 30;
+        assert!(sz_32g <= NATIVE_NV_MAX_BO_BYTES);
+        let imp = dev
+            .import_user_range(0x10_0000_0000, sz_32g, NNV_MEM_FLAG_COHERENT, NNV_PAGE_SIZE_64K)
+            .unwrap();
+        assert_eq!(imp.bytes, sz_32g);
+        dev.free_bo(imp.handle).unwrap();
     }
 }

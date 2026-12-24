@@ -8,6 +8,7 @@ pub const NATIVE_NV_ABI_VERSION: u32 = 1;
 pub const NATIVE_NV_MIG_MAX_BYTES: usize = 4080;
 pub const NATIVE_NV_MAX_GPFIFO_BATCH: usize = 128;
 pub const NATIVE_NV_MAX_MAP_PAGES: usize = 256;
+pub const NATIVE_NV_MAX_BO_BYTES: u64 = 48u64 << 30;
 pub const NATIVE_NV_FENCE_SLOTS: usize = 64;
 pub const NATIVE_NV_FENCE_MAGIC: u32 = 0x4E46_564E; // "NVFN"
 
