@@ -1496,11 +1496,13 @@ struct NnvRetiredBo {
     NnvBoAlloc bo;
     uint64_t grFence;
     uint64_t ceFence;
+    uint64_t flushEpoch;
 };
 
 struct NnvRetiredTic {
     uint32_t slot;
     uint64_t grFence;
+    uint64_t flushEpoch;
 };
 
 @interface NNVDeviceState : NSObject {
@@ -1557,6 +1559,10 @@ struct NnvRetiredTic {
     uint64_t _uploadHalf0CeFence;
     uint64_t _uploadHalf1GrFence;
     uint64_t _uploadHalf1CeFence;
+    uint32_t _uploadHalfRefs[2];
+    uint32_t _unflushedGrBatches;
+    uint64_t _flushEpoch;
+    uint64_t _lastDrainGrFence;
     bool _uploadDirtyHas;
     uint64_t _uploadDirtyLo;
     uint64_t _uploadDirtyHi;
@@ -1692,6 +1698,11 @@ static bool nnv_is_small_helper_proc(void) {
     _uploadHalf0CeFence = 0ULL;
     _uploadHalf1GrFence = 0ULL;
     _uploadHalf1CeFence = 0ULL;
+    _uploadHalfRefs[0] = 0U;
+    _uploadHalfRefs[1] = 0U;
+    _unflushedGrBatches = 0U;
+    _flushEpoch = 0ULL;
+    _lastDrainGrFence = 0ULL;
     _nextGrFence = 1ULL;
     _pendingGrFence = 0ULL;
     _completedGrFence.store(0ULL, std::memory_order_relaxed);
@@ -1717,7 +1728,8 @@ static bool nnv_is_small_helper_proc(void) {
     const char *clr3dEnv = getenv("NNV_3D_CLEAR");
     _use3dClear = !(clr3dEnv && clr3dEnv[0] == '0');
     const char *gpuSyncEnv = getenv("NNV_GPU_SYNC");
-    _gpuSync = !(gpuSyncEnv && gpuSyncEnv[0] == '0');
+    // Opt-in only until ACQUIRE_SWITCH_TSG_EN is silicon-verified across multi-client GR/CE load.
+    _gpuSync = (gpuSyncEnv && gpuSyncEnv[0] == '1');
     const char *cbEnv = getenv("NNV_BLIT_COMPUTE");
     _disableComputeBlit = (cbEnv && cbEnv[0] == '0');
     const char *spinEnv = getenv("NNV_SPIN_US");
@@ -1861,8 +1873,8 @@ static bool nnv_is_small_helper_proc(void) {
         const bool hasGr = (nnv_ffi_create_channel(_hw, cls3d, 256U, 0U, &grCh) == 0);
         const bool hasCe = (nnv_ffi_create_channel(_hw, clsCe, 256U, 1U, &ceCh) == 0);
 
-        const uint64_t pbBytes = isWs ? (4ULL * 1024ULL * 1024ULL) : (isSmallHelper ? (32ULL * 1024ULL) : (256ULL * 1024ULL));
-        const uint64_t upBytes = isWs ? (16ULL * 1024ULL * 1024ULL) : (isSmallHelper ? (64ULL * 1024ULL) : (512ULL * 1024ULL));
+        const uint64_t pbBytes = isWs ? (4ULL * 1024ULL * 1024ULL) : (isSmallHelper ? (512ULL * 1024ULL) : (1024ULL * 1024ULL));
+        const uint64_t upBytes = isWs ? (16ULL * 1024ULL * 1024ULL) : (isSmallHelper ? (2ULL * 1024ULL * 1024ULL) : (4ULL * 1024ULL * 1024ULL));
         NnvBoAlloc semBo = {}, pbBo = {}, zeroBo = {}, upBo = {}, ticBo = {}, tscBo = {};
         (void)[self allocAndMapBo:4096U flags:kNnvMemVolatile needCpu:true out:&semBo];
         (void)[self allocAndMapBo:(pbBytes + kNnvRingGuardBytes) flags:kNnvMemVolatile needCpu:true out:&pbBo];
@@ -2161,6 +2173,7 @@ static bool nnv_is_small_helper_proc(void) {
     const uint64_t ceDone = _completedCeFence.load(std::memory_order_acquire);
     while (!_retiredBos.empty()) {
         const NnvRetiredBo &front = _retiredBos.front();
+        if (front.flushEpoch > 0ULL && (_flushEpoch < front.flushEpoch || _lastDrainGrFence > grDone)) break;
         if (front.grFence > grDone || front.ceFence > ceDone) break;
         NnvBoAlloc rbo = front.bo;
         if (_retiredBoBytes >= rbo.bytes) _retiredBoBytes -= rbo.bytes;
@@ -2170,6 +2183,7 @@ static bool nnv_is_small_helper_proc(void) {
     }
     while (!_retiredTics.empty()) {
         const NnvRetiredTic &front = _retiredTics.front();
+        if (front.flushEpoch > 0ULL && (_flushEpoch < front.flushEpoch || _lastDrainGrFence > grDone)) break;
         if (front.grFence > grDone) break;
         uint32_t slot = front.slot;
         _retiredTics.pop_front();
@@ -2191,7 +2205,7 @@ static bool nnv_is_small_helper_proc(void) {
     if (!bo->imported) {
         const uint64_t grDone = _completedGrFence.load(std::memory_order_acquire);
         const uint64_t ceDone = _completedCeFence.load(std::memory_order_acquire);
-        if (_pendingGrFence <= grDone && _pendingCeFence <= ceDone) {
+        if (_unflushedGrBatches == 0U && _pendingGrFence <= grDone && _pendingCeFence <= ceDone) {
             [self freeBoImmediateLocked:bo];
             return;
         }
@@ -2199,12 +2213,15 @@ static bool nnv_is_small_helper_proc(void) {
         item.bo = *bo;
         item.grFence = _pendingGrFence;
         item.ceFence = _pendingCeFence;
+        item.flushEpoch = (_unflushedGrBatches > 0U) ? (_flushEpoch + 1ULL) : 0ULL;
         _retiredBoBytes += bo->bytes;
         _retiredBos.push_back(item);
         memset(bo, 0, sizeof(*bo));
         while ((_retiredBoBytes > (256ULL << 20U) || _retiredBos.size() > 512U) && !_retiredBos.empty()) {
-            const uint64_t wGr = _retiredBos.front().grFence;
-            const uint64_t wCe = _retiredBos.front().ceFence;
+            const NnvRetiredBo &front = _retiredBos.front();
+            if (front.flushEpoch > 0ULL && _flushEpoch < front.flushEpoch) break;
+            const uint64_t wGr = std::max(front.grFence, front.flushEpoch > 0ULL ? _lastDrainGrFence : 0ULL);
+            const uint64_t wCe = front.ceFence;
             os_unfair_lock_unlock(&_lock);
             bool ok = [self waitForPendingGr:wGr ce:wCe timeoutMs:500U];
             os_unfair_lock_lock(&_lock);
@@ -2624,7 +2641,16 @@ static bool nnv_is_small_helper_proc(void) {
             break;
         }
         if (_uploadCursor < half && cur + sz > half) {
-            // Crossing Half 0 -> Half 1: snapshot Half 0 fence and wait only for Half 1.
+            // Crossing Half 0 -> Half 1: wait for any concurrent unflushed CB holding Half 1 refs first.
+            if (_uploadHalfRefs[1] > 0U) {
+                uint32_t spins = 0U;
+                while (_uploadHalfRefs[1] > 0U && spins++ < 2000U) {
+                    os_unfair_lock_unlock(&_lock);
+                    usleep(50);
+                    os_unfair_lock_lock(&_lock);
+                }
+            }
+            // Snapshot Half 0 fence and wait only for Half 1.
             if (_pendingGrFence > _uploadHalf0GrFence) _uploadHalf0GrFence = _pendingGrFence;
             if (_pendingCeFence > _uploadHalf0CeFence) _uploadHalf0CeFence = _pendingCeFence;
             [self pollCompletedFencesLocked];
@@ -2642,7 +2668,16 @@ static bool nnv_is_small_helper_proc(void) {
             if (cur + sz <= limit) break;
         }
         if (cur + sz > limit) {
-            // Wrapping Half 1 -> Half 0: snapshot Half 1 fence and wait only for Half 0.
+            // Wrapping Half 1 -> Half 0: wait for any concurrent unflushed CB holding Half 0 refs first.
+            if (_uploadHalfRefs[0] > 0U) {
+                uint32_t spins = 0U;
+                while (_uploadHalfRefs[0] > 0U && spins++ < 2000U) {
+                    os_unfair_lock_unlock(&_lock);
+                    usleep(50);
+                    os_unfair_lock_lock(&_lock);
+                }
+            }
+            // Snapshot Half 1 fence and wait only for Half 0.
             if (_pendingGrFence > _uploadHalf1GrFence) _uploadHalf1GrFence = _pendingGrFence;
             if (_pendingCeFence > _uploadHalf1CeFence) _uploadHalf1CeFence = _pendingCeFence;
             [self pollCompletedFencesLocked];
@@ -2999,7 +3034,7 @@ static bool nnv_is_small_helper_proc(void) {
     os_unfair_lock_lock(&_lock);
     [self reapRetiredLocked];
     [self pollCompletedFencesLocked];
-    if (_pendingGrFence <= _completedGrFence.load(std::memory_order_acquire)) {
+    if (_unflushedGrBatches == 0U && _pendingGrFence <= _completedGrFence.load(std::memory_order_acquire)) {
         if (_ticPoolBo.cpuMapped && _ticPoolBo.cpuAddr) {
             uint8_t *base = reinterpret_cast<uint8_t *>(_ticPoolBo.cpuAddr);
             memcpy(base + static_cast<size_t>(slot) * 32U, base, 32U);
@@ -3010,6 +3045,7 @@ static bool nnv_is_small_helper_proc(void) {
         NnvRetiredTic item = {};
         item.slot = slot;
         item.grFence = _pendingGrFence;
+        item.flushEpoch = (_unflushedGrBatches > 0U) ? (_flushEpoch + 1ULL) : 0ULL;
         _retiredTics.push_back(item);
     }
     os_unfair_lock_unlock(&_lock);
@@ -3018,6 +3054,12 @@ static bool nnv_is_small_helper_proc(void) {
 - (uint32_t)allocTransientTicSlot {
     os_unfair_lock_lock(&_lock);
     if (_ticTransientCursor >= _ticPoolEntries) {
+        uint32_t spins = 0U;
+        while (_unflushedGrBatches > 0U && spins++ < 2000U) {
+            os_unfair_lock_unlock(&_lock);
+            usleep(50);
+            os_unfair_lock_lock(&_lock);
+        }
         [self pollCompletedFencesLocked];
         uint64_t gr = _pendingGrFence;
         if (gr > _completedGrFence.load(std::memory_order_acquire)) {
@@ -8266,6 +8308,9 @@ static inline void nnv_write_cb0_uav_slot(uint32_t *cb0, uint32_t slot, NNVTextu
             [_stencilTarget refreshTicIfAllocated];
         }
     }
+    if (_cmdBuf) {
+        [_cmdBuf flushGrBatch];
+    }
 }
 - (void)setDepthStencilState:(id<MTLDepthStencilState>)depthStencilState {
     _depthStencilState = [depthStencilState isKindOfClass:[NNVDepthStencilState class]]
@@ -8746,7 +8791,10 @@ static inline void nnv_write_cb0_uav_slot(uint32_t *cb0, uint32_t slot, NNVTextu
 - (void)pushDebugGroup:(NSString *)string {}
 - (void)popDebugGroup {}
 - (void)insertDebugSignpost:(NSString *)string {}
-- (void)endEncoding { _ended = true; }
+- (void)endEncoding {
+    if (_cmdBuf) [_cmdBuf flushGrBatch];
+    _ended = true;
+}
 @end
 
 @implementation NNVBlitCommandEncoder
@@ -9286,7 +9334,10 @@ static inline void nnv_write_cb0_uav_slot(uint32_t *cb0, uint32_t slot, NNVTextu
 - (void)pushDebugGroup:(NSString *)string {}
 - (void)popDebugGroup {}
 - (void)insertDebugSignpost:(NSString *)string {}
-- (void)endEncoding { _ended = true; }
+- (void)endEncoding {
+    if (_cmdBuf) [_cmdBuf flushGrBatch];
+    _ended = true;
+}
 @end
 
 @interface NNVCommandQueue : NNVObject {
@@ -9325,7 +9376,25 @@ static inline void nnv_write_cb0_uav_slot(uint32_t *cb0, uint32_t slot, NNVTextu
     return self;
 }
 - (void)dealloc {
-    _grPendingWords.clear();
+    if (_state && (!_grPendingWords.empty() || _grBatchUploadHalfMask != 0U)) {
+        os_unfair_lock_lock(&_state->_lock);
+        if (_grBatchUploadHalfMask & 1U) {
+            if (_state->_uploadHalfRefs[0] > 0U) _state->_uploadHalfRefs[0]--;
+        }
+        if (_grBatchUploadHalfMask & 2U) {
+            if (_state->_uploadHalfRefs[1] > 0U) _state->_uploadHalfRefs[1]--;
+        }
+        if (!_grPendingWords.empty() && _state->_unflushedGrBatches > 0U) {
+            _state->_unflushedGrBatches--;
+            if (_state->_unflushedGrBatches == 0U) {
+                _state->_lastDrainGrFence = _state->_pendingGrFence;
+                _state->_flushEpoch++;
+            }
+        }
+        os_unfair_lock_unlock(&_state->_lock);
+        _grPendingWords.clear();
+        _grBatchUploadHalfMask = 0U;
+    }
     if (_state && _anyGpuWork && !_committed.load(std::memory_order_acquire)) {
         (void)[_state waitForPendingGr:_pendingGrSem ce:_pendingCeSem timeoutMs:500U];
     }
@@ -9447,6 +9516,15 @@ static inline void nnv_write_cb0_uav_slot(uint32_t *cb0, uint32_t slot, NNVTextu
     if (!_grPendingWords.empty() && (_grPendingWords.size() + count > maxBatchWords)) {
         [self flushGrBatch];
     }
+    const bool wasEmpty = _grPendingWords.empty();
+    const uint32_t newHalfBits = halfMask & ~_grBatchUploadHalfMask;
+    if (wasEmpty || newHalfBits != 0U) {
+        os_unfair_lock_lock(&_state->_lock);
+        if (wasEmpty) _state->_unflushedGrBatches++;
+        if (newHalfBits & 1U) _state->_uploadHalfRefs[0]++;
+        if (newHalfBits & 2U) _state->_uploadHalfRefs[1]++;
+        os_unfair_lock_unlock(&_state->_lock);
+    }
     _grPendingWords.insert(_grPendingWords.end(), words, words + count);
     _grBatchUploadBytes += uploadBytes;
     _grBatchUploadHalfMask |= halfMask;
@@ -9467,6 +9545,16 @@ static inline void nnv_write_cb0_uav_slot(uint32_t *cb0, uint32_t slot, NNVTextu
 }
 - (void)flushGrBatch {
     if (_grPendingWords.empty()) {
+        if (_state && _grBatchUploadHalfMask != 0U) {
+            os_unfair_lock_lock(&_state->_lock);
+            if (_grBatchUploadHalfMask & 1U) {
+                if (_state->_uploadHalfRefs[0] > 0U) _state->_uploadHalfRefs[0]--;
+            }
+            if (_grBatchUploadHalfMask & 2U) {
+                if (_state->_uploadHalfRefs[1] > 0U) _state->_uploadHalfRefs[1]--;
+            }
+            os_unfair_lock_unlock(&_state->_lock);
+        }
         _grBatchUploadBytes = 0ULL;
         _grBatchUploadHalfMask = 0U;
         return;
@@ -9477,11 +9565,27 @@ static inline void nnv_write_cb0_uav_slot(uint32_t *cb0, uint32_t slot, NNVTextu
         _grBatchUploadHalfMask = 0U;
         return;
     }
+    const uint32_t heldHalfMask = _grBatchUploadHalfMask;
     uint64_t semVal = 0ULL;
     const bool ok = [_state submitGrBatchWords:_grPendingWords.data()
                                          count:static_cast<uint32_t>(_grPendingWords.size())
-                                uploadHalfMask:_grBatchUploadHalfMask
+                                uploadHalfMask:heldHalfMask
                                      outSemVal:&semVal];
+    os_unfair_lock_lock(&_state->_lock);
+    if (heldHalfMask & 1U) {
+        if (_state->_uploadHalfRefs[0] > 0U) _state->_uploadHalfRefs[0]--;
+    }
+    if (heldHalfMask & 2U) {
+        if (_state->_uploadHalfRefs[1] > 0U) _state->_uploadHalfRefs[1]--;
+    }
+    if (_state->_unflushedGrBatches > 0U) {
+        _state->_unflushedGrBatches--;
+        if (_state->_unflushedGrBatches == 0U) {
+            _state->_lastDrainGrFence = _state->_pendingGrFence;
+            _state->_flushEpoch++;
+        }
+    }
+    os_unfair_lock_unlock(&_state->_lock);
     _grPendingWords.clear();
     _grBatchUploadBytes = 0ULL;
     _grBatchUploadHalfMask = 0U;
