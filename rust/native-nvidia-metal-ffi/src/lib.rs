@@ -1007,13 +1007,15 @@ pub extern "C" fn nnv_ffi_encode_3d_draw_ex_and_sem64(
         pb.mthd1(SUBCH_3D, g3d::SET_ZT_SELECT, 0);
         pb.mthd1(SUBCH_3D, g3d::SET_SURFACE_CLIP_HORIZONTAL, p.width << 16);
         pb.mthd1(SUBCH_3D, g3d::SET_SURFACE_CLIP_VERTICAL, p.height << 16);
+        g3d::set_ct_select_identity(&mut pb, rt_cnt as u32);
         for i in 0..8usize {
             if i < rt_cnt && p.rts[i].va != 0 && p.rts[i].hw_fmt != 0 {
                 let rt = &p.rts[i];
                 let rw = if rt.width > 0 { rt.width } else { p.width };
                 let rh = if rt.height > 0 { rt.height } else { p.height };
+                let mask = rt.write_mask & 0xF;
                 g3d::set_color_target_slot(&mut pb, i as u32, rt.va, rt.pitch_bytes, rh, rt.hw_fmt);
-                g3d::set_color_write_mask(&mut pb, i as u32, rt.write_mask & 0xF);
+                g3d::set_color_write_mask(&mut pb, i as u32, mask);
                 let ben = rt.blend_enable != 0;
                 g3d::set_blend_enabled(&mut pb, i as u32, ben);
                 if ben {
@@ -1029,17 +1031,23 @@ pub extern "C" fn nnv_ffi_encode_3d_draw_ex_and_sem64(
                     );
                 }
                 if rt.do_clear != 0 {
+                    if mask != 0xF {
+                        g3d::set_color_write_mask(&mut pb, i as u32, 0xF);
+                    }
                     g3d::clear_color_target_rt(&mut pb, i as u32, rw, rh, rt.clear_rgba);
+                    if mask != 0xF {
+                        g3d::set_color_write_mask(&mut pb, i as u32, mask);
+                    }
                 }
             } else {
                 g3d::set_color_target_slot(&mut pb, i as u32, 0, 0, 0, 0);
                 g3d::set_blend_enabled(&mut pb, i as u32, false);
             }
         }
-        g3d::set_ct_select_identity(&mut pb, rt_cnt as u32);
     } else if p.rt_va != 0 {
+        let mask0 = if p.color_write_mask == 0 { 0xF } else { p.color_write_mask & 0xF };
         g3d::set_color_target_pitch_wh(&mut pb, 0, p.rt_va, p.pitch_bytes, p.width, p.height, p.hw_fmt);
-        g3d::set_color_write_mask(&mut pb, 0, if p.color_write_mask == 0 { 0xF } else { p.color_write_mask });
+        g3d::set_color_write_mask(&mut pb, 0, mask0);
         if p.blend_enable != 0 {
             g3d::set_blend_enabled(&mut pb, 0, true);
             g3d::set_blend_equations(
@@ -1053,7 +1061,13 @@ pub extern "C" fn nnv_ffi_encode_3d_draw_ex_and_sem64(
             );
         }
         if p.do_clear != 0 {
+            if mask0 != 0xF {
+                g3d::set_color_write_mask(&mut pb, 0, 0xF);
+            }
             g3d::clear_color_target_rect(&mut pb, p.width, p.height, p.clear_rgba);
+            if mask0 != 0xF {
+                g3d::set_color_write_mask(&mut pb, 0, mask0);
+            }
         }
     } else {
         // Depth/stencil-only pass (no color attachment).
@@ -1791,6 +1805,40 @@ pub extern "C" fn nnv_ffi_try_start_gop_ce_presenter(
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn nnv_ffi_encode_gr_sem64_notify(
+    class_3d: u32,
+    sem_va: u64,
+    sem_value: u64,
+    out_words: *mut u32,
+    cap: u32,
+    out_count: *mut u32,
+) -> i32 {
+    if out_words.is_null() || class_3d == 0 || sem_va == 0 || (sem_va & 7) != 0 {
+        return NNV_ERR_INVALID_ARG;
+    }
+    let mut pb = PushBuf::new();
+    pb.set_object(SUBCH_3D, class_3d);
+    g3d::semaphore_release_64_notify(&mut pb, sem_va, sem_value);
+    write_pb(&pb, out_words, cap as usize, out_count)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nnv_ffi_encode_gpfifo_sem_acq_geq_64(
+    sem_va: u64,
+    sem_value: u64,
+    out_words: *mut u32,
+    cap: u32,
+    out_count: *mut u32,
+) -> i32 {
+    if out_words.is_null() || sem_va == 0 || (sem_va & 7) != 0 {
+        return NNV_ERR_INVALID_ARG;
+    }
+    let mut pb = PushBuf::new();
+    gpfifo::semaphore_acquire_geq_64(&mut pb, SUBCH_3D, sem_va, sem_value);
+    write_pb(&pb, out_words, cap as usize, out_count)
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn nnv_ffi_stop_gop_ce_presenter(presenter: *mut NnvGopCePresenter) {
     if !presenter.is_null() {
         let _ = catch_unwind(AssertUnwindSafe(|| unsafe {
@@ -1804,5 +1852,83 @@ pub extern "C" fn nnv_ffi_stop_gop_ce_presenter(presenter: *mut NnvGopCePresente
             }
             let _ = &mut p;
         }));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn encode_gr_sem64_notify_and_gpfifo_acq_geq_64() {
+        let mut words = [0u32; 32];
+        let mut count = 0u32;
+        assert_eq!(
+            nnv_ffi_encode_gr_sem64_notify(0xC797, 0x1_0000_0000, 42, words.as_mut_ptr(), 32, &mut count),
+            NNV_OK
+        );
+        assert_eq!(count, 22);
+        assert_eq!(words[1], 0xC797);
+
+        let mut acq = [0u32; 16];
+        let mut acq_cnt = 0u32;
+        assert_eq!(
+            nnv_ffi_encode_gpfifo_sem_acq_geq_64(0x1_0000_0040, 99, acq.as_mut_ptr(), 16, &mut acq_cnt),
+            NNV_OK
+        );
+        assert_eq!(acq_cnt, 6);
+        assert_eq!(acq[1], 0x0000_0040);
+        assert_eq!(acq[2], 0x1);
+        assert_eq!(acq[3], 99);
+        assert_eq!(acq[4], 0);
+        assert_eq!(acq[5], gpfifo::SEM_OP_ACQ_STRICT_GEQ | gpfifo::SEM_PAYLOAD_SIZE_64BIT);
+
+        // Unaligned VA rejected
+        assert_eq!(
+            nnv_ffi_encode_gpfifo_sem_acq_geq_64(0x1_0000_0004, 1, acq.as_mut_ptr(), 16, &mut acq_cnt),
+            NNV_ERR_INVALID_ARG
+        );
+    }
+
+    #[test]
+    fn draw_ex_clear_temporarily_enables_full_write_mask_and_restores() {
+        let mut p: NnvDraw3dParams = unsafe { core::mem::zeroed() };
+        p.class_3d = 0xC797;
+        p.width = 64;
+        p.height = 64;
+        p.rt_count = 1;
+        p.rts[0].va = 0x2_0000_0000;
+        p.rts[0].pitch_bytes = 256;
+        p.rts[0].width = 64;
+        p.rts[0].height = 64;
+        p.rts[0].hw_fmt = 0xCF;
+        p.rts[0].write_mask = 0x7; // RGB only (no alpha)
+        p.rts[0].do_clear = 1;
+        p.rts[0].clear_rgba = [0.1, 0.2, 0.3, 1.0];
+
+        let mut words = [0u32; 512];
+        let mut count = 0u32;
+        assert_eq!(
+            nnv_ffi_encode_3d_draw_ex_and_sem64(words.as_mut_ptr(), words.len(), &p, &mut count),
+            NNV_OK
+        );
+        let slice = &words[..count as usize];
+        let hdr_ct_write0 = pushbuf_nvidia::mthd_hdr_inc(SUBCH_3D, g3d::SET_CT_WRITE_BASE, 1);
+        let hdr_clear = pushbuf_nvidia::mthd_hdr_inc(SUBCH_3D, g3d::CLEAR_SURFACE, 1);
+        let full_mask = 1 | (1 << 4) | (1 << 8) | (1 << 12);
+        let rgb_mask = 1 | (1 << 4) | (1 << 8);
+        let mut masks = Vec::new();
+        let mut clear_pos = None;
+        for i in 0..slice.len().saturating_sub(1) {
+            if slice[i] == hdr_ct_write0 {
+                masks.push((i, slice[i + 1]));
+            }
+            if slice[i] == hdr_clear {
+                clear_pos = Some(i);
+            }
+        }
+        let cpos = clear_pos.expect("expected CLEAR_SURFACE");
+        assert!(masks.iter().any(|&(pos, val)| pos < cpos && val == full_mask));
+        assert!(masks.iter().any(|&(pos, val)| pos > cpos && val == rgb_mask));
     }
 }

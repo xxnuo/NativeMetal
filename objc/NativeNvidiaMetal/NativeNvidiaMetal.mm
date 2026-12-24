@@ -827,6 +827,70 @@ static inline uint32_t nnv_hw_color_fmt(MTLPixelFormat fmt) {
     }
 }
 
+static inline bool nnv_can_3d_clear_fmt(MTLPixelFormat fmt) {
+    if (nnv_is_xr10_format(fmt) || nnv_is_bc_format(fmt)) return false;
+    switch (fmt) {
+        case MTLPixelFormatA8Unorm:
+        case MTLPixelFormatR8Unorm:
+        case MTLPixelFormatR8Unorm_sRGB:
+        case MTLPixelFormatR8Snorm:
+        case MTLPixelFormatR16Unorm:
+        case MTLPixelFormatR16Snorm:
+        case MTLPixelFormatR16Float:
+        case MTLPixelFormatRG8Unorm:
+        case MTLPixelFormatRG8Unorm_sRGB:
+        case MTLPixelFormatRG8Snorm:
+        case MTLPixelFormatB5G6R5Unorm:
+        case MTLPixelFormatBGR5A1Unorm:
+        case MTLPixelFormatR32Float:
+        case MTLPixelFormatRG16Unorm:
+        case MTLPixelFormatRG16Snorm:
+        case MTLPixelFormatRG16Float:
+        case MTLPixelFormatRGBA8Unorm:
+        case (MTLPixelFormat)300:
+        case MTLPixelFormatRGBA8Unorm_sRGB:
+        case (MTLPixelFormat)301:
+        case MTLPixelFormatRGBA8Snorm:
+        case (MTLPixelFormat)302:
+        case MTLPixelFormatBGRA8Unorm:
+        case MTLPixelFormatBGRA8Unorm_sRGB:
+        case MTLPixelFormatRGB10A2Unorm:
+        case MTLPixelFormatRG11B10Float:
+        case MTLPixelFormatBGR10A2Unorm:
+        case MTLPixelFormatRG32Float:
+        case MTLPixelFormatRGBA16Unorm:
+        case MTLPixelFormatRGBA16Snorm:
+        case MTLPixelFormatRGBA16Float:
+        case (MTLPixelFormat)315:
+        case MTLPixelFormatRGBA32Float:
+        case (MTLPixelFormat)325:
+            return true;
+        default:
+            return false;
+    }
+}
+
+static inline void nnv_fill_3d_clear_rgba(MTLPixelFormat fmt, MTLClearColor cc, float outRgba[4]) {
+    // BGRA8Unorm_sRGB (0xD0) and RGBA8Unorm_sRGB (0xD6) are native hardware sRGB formats;
+    // R8Unorm_sRGB (0xF3) and RG8Unorm_sRGB (0xEA) map to linear hw_fmt and need software sRGB encode.
+    if (fmt == MTLPixelFormatR8Unorm_sRGB || fmt == MTLPixelFormatRG8Unorm_sRGB) {
+        outRgba[0] = static_cast<float>(nnv_linear_to_srgb(cc.red));
+        outRgba[1] = static_cast<float>(nnv_linear_to_srgb(cc.green));
+        outRgba[2] = static_cast<float>(nnv_linear_to_srgb(cc.blue));
+        outRgba[3] = static_cast<float>(cc.alpha);
+    } else {
+        outRgba[0] = static_cast<float>(cc.red);
+        outRgba[1] = static_cast<float>(cc.green);
+        outRgba[2] = static_cast<float>(cc.blue);
+        outRgba[3] = static_cast<float>(cc.alpha);
+    }
+}
+
+static inline void nnv_atomic_max_u64(std::atomic<uint64_t> &atom, uint64_t val) {
+    uint64_t prev = atom.load(std::memory_order_relaxed);
+    while (val > prev && !atom.compare_exchange_weak(prev, val, std::memory_order_release, std::memory_order_relaxed)) {}
+}
+
 static bool nnv_marker_present(const char *markerName) {
     Dl_info info = {};
     if (!dladdr(reinterpret_cast<const void *>(&nnv_marker_present), &info) || !info.dli_fname) {
@@ -925,12 +989,8 @@ static bool nnv_is_important_klog(const char *msg) {
     return strstr(msg, "CRASH") || strstr(msg, "NSException") ||
            strstr(msg, "TIMEOUT") || strstr(msg, "FAIL") ||
            strstr(msg, "fallback") || strstr(msg, "UNRECOGNIZED") ||
-           strstr(msg, "SPI-STUB") || strstr(msg, "state ready") ||
            strstr(msg, "NNVMetalDevice init OK") ||
-           strstr(msg, "import IOSurface") ||
-           strstr(msg, "fb-gpu") ||
-           strstr(msg, "CS-") ||
-           strstr(msg, "ZT bind");
+           strstr(msg, "fb-gpu");
 }
 
 static void nnv_klog(const char *fmt, ...) {
@@ -1432,9 +1492,22 @@ struct NnvNakInFlightCompile {
     }
 };
 
+struct NnvRetiredBo {
+    NnvBoAlloc bo;
+    uint64_t grFence;
+    uint64_t ceFence;
+};
+
+struct NnvRetiredTic {
+    uint32_t slot;
+    uint64_t grFence;
+};
+
 @interface NNVDeviceState : NSObject {
 @public
     os_unfair_lock _lock;
+    pthread_mutex_t _grSubmitLock; // serializes GR fence alloc + GPFIFO submit (never nested with _ceSubmitLock)
+    pthread_mutex_t _ceSubmitLock; // serializes CE fence alloc + GPFIFO submit (never nested with _grSubmitLock)
     os_unfair_lock _compilerLock; // O(1) compiler lifecycle only (never held across nm_nak_compile)
     os_unfair_lock _runtimeLock;
     std::atomic<bool> _runtimeReady;
@@ -1475,7 +1548,15 @@ struct NnvNakInFlightCompile {
     uint32_t _slmBytesPerWarp;
     uint32_t _slmBytesPerTpc;
     uint64_t _pbCursor;
+    uint64_t _pbHalf0GrFence;
+    uint64_t _pbHalf0CeFence;
+    uint64_t _pbHalf1GrFence;
+    uint64_t _pbHalf1CeFence;
     uint64_t _uploadCursor;
+    uint64_t _uploadHalf0GrFence;
+    uint64_t _uploadHalf0CeFence;
+    uint64_t _uploadHalf1GrFence;
+    uint64_t _uploadHalf1CeFence;
     bool _uploadDirtyHas;
     uint64_t _uploadDirtyLo;
     uint64_t _uploadDirtyHi;
@@ -1485,11 +1566,18 @@ struct NnvNakInFlightCompile {
     uint64_t _nextGrFence;
     uint64_t _pendingGrFence;
     std::atomic<uint64_t> _completedGrFence;
-    uint32_t _unwaitedGrCount;
+    uint64_t _grFenceRing[256];
+    uint32_t _grRingHead;
+    uint32_t _grRingTail;
     uint64_t _nextCeFence;
     uint64_t _pendingCeFence;
     std::atomic<uint64_t> _completedCeFence;
-    uint32_t _unwaitedCeCount;
+    uint64_t _ceFenceRing[256];
+    uint32_t _ceRingHead;
+    uint32_t _ceRingTail;
+    std::deque<NnvRetiredBo> _retiredBos;
+    uint64_t _retiredBoBytes;
+    std::deque<NnvRetiredTic> _retiredTics;
     uint64_t _submitCount;
     uint64_t _compileCount;
     uint64_t _compileFallbackCount;
@@ -1499,6 +1587,8 @@ struct NnvNakInFlightCompile {
     // syncs issue one L2 flush only when new GPU completions were observed since the last flush.
     bool _cmoFree;
     bool _inbandL2;
+    bool _use3dClear;
+    bool _gpuSync;
     bool _disableComputeBlit;
     uint32_t _spinUs;
     uint32_t _defaultWaitTimeoutMs;
@@ -1527,23 +1617,35 @@ struct NnvNakInFlightCompile {
 - (bool)allocAndMapLargeBo:(uint64_t)bytes flags:(uint32_t)flags out:(NnvBoAlloc *)outBo outMmapPtr:(void **)outMmapPtr outMmapLen:(uint64_t *)outMmapLen;
 - (bool)importRange:(uint64_t)userAddr bytes:(uint64_t)bytes out:(NnvBoAlloc *)outBo;
 - (bool)importRange:(uint64_t)userAddr bytes:(uint64_t)bytes flags:(uint32_t)flags out:(NnvBoAlloc *)outBo;
+- (void)pollCompletedFencesLocked;
+- (void)advanceFenceRingsLocked;
+- (void)freeBoImmediateLocked:(NnvBoAlloc *)bo;
+- (void)reapRetiredLocked;
+- (void)releaseBo:(NnvBoAlloc *)bo lastGrFence:(uint64_t)resGrFence lastCeFence:(uint64_t)resCeFence;
 - (void)releaseBo:(NnvBoAlloc *)bo;
 - (void)syncBo:(const NnvBoAlloc *)bo flags:(uint32_t)flags;
 - (void)syncHandle:(uint32_t)handle flags:(uint32_t)flags offset:(uint64_t)off length:(uint64_t)len;
 - (void)flushPendingL2InvalLocked;
+- (bool)submitGrBatchWords:(const uint32_t *)words count:(uint32_t)count uploadHalfMask:(uint32_t)uploadHalfMask outSemVal:(uint64_t *)outSemVal;
 - (bool)submitPushbufWords:(const uint32_t *)words count:(uint32_t)count useGr:(bool)useGr waitSem:(uint64_t)semVal waitNow:(bool)waitNow timeoutMs:(uint32_t)timeoutMs;
 - (bool)waitForFenceForGr:(bool)useGr value:(uint64_t)semVal timeoutMs:(uint32_t)timeoutMs;
 - (bool)waitForPendingGr:(uint64_t)grSem ce:(uint64_t)ceSem timeoutMs:(uint32_t)timeoutMs;
 - (void)waitAllPendingTimeoutMs:(uint32_t)timeoutMs;
 - (void)allocFenceForGrLocked:(bool)useGr outVal:(uint64_t *)outVal outVa:(uint64_t *)outVa;
 - (uint64_t)readSemLocked;
-- (bool)writePbLocked:(const uint32_t *)words count:(uint32_t)count prependL2Inval:(bool)prependL2Inval outVa:(uint64_t *)outVa outCount:(uint32_t *)outCount;
+- (bool)reservePbLocked:(uint32_t)totalWords outOff:(uint64_t *)outOff outAligned:(uint64_t *)outAligned;
+- (void)writePbAtOffLocked:(uint64_t)off aligned:(uint64_t)aligned acqWords:(const uint32_t *)acqWords acqCount:(uint32_t)acqCount prependL2Inval:(bool)prependL2Inval words:(const uint32_t *)words count:(uint32_t)count tailWords:(const uint32_t *)tailWords tailCount:(uint32_t)tailCount outVa:(uint64_t *)outVa outCount:(uint32_t *)outCount;
+- (void)stampPbHalfFencesLocked:(uint64_t)off aligned:(uint64_t)aligned useGr:(bool)useGr semVal:(uint64_t)semVal;
+- (void)syncDirtyUploadAndPoolsLocked;
 - (void)warmBlitCopyPsoAsync;
 - (id<MTLComputePipelineState>)blitCopyPsoIfReady;
+- (uint64_t)uploadHalfRemaining;
+- (bool)allocUploadLocked:(uint64_t)bytes align:(uint64_t)align outVa:(uint64_t *)outVa outCpu:(void **)outCpu outHalfMask:(uint32_t *)outHalfMask;
 - (bool)allocUploadLocked:(uint64_t)bytes align:(uint64_t)align outVa:(uint64_t *)outVa outCpu:(void **)outCpu;
 - (uint32_t)ensureSlmForBytesPerLane:(uint32_t)slmBytesPerLane crsBytes:(uint32_t)crsBytes;
 - (uint32_t)allocPrimaryTicSlot;
 - (void)freePrimaryTicSlot:(uint32_t)slot;
+- (void)retirePrimaryTicSlot:(uint32_t)slot;
 - (uint32_t)allocTransientTicSlot;
 - (void)writeTicSlot:(uint32_t)slot words:(const uint32_t *)words8;
 - (uint32_t)internTscParamsLocked:(const NnvTscParams *)params;
@@ -1572,6 +1674,8 @@ static bool nnv_is_small_helper_proc(void) {
     self = [super init];
     if (!self) return nil;
     _lock = OS_UNFAIR_LOCK_INIT;
+    pthread_mutex_init(&_grSubmitLock, nullptr);
+    pthread_mutex_init(&_ceSubmitLock, nullptr);
     _compilerLock = OS_UNFAIR_LOCK_INIT;
     _runtimeLock = OS_UNFAIR_LOCK_INIT;
     _runtimeReady.store(false, std::memory_order_relaxed);
@@ -1580,14 +1684,27 @@ static bool nnv_is_small_helper_proc(void) {
     _compilerActiveCompiles = 0U;
     _slmBytesPerWarp = 0U;
     _slmBytesPerTpc = 0U;
+    _pbHalf0GrFence = 0ULL;
+    _pbHalf0CeFence = 0ULL;
+    _pbHalf1GrFence = 0ULL;
+    _pbHalf1CeFence = 0ULL;
+    _uploadHalf0GrFence = 0ULL;
+    _uploadHalf0CeFence = 0ULL;
+    _uploadHalf1GrFence = 0ULL;
+    _uploadHalf1CeFence = 0ULL;
     _nextGrFence = 1ULL;
     _pendingGrFence = 0ULL;
     _completedGrFence.store(0ULL, std::memory_order_relaxed);
-    _unwaitedGrCount = 0U;
+    memset(_grFenceRing, 0, sizeof(_grFenceRing));
+    _grRingHead = 0U;
+    _grRingTail = 0U;
     _nextCeFence = 1ULL;
     _pendingCeFence = 0ULL;
     _completedCeFence.store(0ULL, std::memory_order_relaxed);
-    _unwaitedCeCount = 0U;
+    memset(_ceFenceRing, 0, sizeof(_ceFenceRing));
+    _ceRingHead = 0U;
+    _ceRingTail = 0U;
+    _retiredBoBytes = 0ULL;
     _uploadDirtyHas = false;
     _uploadDirtyLo = 0ULL;
     _uploadDirtyHi = 0ULL;
@@ -1597,6 +1714,10 @@ static bool nnv_is_small_helper_proc(void) {
     _lastGrOp[0] = '\0';
     _cmoFree = false;
     _inbandL2 = false;
+    const char *clr3dEnv = getenv("NNV_3D_CLEAR");
+    _use3dClear = !(clr3dEnv && clr3dEnv[0] == '0');
+    const char *gpuSyncEnv = getenv("NNV_GPU_SYNC");
+    _gpuSync = !(gpuSyncEnv && gpuSyncEnv[0] == '0');
     const char *cbEnv = getenv("NNV_BLIT_COMPUTE");
     _disableComputeBlit = (cbEnv && cbEnv[0] == '0');
     const char *spinEnv = getenv("NNV_SPIN_US");
@@ -1740,8 +1861,8 @@ static bool nnv_is_small_helper_proc(void) {
         const bool hasGr = (nnv_ffi_create_channel(_hw, cls3d, 256U, 0U, &grCh) == 0);
         const bool hasCe = (nnv_ffi_create_channel(_hw, clsCe, 256U, 1U, &ceCh) == 0);
 
-        const uint64_t pbBytes = isWs ? (1024ULL * 1024ULL) : (isSmallHelper ? (32ULL * 1024ULL) : (256ULL * 1024ULL));
-        const uint64_t upBytes = isWs ? (4ULL * 1024ULL * 1024ULL) : (isSmallHelper ? (64ULL * 1024ULL) : (512ULL * 1024ULL));
+        const uint64_t pbBytes = isWs ? (4ULL * 1024ULL * 1024ULL) : (isSmallHelper ? (32ULL * 1024ULL) : (256ULL * 1024ULL));
+        const uint64_t upBytes = isWs ? (16ULL * 1024ULL * 1024ULL) : (isSmallHelper ? (64ULL * 1024ULL) : (512ULL * 1024ULL));
         NnvBoAlloc semBo = {}, pbBo = {}, zeroBo = {}, upBo = {}, ticBo = {}, tscBo = {};
         (void)[self allocAndMapBo:4096U flags:kNnvMemVolatile needCpu:true out:&semBo];
         (void)[self allocAndMapBo:(pbBytes + kNnvRingGuardBytes) flags:kNnvMemVolatile needCpu:true out:&pbBo];
@@ -1892,13 +2013,20 @@ static bool nnv_is_small_helper_proc(void) {
         NnvDeviceHandle *expected = _hw;
         gActiveKlogHw.compare_exchange_strong(expected, nullptr, std::memory_order_acq_rel);
         os_unfair_lock_lock(&_lock);
-        [self releaseBo:&_tscPoolBo];
-        [self releaseBo:&_ticPoolBo];
-        [self releaseBo:&_slmBo];
-        [self releaseBo:&_uploadBo];
-        [self releaseBo:&_scratchZeroBo];
-        [self releaseBo:&_pbBo];
-        [self releaseBo:&_semBo];
+        while (!_retiredBos.empty()) {
+            NnvBoAlloc rbo = _retiredBos.front().bo;
+            _retiredBos.pop_front();
+            [self freeBoImmediateLocked:&rbo];
+        }
+        _retiredBoBytes = 0ULL;
+        _retiredTics.clear();
+        [self freeBoImmediateLocked:&_tscPoolBo];
+        [self freeBoImmediateLocked:&_ticPoolBo];
+        [self freeBoImmediateLocked:&_slmBo];
+        [self freeBoImmediateLocked:&_uploadBo];
+        [self freeBoImmediateLocked:&_scratchZeroBo];
+        [self freeBoImmediateLocked:&_pbBo];
+        [self freeBoImmediateLocked:&_semBo];
         os_unfair_lock_unlock(&_lock);
         if (_hasCeCh) nnv_ffi_destroy_channel(_hw, _ceCh.channel_handle);
         if (_hasGrCh) nnv_ffi_destroy_channel(_hw, _grCh.channel_handle);
@@ -1906,6 +2034,8 @@ static bool nnv_is_small_helper_proc(void) {
         _hw = nullptr;
     }
     _compiler.reset();
+    pthread_mutex_destroy(&_ceSubmitLock);
+    pthread_mutex_destroy(&_grSubmitLock);
 }
 
 - (bool)allocAndMapBo:(uint64_t)bytes flags:(uint32_t)flags needCpu:(bool)needCpu out:(NnvBoAlloc *)outBo {
@@ -1985,19 +2115,28 @@ static bool nnv_is_small_helper_proc(void) {
     return [self importRange:userAddr bytes:bytes flags:kNnvMemCoherent out:outBo];
 }
 
-- (void)releaseBo:(NnvBoAlloc *)bo {
-    if (!_hw || !bo || bo->handle == 0) return;
-    // Drain any in-flight pipelined GR/CE submits before unmapping a VA from GMMU so
-    // transient Metal buffers/textures/shadows can never trigger a use-after-free MMU fault.
-    uint64_t gr = _pendingGrFence;
-    uint64_t ce = _pendingCeFence;
-    if (gr > _completedGrFence.load(std::memory_order_acquire) ||
-        ce > _completedCeFence.load(std::memory_order_acquire)) {
-        os_unfair_lock_unlock(&_lock);
-        (void)[self waitForPendingGr:gr ce:ce timeoutMs:500U];
-        os_unfair_lock_lock(&_lock);
+- (void)pollCompletedFencesLocked {
+    if (!_cmoFree || !_semBo.cpuMapped || !_semBo.cpuAddr) return;
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);
+    const uint64_t grGot = *reinterpret_cast<volatile uint64_t *>(_semBo.cpuAddr);
+    const uint64_t ceGot = *reinterpret_cast<volatile uint64_t *>(_semBo.cpuAddr + 64ULL);
+    nnv_atomic_max_u64(_completedGrFence, grGot);
+    nnv_atomic_max_u64(_completedCeFence, ceGot);
+}
+
+- (void)advanceFenceRingsLocked {
+    const uint64_t grDone = _completedGrFence.load(std::memory_order_acquire);
+    while (_grRingTail != _grRingHead && _grFenceRing[_grRingTail & 255U] <= grDone) {
+        _grRingTail++;
     }
-    if (bo->handle == 0) return;
+    const uint64_t ceDone = _completedCeFence.load(std::memory_order_acquire);
+    while (_ceRingTail != _ceRingHead && _ceFenceRing[_ceRingTail & 255U] <= ceDone) {
+        _ceRingTail++;
+    }
+}
+
+- (void)freeBoImmediateLocked:(NnvBoAlloc *)bo {
+    if (!_hw || !bo || bo->handle == 0) return;
     const uint64_t freedBytes = bo->bytes;
     if (bo->cpuMapped && bo->cpuAddr != 0) {
         nnv_ffi_unmap_bo_cpu(_hw, bo->handle, bo->cpuAddr);
@@ -2012,6 +2151,82 @@ static bool nnv_is_small_helper_proc(void) {
             cur, (cur > freedBytes) ? (cur - freedBytes) : 0ULL, std::memory_order_relaxed)) {}
     }
     memset(bo, 0, sizeof(*bo));
+}
+
+- (void)reapRetiredLocked {
+    if (!_hw) return;
+    if (_retiredBos.empty() && _retiredTics.empty()) return;
+    [self pollCompletedFencesLocked];
+    const uint64_t grDone = _completedGrFence.load(std::memory_order_acquire);
+    const uint64_t ceDone = _completedCeFence.load(std::memory_order_acquire);
+    while (!_retiredBos.empty()) {
+        const NnvRetiredBo &front = _retiredBos.front();
+        if (front.grFence > grDone || front.ceFence > ceDone) break;
+        NnvBoAlloc rbo = front.bo;
+        if (_retiredBoBytes >= rbo.bytes) _retiredBoBytes -= rbo.bytes;
+        else _retiredBoBytes = 0ULL;
+        _retiredBos.pop_front();
+        [self freeBoImmediateLocked:&rbo];
+    }
+    while (!_retiredTics.empty()) {
+        const NnvRetiredTic &front = _retiredTics.front();
+        if (front.grFence > grDone) break;
+        uint32_t slot = front.slot;
+        _retiredTics.pop_front();
+        if (slot != 0U && slot < _ticPrimaryLimit) {
+            if (_ticPoolBo.cpuMapped && _ticPoolBo.cpuAddr) {
+                uint8_t *base = reinterpret_cast<uint8_t *>(_ticPoolBo.cpuAddr);
+                memcpy(base + static_cast<size_t>(slot) * 32U, base, 32U);
+                _ticPoolDirty = true;
+            }
+            _ticFreeList.push_back(slot);
+        }
+    }
+}
+
+- (void)releaseBo:(NnvBoAlloc *)bo lastGrFence:(uint64_t)resGrFence lastCeFence:(uint64_t)resCeFence {
+    if (!_hw || !bo || bo->handle == 0) return;
+    [self reapRetiredLocked];
+    [self pollCompletedFencesLocked];
+    if (!bo->imported) {
+        const uint64_t grDone = _completedGrFence.load(std::memory_order_acquire);
+        const uint64_t ceDone = _completedCeFence.load(std::memory_order_acquire);
+        if (_pendingGrFence <= grDone && _pendingCeFence <= ceDone) {
+            [self freeBoImmediateLocked:bo];
+            return;
+        }
+        NnvRetiredBo item = {};
+        item.bo = *bo;
+        item.grFence = _pendingGrFence;
+        item.ceFence = _pendingCeFence;
+        _retiredBoBytes += bo->bytes;
+        _retiredBos.push_back(item);
+        memset(bo, 0, sizeof(*bo));
+        while ((_retiredBoBytes > (256ULL << 20U) || _retiredBos.size() > 512U) && !_retiredBos.empty()) {
+            const uint64_t wGr = _retiredBos.front().grFence;
+            const uint64_t wCe = _retiredBos.front().ceFence;
+            os_unfair_lock_unlock(&_lock);
+            bool ok = [self waitForPendingGr:wGr ce:wCe timeoutMs:500U];
+            os_unfair_lock_lock(&_lock);
+            [self reapRetiredLocked];
+            if (!ok) break;
+        }
+        return;
+    }
+    // Imported BOs (IOSurface / bytesNoCopy / mmap): only wait if THIS resource's fence is still in flight.
+    if (resGrFence > _completedGrFence.load(std::memory_order_acquire) ||
+        resCeFence > _completedCeFence.load(std::memory_order_acquire)) {
+        os_unfair_lock_unlock(&_lock);
+        (void)[self waitForPendingGr:resGrFence ce:resCeFence timeoutMs:500U];
+        os_unfair_lock_lock(&_lock);
+    }
+    if (bo->handle == 0) return;
+    [self freeBoImmediateLocked:bo];
+}
+
+- (void)releaseBo:(NnvBoAlloc *)bo {
+    if (!_hw || !bo || bo->handle == 0) return;
+    [self releaseBo:bo lastGrFence:_pendingGrFence lastCeFence:_pendingCeFence];
 }
 
 - (void)syncBo:(const NnvBoAlloc *)bo flags:(uint32_t)flags {
@@ -2193,13 +2408,13 @@ static bool nnv_is_small_helper_proc(void) {
     if (grSem > 0ULL && _completedGrFence.load(std::memory_order_acquire) < grSem) {
         if (![self waitForFenceForGr:true value:grSem timeoutMs:timeoutMs]) ok = false;
         os_unfair_lock_lock(&_lock);
-        if (_completedGrFence.load(std::memory_order_acquire) >= _pendingGrFence) _unwaitedGrCount = 0U;
+        [self advanceFenceRingsLocked];
         os_unfair_lock_unlock(&_lock);
     }
     if (ceSem > 0ULL && _completedCeFence.load(std::memory_order_acquire) < ceSem) {
         if (![self waitForFenceForGr:false value:ceSem timeoutMs:timeoutMs]) ok = false;
         os_unfair_lock_lock(&_lock);
-        if (_completedCeFence.load(std::memory_order_acquire) >= _pendingCeFence) _unwaitedCeCount = 0U;
+        [self advanceFenceRingsLocked];
         os_unfair_lock_unlock(&_lock);
     }
     return ok;
@@ -2207,37 +2422,95 @@ static bool nnv_is_small_helper_proc(void) {
 
 - (void)waitAllPendingTimeoutMs:(uint32_t)timeoutMs {
     os_unfair_lock_lock(&_lock);
+    [self pollCompletedFencesLocked];
     uint64_t gr = _pendingGrFence;
     uint64_t ce = _pendingCeFence;
     os_unfair_lock_unlock(&_lock);
     (void)[self waitForPendingGr:gr ce:ce timeoutMs:timeoutMs];
 }
 
-- (bool)writePbLocked:(const uint32_t *)words count:(uint32_t)count prependL2Inval:(bool)prependL2Inval outVa:(uint64_t *)outVa outCount:(uint32_t *)outCount {
-    if (!_pbBo.cpuMapped || !_pbBo.cpuAddr || count == 0) return false;
-    const uint32_t prefixWords = prependL2Inval ? 5U : 0U;
-    const uint32_t totalWords = count + prefixWords;
-    uint64_t bytes = static_cast<uint64_t>(totalWords) * 4ULL;
-    uint64_t aligned = nnv_align_up(bytes, 256ULL);
-    uint64_t limit = (_pbBo.bytes > kNnvRingGuardBytes) ? (_pbBo.bytes - kNnvRingGuardBytes) : _pbBo.bytes;
+- (bool)reservePbLocked:(uint32_t)totalWords outOff:(uint64_t *)outOff outAligned:(uint64_t *)outAligned {
+    if (!_pbBo.cpuMapped || !_pbBo.cpuAddr || totalWords == 0U) return false;
+    const uint64_t bytes = static_cast<uint64_t>(totalWords) * 4ULL;
+    const uint64_t aligned = nnv_align_up(bytes, 256ULL);
+    const uint64_t limit = (_pbBo.bytes > kNnvRingGuardBytes) ? (_pbBo.bytes - kNnvRingGuardBytes) : _pbBo.bytes;
+    const uint64_t half = (limit / 2ULL) & ~255ULL;
     if (aligned > limit) return false;
-    if (_pbCursor + aligned > limit) {
-        // Drain in-flight work before wrapping the pushbuffer ring back to offset 0.
-        uint64_t gr = _pendingGrFence;
-        uint64_t ce = _pendingCeFence;
-        if (gr > _completedGrFence.load(std::memory_order_acquire) ||
-            ce > _completedCeFence.load(std::memory_order_acquire)) {
-            os_unfair_lock_unlock(&_lock);
-            (void)[self waitForPendingGr:gr ce:ce timeoutMs:500U];
-            os_unfair_lock_lock(&_lock);
+    while (true) {
+        if (half == 0ULL || aligned > half) {
+            [self pollCompletedFencesLocked];
+            const uint64_t gr = _pendingGrFence;
+            const uint64_t ce = _pendingCeFence;
+            if (gr > _completedGrFence.load(std::memory_order_acquire) ||
+                ce > _completedCeFence.load(std::memory_order_acquire)) {
+                os_unfair_lock_unlock(&_lock);
+                bool wOk = [self waitForPendingGr:gr ce:ce timeoutMs:500U];
+                os_unfair_lock_lock(&_lock);
+                if (!wOk) { _pbCursor = 0ULL; break; }
+                continue;
+            }
+            _pbCursor = 0ULL;
+            break;
+        }
+        if (_pbCursor < half && _pbCursor + aligned > half) {
+            // Crossing Half 0 -> Half 1: wait only for Half 1 fences (Half 0 keeps running).
+            [self pollCompletedFencesLocked];
+            const uint64_t gr = _pbHalf1GrFence;
+            const uint64_t ce = _pbHalf1CeFence;
+            if (gr > _completedGrFence.load(std::memory_order_acquire) ||
+                ce > _completedCeFence.load(std::memory_order_acquire)) {
+                os_unfair_lock_unlock(&_lock);
+                bool wOk = [self waitForPendingGr:gr ce:ce timeoutMs:500U];
+                os_unfair_lock_lock(&_lock);
+                if (!wOk) { _pbCursor = half; break; }
+                continue;
+            }
+            _pbCursor = half;
+            break;
         }
         if (_pbCursor + aligned > limit) {
-            _pbCursor = 0;
+            // Wrapping Half 1 -> Half 0: wait only for Half 0 fences (Half 1 keeps running).
+            [self pollCompletedFencesLocked];
+            const uint64_t gr = _pbHalf0GrFence;
+            const uint64_t ce = _pbHalf0CeFence;
+            if (gr > _completedGrFence.load(std::memory_order_acquire) ||
+                ce > _completedCeFence.load(std::memory_order_acquire)) {
+                os_unfair_lock_unlock(&_lock);
+                bool wOk = [self waitForPendingGr:gr ce:ce timeoutMs:500U];
+                os_unfair_lock_lock(&_lock);
+                if (!wOk) { _pbCursor = 0ULL; break; }
+                continue;
+            }
+            _pbCursor = 0ULL;
+            break;
         }
+        break;
     }
-    uint64_t off = _pbCursor;
+    const uint64_t off = _pbCursor;
     _pbCursor += aligned;
+    if (outOff) *outOff = off;
+    if (outAligned) *outAligned = aligned;
+    return true;
+}
+
+- (void)writePbAtOffLocked:(uint64_t)off
+                   aligned:(uint64_t)aligned
+                  acqWords:(const uint32_t *)acqWords
+                  acqCount:(uint32_t)acqCount
+            prependL2Inval:(bool)prependL2Inval
+                     words:(const uint32_t *)words
+                     count:(uint32_t)count
+                 tailWords:(const uint32_t *)tailWords
+                 tailCount:(uint32_t)tailCount
+                     outVa:(uint64_t *)outVa
+                  outCount:(uint32_t *)outCount {
     uint8_t *dst = reinterpret_cast<uint8_t *>(_pbBo.cpuAddr) + off;
+    uint32_t totalWords = 0U;
+    if (acqWords && acqCount > 0U) {
+        memcpy(dst, acqWords, static_cast<size_t>(acqCount) * 4U);
+        dst += static_cast<size_t>(acqCount) * 4U;
+        totalWords += acqCount;
+    }
     if (prependL2Inval) {
         // NVC76F_MEM_OP_A..D (subch 0, mthd 0x0028, count 4): OPERATION_L2_SYSMEM_INVALIDATE (0x0e << 27).
         const uint32_t invalWords[5] = {
@@ -2246,38 +2519,148 @@ static bool nnv_is_small_helper_proc(void) {
         };
         memcpy(dst, invalWords, sizeof(invalWords));
         dst += sizeof(invalWords);
+        totalWords += 5U;
     }
-    memcpy(dst, words, static_cast<size_t>(count) * 4U);
+    if (words && count > 0U) {
+        memcpy(dst, words, static_cast<size_t>(count) * 4U);
+        dst += static_cast<size_t>(count) * 4U;
+        totalWords += count;
+    }
+    if (tailWords && tailCount > 0U) {
+        memcpy(dst, tailWords, static_cast<size_t>(tailCount) * 4U);
+        totalWords += tailCount;
+    }
     __asm__ volatile("dsb sy" ::: "memory");
     [self syncHandle:_pbBo.handle flags:(NNV_SYNC_FLAG_FOR_GPU | NNV_SYNC_FLAG_CPU_ONLY) offset:off length:aligned];
-    *outVa = _pbBo.gpuVa + off;
+    if (outVa) *outVa = _pbBo.gpuVa + off;
     if (outCount) *outCount = totalWords;
-    return true;
 }
 
-- (bool)allocUploadLocked:(uint64_t)bytes align:(uint64_t)align outVa:(uint64_t *)outVa outCpu:(void **)outCpu {
+- (void)stampPbHalfFencesLocked:(uint64_t)off aligned:(uint64_t)aligned useGr:(bool)useGr semVal:(uint64_t)semVal {
+    if (semVal == 0ULL) return;
+    const uint64_t limit = (_pbBo.bytes > kNnvRingGuardBytes) ? (_pbBo.bytes - kNnvRingGuardBytes) : _pbBo.bytes;
+    const uint64_t half = (limit / 2ULL) & ~255ULL;
+    if (off < half) {
+        if (useGr) { if (semVal > _pbHalf0GrFence) _pbHalf0GrFence = semVal; }
+        else       { if (semVal > _pbHalf0CeFence) _pbHalf0CeFence = semVal; }
+    }
+    if (off + aligned > half) {
+        if (useGr) { if (semVal > _pbHalf1GrFence) _pbHalf1GrFence = semVal; }
+        else       { if (semVal > _pbHalf1CeFence) _pbHalf1CeFence = semVal; }
+    }
+}
+
+- (void)syncDirtyUploadAndPoolsLocked {
+    if (_uploadBo.handle != 0 && (_uploadDirtyHas || _uploadWrapHas)) {
+        __asm__ volatile("dsb sy" ::: "memory");
+        if (_uploadWrapHas && _uploadWrapHi > _uploadWrapLo) {
+            uint64_t lo = _uploadWrapLo & ~63ULL;
+            uint64_t hi = nnv_align_up(_uploadWrapHi, 64ULL);
+            if (hi > _uploadBo.bytes) hi = _uploadBo.bytes;
+            [self syncHandle:_uploadBo.handle flags:(NNV_SYNC_FLAG_FOR_GPU | NNV_SYNC_FLAG_CPU_ONLY) offset:lo length:(hi - lo)];
+        }
+        if (_uploadDirtyHas && _uploadDirtyHi > _uploadDirtyLo) {
+            uint64_t lo = _uploadDirtyLo & ~63ULL;
+            uint64_t hi = nnv_align_up(_uploadDirtyHi, 64ULL);
+            if (hi > _uploadBo.bytes) hi = _uploadBo.bytes;
+            [self syncHandle:_uploadBo.handle flags:(NNV_SYNC_FLAG_FOR_GPU | NNV_SYNC_FLAG_CPU_ONLY) offset:lo length:(hi - lo)];
+        }
+        _uploadDirtyHas = false;
+        _uploadWrapHas = false;
+    }
+    if (_ticPoolDirty && _ticPoolBo.handle != 0) {
+        __asm__ volatile("dsb sy" ::: "memory");
+        [self syncHandle:_ticPoolBo.handle flags:NNV_SYNC_FLAG_FOR_GPU offset:0 length:_ticPoolBo.bytes];
+        _ticPoolDirty = false;
+    }
+    if (_tscPoolDirty && _tscPoolBo.handle != 0) {
+        __asm__ volatile("dsb sy" ::: "memory");
+        [self syncHandle:_tscPoolBo.handle flags:NNV_SYNC_FLAG_FOR_GPU offset:0 length:_tscPoolBo.bytes];
+        _tscPoolDirty = false;
+    }
+}
+
+- (uint64_t)uploadHalfRemaining {
+    os_unfair_lock_lock(&_lock);
+    uint64_t rem = 0ULL;
+    if (_uploadBo.bytes > 0ULL) {
+        const uint64_t limit = (_uploadBo.bytes > kNnvRingGuardBytes) ? (_uploadBo.bytes - kNnvRingGuardBytes) : _uploadBo.bytes;
+        const uint64_t half = (limit / 2ULL) & ~255ULL;
+        if (_uploadCursor < half) {
+            rem = half - _uploadCursor;
+        } else if (_uploadCursor < limit) {
+            rem = limit - _uploadCursor;
+        }
+    }
+    os_unfair_lock_unlock(&_lock);
+    return rem;
+}
+
+- (bool)allocUploadLocked:(uint64_t)bytes align:(uint64_t)align outVa:(uint64_t *)outVa outCpu:(void **)outCpu outHalfMask:(uint32_t *)outHalfMask {
     if (!_uploadBo.cpuMapped || !_uploadBo.cpuAddr || bytes == 0) return false;
-    uint64_t a = std::max<uint64_t>(16ULL, align);
-    uint64_t sz = nnv_align_up(bytes, 16ULL);
-    uint64_t limit = (_uploadBo.bytes > kNnvRingGuardBytes) ? (_uploadBo.bytes - kNnvRingGuardBytes) : _uploadBo.bytes;
+    const uint64_t a = std::max<uint64_t>(16ULL, align);
+    const uint64_t sz = nnv_align_up(bytes, 16ULL);
+    const uint64_t limit = (_uploadBo.bytes > kNnvRingGuardBytes) ? (_uploadBo.bytes - kNnvRingGuardBytes) : _uploadBo.bytes;
+    const uint64_t half = (limit / 2ULL) & ~255ULL;
     if (sz > limit) return false;
-    uint64_t cur = nnv_align_up(_uploadCursor, a);
+    uint64_t cur = 0ULL;
     bool wrapped = false;
-    if (cur + sz > limit) {
-        // Drain in-flight work before wrapping upload ring back to offset 0.
-        uint64_t gr = _pendingGrFence;
-        uint64_t ce = _pendingCeFence;
-        if (gr > _completedGrFence.load(std::memory_order_acquire) ||
-            ce > _completedCeFence.load(std::memory_order_acquire)) {
-            os_unfair_lock_unlock(&_lock);
-            (void)[self waitForPendingGr:gr ce:ce timeoutMs:500U];
-            os_unfair_lock_lock(&_lock);
-            cur = nnv_align_up(_uploadCursor, a);
+    while (true) {
+        cur = nnv_align_up(_uploadCursor, a);
+        if (half == 0ULL || sz > half) {
+            [self pollCompletedFencesLocked];
+            const uint64_t gr = _pendingGrFence;
+            const uint64_t ce = _pendingCeFence;
+            if (gr > _completedGrFence.load(std::memory_order_acquire) ||
+                ce > _completedCeFence.load(std::memory_order_acquire)) {
+                os_unfair_lock_unlock(&_lock);
+                bool wOk = [self waitForPendingGr:gr ce:ce timeoutMs:500U];
+                os_unfair_lock_lock(&_lock);
+                if (!wOk) { cur = 0ULL; wrapped = true; break; }
+                continue;
+            }
+            cur = 0ULL;
+            wrapped = true;
+            break;
+        }
+        if (_uploadCursor < half && cur + sz > half) {
+            // Crossing Half 0 -> Half 1: snapshot Half 0 fence and wait only for Half 1.
+            if (_pendingGrFence > _uploadHalf0GrFence) _uploadHalf0GrFence = _pendingGrFence;
+            if (_pendingCeFence > _uploadHalf0CeFence) _uploadHalf0CeFence = _pendingCeFence;
+            [self pollCompletedFencesLocked];
+            const uint64_t gr = _uploadHalf1GrFence;
+            const uint64_t ce = _uploadHalf1CeFence;
+            if (gr > _completedGrFence.load(std::memory_order_acquire) ||
+                ce > _completedCeFence.load(std::memory_order_acquire)) {
+                os_unfair_lock_unlock(&_lock);
+                bool wOk = [self waitForPendingGr:gr ce:ce timeoutMs:500U];
+                os_unfair_lock_lock(&_lock);
+                if (!wOk) { cur = nnv_align_up(half, a); break; }
+                continue;
+            }
+            cur = nnv_align_up(half, a);
+            if (cur + sz <= limit) break;
         }
         if (cur + sz > limit) {
-            cur = 0;
+            // Wrapping Half 1 -> Half 0: snapshot Half 1 fence and wait only for Half 0.
+            if (_pendingGrFence > _uploadHalf1GrFence) _uploadHalf1GrFence = _pendingGrFence;
+            if (_pendingCeFence > _uploadHalf1CeFence) _uploadHalf1CeFence = _pendingCeFence;
+            [self pollCompletedFencesLocked];
+            const uint64_t gr = _uploadHalf0GrFence;
+            const uint64_t ce = _uploadHalf0CeFence;
+            if (gr > _completedGrFence.load(std::memory_order_acquire) ||
+                ce > _completedCeFence.load(std::memory_order_acquire)) {
+                os_unfair_lock_unlock(&_lock);
+                bool wOk = [self waitForPendingGr:gr ce:ce timeoutMs:500U];
+                os_unfair_lock_lock(&_lock);
+                if (!wOk) { cur = 0ULL; wrapped = true; break; }
+                continue;
+            }
+            cur = 0ULL;
             wrapped = true;
+            break;
         }
+        break;
     }
     _uploadCursor = cur + sz;
     if (wrapped && _uploadDirtyHas) {
@@ -2299,9 +2682,19 @@ static bool nnv_is_small_helper_proc(void) {
         if (cur < _uploadDirtyLo) _uploadDirtyLo = cur;
         if (cur + sz > _uploadDirtyHi) _uploadDirtyHi = cur + sz;
     }
+    if (outHalfMask) {
+        uint32_t m = 0U;
+        if (cur < half) m |= 1U;
+        if (cur + sz > half) m |= 2U;
+        *outHalfMask = m;
+    }
     if (outVa) *outVa = _uploadBo.gpuVa + cur;
     if (outCpu) *outCpu = reinterpret_cast<uint8_t *>(_uploadBo.cpuAddr) + cur;
     return true;
+}
+
+- (bool)allocUploadLocked:(uint64_t)bytes align:(uint64_t)align outVa:(uint64_t *)outVa outCpu:(void **)outCpu {
+    return [self allocUploadLocked:bytes align:align outVa:outVa outCpu:outCpu outHalfMask:nullptr];
 }
 
 - (uint32_t)ensureSlmForBytesPerLane:(uint32_t)slmBytesPerLane crsBytes:(uint32_t)crsBytes {
@@ -2341,6 +2734,120 @@ static bool nnv_is_small_helper_proc(void) {
     return ret;
 }
 
+- (bool)submitGrBatchWords:(const uint32_t *)words
+                     count:(uint32_t)count
+            uploadHalfMask:(uint32_t)uploadHalfMask
+                 outSemVal:(uint64_t *)outSemVal {
+    if (outSemVal) *outSemVal = 0ULL;
+    if (!words || count == 0U) return false;
+    pthread_mutex_lock(&_grSubmitLock);
+    os_unfair_lock_lock(&_lock);
+    if (!_hw || !_hasGrCh || !_semBo.gpuVa) {
+        os_unfair_lock_unlock(&_lock);
+        pthread_mutex_unlock(&_grSubmitLock);
+        return false;
+    }
+    [self pollCompletedFencesLocked];
+    [self reapRetiredLocked];
+    [self advanceFenceRingsLocked];
+    while ((_grRingHead - _grRingTail) >= 192U) {
+        const uint64_t waitFence = _grFenceRing[(_grRingTail + 63U) & 255U];
+        os_unfair_lock_unlock(&_lock);
+        bool wOk = [self waitForFenceForGr:true value:waitFence timeoutMs:500U];
+        os_unfair_lock_lock(&_lock);
+        [self pollCompletedFencesLocked];
+        [self advanceFenceRingsLocked];
+        if (!wOk) break;
+    }
+    if (!_gpuSync) {
+        const uint64_t cePend = _pendingCeFence;
+        if (cePend > _completedCeFence.load(std::memory_order_acquire)) {
+            os_unfair_lock_unlock(&_lock);
+            (void)[self waitForFenceForGr:false value:cePend timeoutMs:500U];
+            os_unfair_lock_lock(&_lock);
+            [self pollCompletedFencesLocked];
+            [self advanceFenceRingsLocked];
+        }
+    }
+    const uint32_t reserveWords = count + 6U + 5U + 24U;
+    uint64_t pbOff = 0ULL, pbAligned = 0ULL;
+    if (![self reservePbLocked:reserveWords outOff:&pbOff outAligned:&pbAligned]) {
+        os_unfair_lock_unlock(&_lock);
+        pthread_mutex_unlock(&_grSubmitLock);
+        return false;
+    }
+    // No _lock drops past this point: GR fence allocation is strictly monotonic with GPFIFO submit.
+    [self pollCompletedFencesLocked];
+    uint32_t acqBuf[8] = {};
+    uint32_t acqCount = 0U;
+    if (_gpuSync) {
+        const uint64_t cePend = _pendingCeFence;
+        if (cePend > _completedCeFence.load(std::memory_order_acquire)) {
+            if (nnv_ffi_encode_gpfifo_sem_acq_geq_64(_semBo.gpuVa + 64ULL, cePend, acqBuf, 8U, &acqCount) != 0) {
+                acqCount = 0U;
+            }
+        }
+    }
+    const bool doInbandInval = _inbandL2 && _l2InvalPending.exchange(false, std::memory_order_acq_rel);
+    const uint64_t semVal = _nextGrFence++;
+    const uint64_t semVa = _semBo.gpuVa;
+    const uint32_t cls3d = _caps.class_3d ? _caps.class_3d : kNnvClass3d;
+    uint32_t tailBuf[32] = {};
+    uint32_t tailCount = 0U;
+    if (nnv_ffi_encode_gr_sem64_notify(cls3d, semVa, semVal, tailBuf, 32U, &tailCount) != 0 ||
+        tailCount == 0U || tailCount > 24U) {
+        if (_nextGrFence == semVal + 1ULL) _nextGrFence = semVal;
+        if (doInbandInval) _l2InvalPending.store(true, std::memory_order_release);
+        os_unfair_lock_unlock(&_lock);
+        pthread_mutex_unlock(&_grSubmitLock);
+        return false;
+    }
+    uint64_t pbVa = 0ULL;
+    uint32_t pbWordCount = 0U;
+    [self writePbAtOffLocked:pbOff aligned:pbAligned
+                    acqWords:acqBuf acqCount:acqCount
+              prependL2Inval:doInbandInval
+                       words:words count:count
+                   tailWords:tailBuf tailCount:tailCount
+                       outVa:&pbVa outCount:&pbWordCount];
+    [self syncDirtyUploadAndPoolsLocked];
+    if (!_inbandL2) {
+        [self flushPendingL2InvalLocked];
+    }
+    NnvGpfifoEntry entry = {};
+    nnv_ffi_encode_gpfifo_entry(pbVa, pbWordCount, 0, &entry);
+    uint32_t gpPut = 0U;
+    int32_t rc = nnv_ffi_submit_gpfifo(_hw, _grCh.channel_handle, &entry, 1U, semVal, &gpPut);
+    if (rc != 0) {
+        if (_nextGrFence == semVal + 1ULL) _nextGrFence = semVal;
+        nnv_klog("submit_gpfifo FAIL rc=%d useGr=1 count=%u", rc, count);
+        os_unfair_lock_unlock(&_lock);
+        pthread_mutex_unlock(&_grSubmitLock);
+        return false;
+    }
+    const uint64_t submits = ++_submitCount;
+    if (semVal > _pendingGrFence) _pendingGrFence = semVal;
+    _grFenceRing[_grRingHead & 255U] = semVal;
+    _grRingHead++;
+    [self stampPbHalfFencesLocked:pbOff aligned:pbAligned useGr:true semVal:semVal];
+    if (uploadHalfMask & 1U) {
+        if (semVal > _uploadHalf0GrFence) _uploadHalf0GrFence = semVal;
+    }
+    if (uploadHalfMask & 2U) {
+        if (semVal > _uploadHalf1GrFence) _uploadHalf1GrFence = semVal;
+    }
+    os_unfair_lock_unlock(&_lock);
+    pthread_mutex_unlock(&_grSubmitLock);
+    if (outSemVal) *outSemVal = semVal;
+    if (submits == 1U || nnv_debug_enabled()) {
+        const uint64_t gotSem = _completedGrFence.load(std::memory_order_acquire);
+        nnv_klog("submit #%llu useGr=1 words=%u sem=%llu ok=1 got=%llu gpPut=%u",
+                 (unsigned long long)submits, count,
+                 (unsigned long long)semVal, (unsigned long long)gotSem, gpPut);
+    }
+    return true;
+}
+
 - (bool)submitPushbufWords:(const uint32_t *)words
                      count:(uint32_t)count
                      useGr:(bool)useGr
@@ -2353,55 +2860,64 @@ static bool nnv_is_small_helper_proc(void) {
         os_unfair_lock_unlock(&_lock);
         return false;
     }
-    // Cross-engine ordering barrier: drain the opposite engine (GR <-> CE) before submitting.
-    uint64_t otherPending = useGr ? _pendingCeFence : _pendingGrFence;
-    uint64_t otherDone = useGr ? _completedCeFence.load(std::memory_order_acquire)
-                               : _completedGrFence.load(std::memory_order_acquire);
-    if (otherPending > otherDone) {
+    [self pollCompletedFencesLocked];
+    [self reapRetiredLocked];
+    [self advanceFenceRingsLocked];
+    uint32_t *ringHead = useGr ? &_grRingHead : &_ceRingHead;
+    uint32_t *ringTail = useGr ? &_grRingTail : &_ceRingTail;
+    uint64_t *fenceRing = useGr ? _grFenceRing : _ceFenceRing;
+    while ((*ringHead - *ringTail) >= 192U) {
+        const uint64_t waitFence = fenceRing[(*ringTail + 63U) & 255U];
         os_unfair_lock_unlock(&_lock);
-        (void)[self waitForFenceForGr:!useGr value:otherPending timeoutMs:timeoutMs];
+        bool wOk = [self waitForFenceForGr:useGr value:waitFence timeoutMs:500U];
         os_unfair_lock_lock(&_lock);
-        if (useGr) {
-            if (_completedCeFence.load(std::memory_order_acquire) >= _pendingCeFence) _unwaitedCeCount = 0U;
-        } else {
-            if (_completedGrFence.load(std::memory_order_acquire) >= _pendingGrFence) _unwaitedGrCount = 0U;
+        [self pollCompletedFencesLocked];
+        [self advanceFenceRingsLocked];
+        if (!wOk) break;
+    }
+    // Cross-engine ordering barrier: GPU in-band acquire (default) or CPU fallback (NNV_GPU_SYNC=0).
+    if (!_gpuSync) {
+        uint64_t otherPending = useGr ? _pendingCeFence : _pendingGrFence;
+        uint64_t otherDone = useGr ? _completedCeFence.load(std::memory_order_acquire)
+                                   : _completedGrFence.load(std::memory_order_acquire);
+        if (otherPending > otherDone) {
+            os_unfair_lock_unlock(&_lock);
+            (void)[self waitForFenceForGr:!useGr value:otherPending timeoutMs:timeoutMs];
+            os_unfair_lock_lock(&_lock);
+            [self pollCompletedFencesLocked];
+            [self advanceFenceRingsLocked];
+        }
+    }
+    const uint32_t reserveWords = count + 6U + 5U;
+    uint64_t pbOff = 0ULL, pbAligned = 0ULL;
+    if (![self reservePbLocked:reserveWords outOff:&pbOff outAligned:&pbAligned]) {
+        os_unfair_lock_unlock(&_lock);
+        return false;
+    }
+    [self pollCompletedFencesLocked];
+    uint32_t acqBuf[8] = {};
+    uint32_t acqCount = 0U;
+    if (_gpuSync && _semBo.gpuVa != 0ULL) {
+        const uint64_t otherPending = useGr ? _pendingCeFence : _pendingGrFence;
+        const uint64_t otherDone = useGr ? _completedCeFence.load(std::memory_order_acquire)
+                                         : _completedGrFence.load(std::memory_order_acquire);
+        if (otherPending > otherDone) {
+            const uint64_t otherSemVa = useGr ? (_semBo.gpuVa + 64ULL) : _semBo.gpuVa;
+            if (nnv_ffi_encode_gpfifo_sem_acq_geq_64(otherSemVa, otherPending, acqBuf, 8U, &acqCount) != 0) {
+                acqCount = 0U;
+            }
         }
     }
     const bool doInbandInval = _inbandL2 && _l2InvalPending.exchange(false, std::memory_order_acq_rel);
     uint64_t pbVa = 0;
-    uint32_t pbWordCount = count;
-    if (![self writePbLocked:words count:count prependL2Inval:doInbandInval outVa:&pbVa outCount:&pbWordCount]) {
-        if (doInbandInval) _l2InvalPending.store(true, std::memory_order_release);
-        os_unfair_lock_unlock(&_lock);
-        return false;
-    }
-    if (_uploadBo.handle != 0 && (_uploadDirtyHas || _uploadWrapHas)) {
-        __asm__ volatile("dsb sy" ::: "memory");
-        if (_uploadWrapHas && _uploadWrapHi > _uploadWrapLo) {
-            uint64_t lo = _uploadWrapLo & ~63ULL;
-            uint64_t hi = nnv_align_up(_uploadWrapHi, 64ULL);
-            if (hi > _uploadBo.bytes) hi = _uploadBo.bytes;
-            [self syncHandle:_uploadBo.handle flags:(NNV_SYNC_FLAG_FOR_GPU | NNV_SYNC_FLAG_CPU_ONLY) offset:lo length:(hi - lo)];
-        }
-        if (_uploadDirtyHas && _uploadDirtyHi > _uploadDirtyLo) {
-            uint64_t lo = _uploadDirtyLo & ~63ULL;
-            uint64_t hi = nnv_align_up(_uploadDirtyHi, 64ULL);
-            if (hi > _uploadBo.bytes) hi = _uploadBo.bytes;
-            [self syncHandle:_uploadBo.handle flags:(NNV_SYNC_FLAG_FOR_GPU | NNV_SYNC_FLAG_CPU_ONLY) offset:lo length:(hi - lo)];
-        }
-        _uploadDirtyHas = false;
-        _uploadWrapHas = false;
-    }
-    if (_ticPoolDirty && _ticPoolBo.handle != 0) {
-        __asm__ volatile("dsb sy" ::: "memory");
-        [self syncHandle:_ticPoolBo.handle flags:NNV_SYNC_FLAG_FOR_GPU offset:0 length:_ticPoolBo.bytes];
-        _ticPoolDirty = false;
-    }
-    if (_tscPoolDirty && _tscPoolBo.handle != 0) {
-        __asm__ volatile("dsb sy" ::: "memory");
-        [self syncHandle:_tscPoolBo.handle flags:NNV_SYNC_FLAG_FOR_GPU offset:0 length:_tscPoolBo.bytes];
-        _tscPoolDirty = false;
-    }
+    uint32_t pbWordCount = 0;
+    [self writePbAtOffLocked:pbOff aligned:pbAligned
+                    acqWords:acqBuf acqCount:acqCount
+              prependL2Inval:doInbandInval
+                       words:words count:count
+                   tailWords:nullptr tailCount:0U
+                       outVa:&pbVa outCount:&pbWordCount];
+    [self syncDirtyUploadAndPoolsLocked];
     if (!_inbandL2) {
         [self flushPendingL2InvalLocked];
     }
@@ -2416,30 +2932,28 @@ static bool nnv_is_small_helper_proc(void) {
         return false;
     }
     uint64_t submits = ++_submitCount;
-    bool needWait = waitNow;
     if (semVal > 0ULL) {
         if (useGr) {
             if (semVal > _pendingGrFence) _pendingGrFence = semVal;
-            if (++_unwaitedGrCount >= 64U) needWait = true;
+            _grFenceRing[_grRingHead & 255U] = semVal;
+            _grRingHead++;
         } else {
             if (semVal > _pendingCeFence) _pendingCeFence = semVal;
-            if (++_unwaitedCeCount >= 64U) needWait = true;
+            _ceFenceRing[_ceRingHead & 255U] = semVal;
+            _ceRingHead++;
         }
+        [self stampPbHalfFencesLocked:pbOff aligned:pbAligned useGr:useGr semVal:semVal];
     }
     os_unfair_lock_unlock(&_lock);
 
     bool ok = true;
-    if (needWait && semVal > 0ULL && timeoutMs > 0U) {
+    if (waitNow && semVal > 0ULL && timeoutMs > 0U) {
         ok = [self waitForFenceForGr:useGr value:semVal timeoutMs:timeoutMs];
         os_unfair_lock_lock(&_lock);
-        if (useGr) {
-            if (_completedGrFence.load(std::memory_order_acquire) >= _pendingGrFence) _unwaitedGrCount = 0U;
-        } else {
-            if (_completedCeFence.load(std::memory_order_acquire) >= _pendingCeFence) _unwaitedCeCount = 0U;
-        }
+        [self advanceFenceRingsLocked];
         os_unfair_lock_unlock(&_lock);
     }
-    if (submits <= 8U || (submits % 60U) == 0U) {
+    if (submits == 1U || nnv_debug_enabled()) {
         uint64_t gotSem = useGr ? _completedGrFence.load(std::memory_order_acquire)
                                 : _completedCeFence.load(std::memory_order_acquire);
         nnv_klog("submit #%llu useGr=%d words=%u sem=%llu ok=%d got=%llu gpPut=%u",
@@ -2451,6 +2965,14 @@ static bool nnv_is_small_helper_proc(void) {
 
 - (uint32_t)allocPrimaryTicSlot {
     os_unfair_lock_lock(&_lock);
+    [self reapRetiredLocked];
+    if (_ticFreeList.empty() && !_retiredTics.empty()) {
+        const uint64_t waitGr = _retiredTics.front().grFence;
+        os_unfair_lock_unlock(&_lock);
+        (void)[self waitForFenceForGr:true value:waitGr timeoutMs:500U];
+        os_unfair_lock_lock(&_lock);
+        [self reapRetiredLocked];
+    }
     uint32_t slot = 0U;
     if (!_ticFreeList.empty()) {
         slot = _ticFreeList.back();
@@ -2472,9 +2994,31 @@ static bool nnv_is_small_helper_proc(void) {
     os_unfair_lock_unlock(&_lock);
 }
 
+- (void)retirePrimaryTicSlot:(uint32_t)slot {
+    if (slot == 0U || slot >= _ticPrimaryLimit) return;
+    os_unfair_lock_lock(&_lock);
+    [self reapRetiredLocked];
+    [self pollCompletedFencesLocked];
+    if (_pendingGrFence <= _completedGrFence.load(std::memory_order_acquire)) {
+        if (_ticPoolBo.cpuMapped && _ticPoolBo.cpuAddr) {
+            uint8_t *base = reinterpret_cast<uint8_t *>(_ticPoolBo.cpuAddr);
+            memcpy(base + static_cast<size_t>(slot) * 32U, base, 32U);
+            _ticPoolDirty = true;
+        }
+        _ticFreeList.push_back(slot);
+    } else {
+        NnvRetiredTic item = {};
+        item.slot = slot;
+        item.grFence = _pendingGrFence;
+        _retiredTics.push_back(item);
+    }
+    os_unfair_lock_unlock(&_lock);
+}
+
 - (uint32_t)allocTransientTicSlot {
     os_unfair_lock_lock(&_lock);
     if (_ticTransientCursor >= _ticPoolEntries) {
+        [self pollCompletedFencesLocked];
         uint64_t gr = _pendingGrFence;
         if (gr > _completedGrFence.load(std::memory_order_acquire)) {
             os_unfair_lock_unlock(&_lock);
@@ -2648,6 +3192,8 @@ static constexpr uint64_t kNnvLargeBoThreshold    = 64ULL * 1024ULL * 1024ULL;
     void *_noCopyPtr;
     void (^_noCopyDeallocator)(void *, NSUInteger);
     IOSurfaceRef _iosurface;
+    std::atomic<uint64_t> _lastGrFence;
+    std::atomic<uint64_t> _lastCeFence;
 }
 - (instancetype)initWithState:(NNVDeviceState *)state length:(NSUInteger)length options:(MTLResourceOptions)options initialBytes:(const void *)bytes;
 - (instancetype)initWithState:(NNVDeviceState *)state bytesNoCopy:(void *)ptr length:(NSUInteger)length options:(MTLResourceOptions)options deallocator:(void (^)(void *, NSUInteger))deallocator;
@@ -2691,6 +3237,7 @@ static constexpr uint64_t kNnvLargeBoThreshold    = 64ULL * 1024ULL * 1024ULL;
             }
         } else {
             os_unfair_lock_lock(&state->_lock);
+            [state reapRetiredLocked];
             hwOk = [state allocAndMapBo:allocLen flags:kNnvMemCoherent needCpu:true out:&_bo];
             if (!hwOk && allocLen > (16ULL << 20U)) {
                 hwOk = [state allocAndMapLargeBo:allocLen flags:kNnvMemCoherent out:&_bo outMmapPtr:&_mmapPtr outMmapLen:&_mmapLen];
@@ -2864,7 +3411,9 @@ static constexpr uint64_t kNnvLargeBoThreshold    = 64ULL * 1024ULL * 1024ULL;
     _noCopyPtr = nullptr;
     if (_ownsBo && _state && _bo.handle != 0) {
         os_unfair_lock_lock(&_state->_lock);
-        [_state releaseBo:&_bo];
+        [_state releaseBo:&_bo
+              lastGrFence:_lastGrFence.load(std::memory_order_acquire)
+              lastCeFence:_lastCeFence.load(std::memory_order_acquire)];
         os_unfair_lock_unlock(&_state->_lock);
     }
     if (_mmapPtr && _mmapLen > 0ULL) {
@@ -3016,6 +3565,8 @@ static constexpr uint64_t kNnvLargeBoThreshold    = 64ULL * 1024ULL * 1024ULL;
     uint64_t _writeGen;
     uint64_t _shadowSyncedGen;
     uint64_t _ticSyncedGen;
+    std::atomic<uint64_t> _lastGrFence;
+    std::atomic<uint64_t> _lastCeFence;
 }
 - (instancetype)initWithState:(NNVDeviceState *)state descriptor:(MTLTextureDescriptor *)desc;
 - (instancetype)initWithState:(NNVDeviceState *)state heap:(id<MTLHeap>)heap bo:(const NnvBoAlloc &)bo offset:(NSUInteger)offset allocSize:(NSUInteger)allocSize descriptor:(MTLTextureDescriptor *)desc;
@@ -3035,6 +3586,7 @@ static constexpr uint64_t kNnvLargeBoThreshold    = 64ULL * 1024ULL * 1024ULL;
 - (bool)ensureRenderTargetShadow;
 - (bool)ensureZtShadowForWidth:(uint32_t)w height:(uint32_t)h format:(MTLPixelFormat)fmt;
 - (bool)ensureFbSnapForWidth:(uint32_t)w height:(uint32_t)h;
+- (bool)needsCpuShadowSync;
 - (uint32_t)ensureHardwareTicSlot;
 - (void)refreshTicIfAllocated;
 @end
@@ -3098,6 +3650,7 @@ static inline uint32_t nnv_swizzle_for_desc(MTLTextureDescriptor *desc) {
         ? sliceBytes
         : (sliceBytes * _rootArraySlices);
     os_unfair_lock_lock(&state->_lock);
+    [state reapRetiredLocked];
     bool ok = [state allocAndMapBo:total flags:kNnvMemCoherent needCpu:true out:&_bo];
     os_unfair_lock_unlock(&state->_lock);
     if (ok) {
@@ -3387,8 +3940,7 @@ static inline uint32_t nnv_swizzle_for_desc(MTLTextureDescriptor *desc) {
         [(id<NNVHeapReclaimSPI>)h _reclaimAliasableRangeOffset:_boOffset size:_heapAllocSize];
     }
     if (_state && _primaryTicSlot != 0U) {
-        [_state waitAllPendingTimeoutMs:500U];
-        [_state freePrimaryTicSlot:_primaryTicSlot];
+        [_state retirePrimaryTicSlot:_primaryTicSlot];
         _primaryTicSlot = 0U;
     }
     if (_state && (_ztShadowBo.handle != 0 || _fbSnapBo.handle != 0 || _blShadowBo.handle != 0 || _pitchShadowBo.handle != 0 || (_hasRtShadow && _rtShadowBo.handle != 0))) {
@@ -3405,7 +3957,9 @@ static inline uint32_t nnv_swizzle_for_desc(MTLTextureDescriptor *desc) {
     }
     if (_ownsBo && _state && _bo.handle != 0) {
         os_unfair_lock_lock(&_state->_lock);
-        [_state releaseBo:&_bo];
+        [_state releaseBo:&_bo
+              lastGrFence:_lastGrFence.load(std::memory_order_acquire)
+              lastCeFence:_lastCeFence.load(std::memory_order_acquire)];
         os_unfair_lock_unlock(&_state->_lock);
     }
     if (_ownsCpu && _cpuBase) {
@@ -3613,6 +4167,26 @@ static inline uint32_t nnv_swizzle_for_desc(MTLTextureDescriptor *desc) {
     [_state syncBo:&root->_blShadowBo flags:NNV_SYNC_FLAG_FOR_GPU];
     root->_shadowSyncedGen = curGen;
     return true;
+}
+- (bool)needsCpuShadowSync {
+    NNVTexture *root = [self rootTexture];
+    if (!root || !root->_cpuBase || root->_bo.handle == 0) return false;
+    const bool isBc = nnv_is_bc_format(_pixelFormat);
+    const bool isBuf = (_textureType == MTLTextureTypeTextureBuffer);
+    if (isBuf) return false;
+    const bool isSimple2d = (_textureType == MTLTextureType1D ||
+                             _textureType == MTLTextureType2D ||
+                             _textureType == MTLTextureType2DMultisample) &&
+                            root->_mipmapLevelCount <= 1U &&
+                            root->_rootArraySlices <= 1U &&
+                            !isBc;
+    const uint64_t directVa = [self gpuVaForLevel:0 slice:0];
+    const uint32_t directPitch = [self rowBytesForLevel:0];
+    const bool canDirectPitch = isSimple2d && directVa != 0ULL &&
+                                ((directVa & 31ULL) == 0ULL) && ((directPitch & 31ULL) == 0ULL);
+    if (canDirectPitch) return false;
+    const uint64_t curGen = __atomic_load_n(&root->_writeGen, __ATOMIC_ACQUIRE);
+    return root->_iosurface != nullptr || root->_shadowSyncedGen < curGen;
 }
 - (uint32_t)ensureHardwareTicSlot {
     if (!_state) return 0U;
@@ -6248,6 +6822,8 @@ static inline uint64_t nnv_compute_texture_heap_bytes(MTLTextureDescriptor *desc
     MTLHazardTrackingMode _hazardTrackingMode;
     MTLResourceOptions _resourceOptions;
     MTLHeapType _type;
+    std::atomic<uint64_t> _lastGrFence;
+    std::atomic<uint64_t> _lastCeFence;
 }
 - (void)_initFreeList;
 - (BOOL)_allocateOffset:(uint64_t *)outOffset size:(uint64_t)size align:(uint64_t)align explicitOffset:(NSUInteger)explicitOff hasExplicitOffset:(BOOL)hasExplicit;
@@ -6275,7 +6851,9 @@ static inline uint64_t nnv_compute_texture_heap_bytes(MTLTextureDescriptor *desc
 - (void)dealloc {
     if (_state && _bo.handle != 0) {
         os_unfair_lock_lock(&_state->_lock);
-        [_state releaseBo:&_bo];
+        [_state releaseBo:&_bo
+              lastGrFence:_lastGrFence.load(std::memory_order_acquire)
+              lastCeFence:_lastCeFence.load(std::memory_order_acquire)];
         os_unfair_lock_unlock(&_state->_lock);
     }
     if (_mmapPtr && _mmapLen > 0ULL) {
@@ -6571,10 +7149,12 @@ static inline uint64_t nnv_compute_texture_heap_bytes(MTLTextureDescriptor *desc
     bool _hasVsDynamicStride[32];
     uint64_t _vsInlineVa[32];
     uint32_t _vsInlineLen[32];
+    uint32_t _vsInlineHalfMask[32];
     NNVBuffer *_fsBuffers[32];
     NSUInteger _fsOffsets[32];
     uint64_t _fsInlineVa[32];
     uint32_t _fsInlineLen[32];
+    uint32_t _fsInlineHalfMask[32];
     NNVTexture *_vsTextures[NM_NAK_CB0_MAX_TEX_SLOTS];
     NNVTexture *_fsTextures[NM_NAK_CB0_MAX_TEX_SLOTS];
     NNVSamplerState *_vsSamplers[16];
@@ -6598,6 +7178,7 @@ static inline uint64_t nnv_compute_texture_heap_bytes(MTLTextureDescriptor *desc
     NSUInteger _offsets[32];
     uint64_t _inlineVa[32];
     uint32_t _inlineLen[32];
+    uint32_t _inlineHalfMask[32];
     NNVTexture *_textures[NM_NAK_CB0_MAX_TEX_SLOTS];
     NNVSamplerState *_samplers[16];
     NSUInteger _imageblockWidth;
@@ -6626,7 +7207,11 @@ static inline uint64_t nnv_compute_texture_heap_bytes(MTLTextureDescriptor *desc
     NSMutableArray<void (^)(id<MTLCommandBuffer>)> *_completedHandlers;
     NSMutableArray<id<MTLDrawable>> *_drawables;
     NSMutableArray *_retainedObjects;
+    NSMutableArray *_importedResources;
     std::vector<NnvBoAlloc> _touchedImports;
+    std::vector<uint32_t> _grPendingWords;
+    uint64_t _grBatchUploadBytes;
+    uint32_t _grBatchUploadHalfMask;
     NSMutableArray<NSDictionary *> *_pendingSignals;
     NSMutableDictionary *_userDict;
     pthread_mutex_t _waitMutex;
@@ -6643,7 +7228,12 @@ static inline uint64_t nnv_compute_texture_heap_bytes(MTLTextureDescriptor *desc
 - (instancetype)initWithQueue:(NNVCommandQueue *)queue;
 - (void)retainObj:(id)obj;
 - (void)recordImportedBo:(const NnvBoAlloc &)bo;
-- (void)submitWords:(const uint32_t *)words count:(uint32_t)count useGr:(bool)useGr semVal:(uint64_t)semVal;
+- (void)appendGrWords:(const uint32_t *)words count:(uint32_t)count uploadBytes:(uint64_t)uploadBytes uploadHalfMask:(uint32_t)halfMask;
+- (void)flushGrBatchIfUploadNear:(uint64_t)needBytes;
+- (void)addGrBatchUploadBytes:(uint64_t)bytes;
+- (void)flushGrBatch;
+- (bool)submitWords:(const uint32_t *)words count:(uint32_t)count useGr:(bool)useGr semVal:(uint64_t)semVal;
+- (bool)submitCeWithEncoder:(bool (^)(uint64_t semVa, uint64_t semVal, uint32_t *words, uint32_t *outCount))encoderBlock;
 @end
 
 static inline void nnv_write_cb0_uav_slot(uint32_t *cb0, uint32_t slot, NNVTexture *t) {
@@ -6777,10 +7367,12 @@ static inline void nnv_write_cb0_uav_slot(uint32_t *cb0, uint32_t slot, NNVTextu
 }
 - (void)setVertexBytes:(const void *)bytes length:(NSUInteger)length atIndex:(NSUInteger)index {
     if (!_state || !bytes || length == 0 || index >= 32) return;
+    [_cmdBuf flushGrBatchIfUploadNear:static_cast<uint64_t>(length)];
     uint64_t va = 0;
     void *cpu = nullptr;
+    uint32_t halfMask = 0U;
     os_unfair_lock_lock(&_state->_lock);
-    bool ok = [_state allocUploadLocked:length align:16 outVa:&va outCpu:&cpu];
+    bool ok = [_state allocUploadLocked:length align:16 outVa:&va outCpu:&cpu outHalfMask:&halfMask];
     os_unfair_lock_unlock(&_state->_lock);
     if (ok && cpu) {
         memcpy(cpu, bytes, length);
@@ -6789,7 +7381,9 @@ static inline void nnv_write_cb0_uav_slot(uint32_t *cb0, uint32_t slot, NNVTextu
         _vsOffsets[index] = 0;
         _vsInlineVa[index] = va;
         _vsInlineLen[index] = static_cast<uint32_t>(length);
+        _vsInlineHalfMask[index] = halfMask;
         _hasVsDynamicStride[index] = false;
+        [_cmdBuf addGrBatchUploadBytes:nnv_align_up(length, 16ULL)];
     }
 }
 - (void)setVertexBytes:(const void *)bytes length:(NSUInteger)length attributeStride:(NSUInteger)stride atIndex:(NSUInteger)index {
@@ -6817,10 +7411,12 @@ static inline void nnv_write_cb0_uav_slot(uint32_t *cb0, uint32_t slot, NNVTextu
 }
 - (void)setFragmentBytes:(const void *)bytes length:(NSUInteger)length atIndex:(NSUInteger)index {
     if (!_state || !bytes || length == 0 || index >= 32) return;
+    [_cmdBuf flushGrBatchIfUploadNear:static_cast<uint64_t>(length)];
     uint64_t va = 0;
     void *cpu = nullptr;
+    uint32_t halfMask = 0U;
     os_unfair_lock_lock(&_state->_lock);
-    bool ok = [_state allocUploadLocked:length align:16 outVa:&va outCpu:&cpu];
+    bool ok = [_state allocUploadLocked:length align:16 outVa:&va outCpu:&cpu outHalfMask:&halfMask];
     os_unfair_lock_unlock(&_state->_lock);
     if (ok && cpu) {
         memcpy(cpu, bytes, length);
@@ -6829,6 +7425,8 @@ static inline void nnv_write_cb0_uav_slot(uint32_t *cb0, uint32_t slot, NNVTextu
         _fsOffsets[index] = 0;
         _fsInlineVa[index] = va;
         _fsInlineLen[index] = static_cast<uint32_t>(length);
+        _fsInlineHalfMask[index] = halfMask;
+        [_cmdBuf addGrBatchUploadBytes:nnv_align_up(length, 16ULL)];
     }
 }
 - (void)setVertexTexture:(id<MTLTexture>)texture atIndex:(NSUInteger)index {
@@ -6954,6 +7552,9 @@ static inline void nnv_write_cb0_uav_slot(uint32_t *cb0, uint32_t slot, NNVTextu
             if (_cmdBuf) [_cmdBuf recordImportedBo:t->_bo];
             [_state syncBo:&t->_bo flags:NNV_SYNC_FLAG_FOR_GPU];
         }
+        if (_cmdBuf && [t needsCpuShadowSync]) {
+            [_cmdBuf flushGrBatch];
+        }
         cb0[texBase + i] = [t ensureHardwareTicSlot];
         nnv_write_cb0_uav_slot(cb0, i, t);
     }
@@ -6980,17 +7581,11 @@ static inline void nnv_write_cb0_uav_slot(uint32_t *cb0, uint32_t slot, NNVTextu
         return;
     }
     uint32_t clsCe = _state->_caps.class_copy ? _state->_caps.class_copy : kNnvClassCopy;
-    os_unfair_lock_lock(&_state->_lock);
-    uint64_t semVal = 0, semVa = 0;
-    [_state allocFenceForGrLocked:false outVal:&semVal outVa:&semVa];
-    os_unfair_lock_unlock(&_state->_lock);
-    uint32_t words[96];
-    uint32_t wordCount = 0;
-    if (nnv_ffi_encode_ce_copy_2d_and_sem64(
+    [_cmdBuf submitCeWithEncoder:^bool(uint64_t semVa, uint64_t semVal, uint32_t *words, uint32_t *outCount) {
+        return nnv_ffi_encode_ce_copy_2d_and_sem64(
             words, 96, clsCe, srcVa, srcPitch, dstVa, dstPitch,
-            rowBytes, rows, semVa, semVal, &wordCount) == 0 && wordCount > 0) {
-        [_cmdBuf submitWords:words count:wordCount useGr:false semVal:semVal];
-    }
+            rowBytes, rows, semVa, semVal, outCount) == 0;
+    }];
 }
 - (void)emitCeClearTarget:(NNVTexture *)tex va:(uint64_t)va pitch:(uint32_t)pitch width:(uint32_t)w height:(uint32_t)h clearColor:(MTLClearColor)cc {
     if (!_state || !tex || va == 0 || pitch == 0 || w == 0 || h == 0) {
@@ -7000,21 +7595,17 @@ static inline void nnv_write_cb0_uav_slot(uint32_t *cb0, uint32_t slot, NNVTextu
     if (nnv_pack_clear_pixel(tex->_pixelFormat, cc, &bpp, &constA, &constB) &&
         _state->_hasCeCh && _cmdBuf) {
         uint32_t clsCe = _state->_caps.class_copy ? _state->_caps.class_copy : kNnvClassCopy;
-        os_unfair_lock_lock(&_state->_lock);
-        uint64_t semVal = 0, semVa = 0;
-        [_state allocFenceForGrLocked:false outVal:&semVal outVa:&semVa];
-        os_unfair_lock_unlock(&_state->_lock);
-        uint32_t words[96];
-        uint32_t wordCount = 0;
-        if (nnv_ffi_encode_ce_fill_2d_and_sem64(
+        if ([_cmdBuf submitCeWithEncoder:^bool(uint64_t semVa, uint64_t semVal, uint32_t *words, uint32_t *outCount) {
+            return nnv_ffi_encode_ce_fill_2d_and_sem64(
                 words, 96, clsCe, va, pitch, w, h,
-                bpp, constA, constB, semVa, semVal, &wordCount) == 0 && wordCount > 0) {
-            [_cmdBuf submitWords:words count:wordCount useGr:false semVal:semVal];
+                bpp, constA, constB, semVa, semVal, outCount) == 0;
+        }]) {
             return;
         }
     }
     // Fallback for 16-byte RGBA32Float (or if CE channel unavailable): CPU row fill + GPU sync.
     if (tex->_cpuBase && tex->_pixelFormat == MTLPixelFormatRGBA32Float) {
+        if (_cmdBuf) [_cmdBuf flushGrBatch];
         if (_state) [_state waitAllPendingTimeoutMs:500U];
         float px[4] = {
             static_cast<float>(cc.red),
@@ -7049,19 +7640,13 @@ static inline void nnv_write_cb0_uav_slot(uint32_t *cb0, uint32_t slot, NNVTextu
         return;
     }
     uint32_t clsCe = _state->_caps.class_copy ? _state->_caps.class_copy : kNnvClassCopy;
-    os_unfair_lock_lock(&_state->_lock);
-    uint64_t semVal = 0, semVa = 0;
-    [_state allocFenceForGrLocked:false outVal:&semVal outVa:&semVa];
-    os_unfair_lock_unlock(&_state->_lock);
-    uint32_t words[96];
-    uint32_t wordCount = 0;
-    if (nnv_ffi_encode_ce_copy_bl_pitch_and_sem64(
+    [_cmdBuf submitCeWithEncoder:^bool(uint64_t semVa, uint64_t semVal, uint32_t *words, uint32_t *outCount) {
+        return nnv_ffi_encode_ce_copy_bl_pitch_and_sem64(
             words, 96, clsCe,
             srcVa, srcPitch, srcIsBl ? 1 : 0, srcHeight,
             dstVa, dstPitch, dstIsBl ? 1 : 0, dstHeight,
-            rowBytes, rows, 0U, semVa, semVal, &wordCount) == 0 && wordCount > 0) {
-        [_cmdBuf submitWords:words count:wordCount useGr:false semVal:semVal];
-    }
+            rowBytes, rows, 0U, semVa, semVal, outCount) == 0;
+    }];
 }
 - (void)fillZtAndDsParams:(NnvDraw3dParams *)p
                     ztTex:(NNVTexture *)zt
@@ -7191,7 +7776,9 @@ static inline void nnv_write_cb0_uav_slot(uint32_t *cb0, uint32_t slot, NNVTextu
     uint32_t rtPitches[8] = {};
     uint32_t rtWidths[8] = {};
     uint32_t rtHeights[8] = {};
+    bool rtDo3dClear[8] = {};
     uint32_t firstActive = 8U;
+    const uint32_t preFbfMask = _pipeline ? _pipeline->_fs.fbFetchMask : 0U;
     for (uint32_t i = 0; i < _rtCount && i < 8U; ++i) {
         NNVTexture *ct = _colorTargets[i];
         if (!ct) continue;
@@ -7222,8 +7809,14 @@ static inline void nnv_write_cb0_uav_slot(uint32_t *cb0, uint32_t slot, NNVTextu
         rtWidths[i] = rw;
         rtHeights[i] = rh;
         if (_doClear[i] && !_clearEmitted[i]) {
-            [self emitCeClearTarget:ct va:rtVas[i] pitch:rtPitches[i] width:rw height:rh clearColor:_clearColor[i]];
-            _clearEmitted[i] = true;
+            if (_state->_use3dClear && nnv_can_3d_clear_fmt(ct->_pixelFormat) &&
+                ((rtVas[i] & 127ULL) == 0ULL) && ((rtPitches[i] & 127ULL) == 0ULL) &&
+                !(preFbfMask & (1U << i))) {
+                rtDo3dClear[i] = true;
+            } else {
+                [self emitCeClearTarget:ct va:rtVas[i] pitch:rtPitches[i] width:rw height:rh clearColor:_clearColor[i]];
+                _clearEmitted[i] = true;
+            }
         }
     }
     if (firstActive == 8U && !ztTex) return;
@@ -7255,13 +7848,13 @@ static inline void nnv_write_cb0_uav_slot(uint32_t *cb0, uint32_t slot, NNVTextu
         return;
     }
 
+    [_cmdBuf flushGrBatchIfUploadNear:0ULL];
     uint64_t vsCb0Va = 0, fsCb0Va = 0;
     void *vsCb0Cpu = nullptr, *fsCb0Cpu = nullptr;
+    uint32_t vsCb0Half = 0U, fsCb0Half = 0U;
     os_unfair_lock_lock(&_state->_lock);
-    bool upOk = [_state allocUploadLocked:NM_NAK_CB0_ROOT_SIZE_BYTES align:256 outVa:&vsCb0Va outCpu:&vsCb0Cpu] &&
-                [_state allocUploadLocked:NM_NAK_CB0_ROOT_SIZE_BYTES align:256 outVa:&fsCb0Va outCpu:&fsCb0Cpu];
-    uint64_t semVal = 0, semVa = 0;
-    [_state allocFenceForGrLocked:true outVal:&semVal outVa:&semVa];
+    bool upOk = [_state allocUploadLocked:NM_NAK_CB0_ROOT_SIZE_BYTES align:256 outVa:&vsCb0Va outCpu:&vsCb0Cpu outHalfMask:&vsCb0Half] &&
+                [_state allocUploadLocked:NM_NAK_CB0_ROOT_SIZE_BYTES align:256 outVa:&fsCb0Va outCpu:&fsCb0Cpu outHalfMask:&fsCb0Half];
     os_unfair_lock_unlock(&_state->_lock);
 
     if (upOk && vsCb0Cpu && fsCb0Cpu) {
@@ -7280,6 +7873,7 @@ static inline void nnv_write_cb0_uav_slot(uint32_t *cb0, uint32_t slot, NNVTextu
             if (!(fbfMask & (1U << i))) continue;
             NNVTexture *ct = _colorTargets[i];
             if (!ct || !rtVas[i]) continue;
+            [_cmdBuf flushGrBatch];
             if ([ct ensureFbSnapForWidth:rtWidths[i] height:rtHeights[i]]) {
                 uint32_t bpp = nnv_bytes_per_pixel(ct->_pixelFormat);
                 [self emitCeCopy2dSrc:rtVas[i] srcPitch:rtPitches[i]
@@ -7337,6 +7931,11 @@ static inline void nnv_write_cb0_uav_slot(uint32_t *cb0, uint32_t slot, NNVTextu
         p.rts[i].height = rtHeights[i];
         p.rts[i].hw_fmt = nnv_hw_color_fmt(_colorTargets[i]->_pixelFormat);
         p.rts[i].write_mask = _pipeline ? _pipeline->_colorWriteMask[i] : 0xFU;
+        if (rtDo3dClear[i]) {
+            p.rts[i].do_clear = 1;
+            nnv_fill_3d_clear_rgba(_colorTargets[i]->_pixelFormat, _clearColor[i], p.rts[i].clear_rgba);
+            _clearEmitted[i] = true;
+        }
         if (_pipeline && _pipeline->_blendEnable[i]) {
             p.rts[i].blend_enable = 1;
             p.rts[i].blend_color_op = _pipeline->_blendColorOp[i];
@@ -7424,13 +8023,19 @@ static inline void nnv_write_cb0_uav_slot(uint32_t *cb0, uint32_t slot, NNVTextu
     p.index_format = ibFmt;
     p.first_elem = firstElem;
     p.elem_count = elemCount;
-    p.sem_va = semVa;
-    p.sem_value = semVal;
+    p.sem_va = 0ULL;
+    p.sem_value = 0ULL;
     p.zero_va = _state->_scratchZeroBo.gpuVa;
     p.vs_code_bytes = (_pipeline && _pipeline->_vs.codeBytes) ? _pipeline->_vs.codeBytes : 256U;
     p.fs_code_bytes = (_pipeline && _pipeline->_fs.codeBytes) ? _pipeline->_fs.codeBytes : 256U;
     uint32_t reqSlm = _pipeline ? std::max(_pipeline->_vs.slmSize, _pipeline->_fs.slmSize) : 0U;
     uint32_t reqCrs = _pipeline ? std::max(_pipeline->_vs.crsSize, _pipeline->_fs.crsSize) : 0U;
+    if ((reqSlm > 0U || reqCrs > 0U) && _state->_slmBo.gpuVa != 0ULL) {
+        uint64_t needPw = nnv_align_up(std::max<uint64_t>(0x1000ULL, static_cast<uint64_t>(reqSlm) * 32ULL + reqCrs), 0x200ULL);
+        if (needPw > _state->_slmBytesPerWarp) {
+            [_cmdBuf flushGrBatch];
+        }
+    }
     p.slm_bytes_per_warp = [_state ensureSlmForBytesPerLane:reqSlm crsBytes:reqCrs];
     p.slm_va = _state->_slmBo.gpuVa;
     p.slm_total_bytes = static_cast<uint32_t>(_state->_slmBo.bytes);
@@ -7450,7 +8055,7 @@ static inline void nnv_write_cb0_uav_slot(uint32_t *cb0, uint32_t slot, NNVTextu
         nnv_klog("draw #%u rt_cnt=%u fa=%u rt=%ux%u pitch=%u va=0x%llx sh=%d fmt=%lu->0x%x zt=%d clr=%d bl=%d vs=0x%llx(%uB) fs=0x%llx(%uB) sc=%u ac=%u prim=%lu cnt=%u idx=%d fe=%u bv=%d inst=%u bi=%u",
                  dIdx + 1U, _rtCount, firstActive, p.width, p.height, p.pitch_bytes, (unsigned long long)p.rt_va,
                  (firstActive < 8U && _usingRtShadow[firstActive]) ? 1 : 0, (unsigned long)(ct0 ? ct0->_pixelFormat : 0), p.hw_fmt,
-                 p.zt.va ? 1 : 0, p.do_clear, (firstActive < 8U) ? p.rts[firstActive].blend_enable : 0,
+                 p.zt.va ? 1 : 0, (firstActive < 8U) ? p.rts[firstActive].do_clear : p.do_clear, (firstActive < 8U) ? p.rts[firstActive].blend_enable : 0,
                  (unsigned long long)vsVa, p.vs_code_bytes,
                  (unsigned long long)fsVa, p.fs_code_bytes, p.stream_count, p.attrib_count,
                  (unsigned long)primitiveType, elemCount, isIndexed ? 1 : 0,
@@ -7466,7 +8071,14 @@ static inline void nnv_write_cb0_uav_slot(uint32_t *cb0, uint32_t slot, NNVTextu
                       _pipeline ? _pipeline->_fs.fnName : "?",
                       p.width, p.height, elemCount);
         [_state setLastGrOp:opBuf];
-        [_cmdBuf submitWords:words count:wordCount useGr:true semVal:semVal];
+        uint32_t drawHalfMask = vsCb0Half | fsCb0Half;
+        for (uint32_t i = 0; i < 32U; ++i) {
+            if (_vsInlineVa[i] != 0ULL) drawHalfMask |= _vsInlineHalfMask[i];
+            if (_fsInlineVa[i] != 0ULL) drawHalfMask |= _fsInlineHalfMask[i];
+        }
+        [_cmdBuf appendGrWords:words count:wordCount
+                   uploadBytes:(upOk ? (2ULL * NM_NAK_CB0_ROOT_SIZE_BYTES) : 0ULL)
+                uploadHalfMask:drawHalfMask];
     }
 }
 - (void)drawPrimitives:(MTLPrimitiveType)primitiveType vertexStart:(NSUInteger)vertexStart vertexCount:(NSUInteger)vertexCount {
@@ -7511,6 +8123,8 @@ static inline void nnv_write_cb0_uav_slot(uint32_t *cb0, uint32_t slot, NNVTextu
 - (void)endEncoding {
     if (_ended) return;
     _ended = true;
+    NnvDraw3dParams clrP = {};
+    uint32_t clrRtCount = 0U;
     for (uint32_t i = 0; i < _rtCount && i < 8U; ++i) {
         NNVTexture *ct = _colorTargets[i];
         if (!ct) continue;
@@ -7518,24 +8132,59 @@ static inline void nnv_write_cb0_uav_slot(uint32_t *cb0, uint32_t slot, NNVTextu
         uint32_t origPitch = [ct rowBytesForLevel:_colorLevels[i]];
         uint32_t rw = static_cast<uint32_t>(std::max<NSUInteger>(1, ct->_width >> _colorLevels[i]));
         uint32_t rh = static_cast<uint32_t>(std::max<NSUInteger>(1, ct->_height >> _colorLevels[i]));
-        if (_doClear[i] && !_clearEmitted[i] && _drawCount == 0U && _state && origVa != 0) {
+        if (_doClear[i] && !_clearEmitted[i] && _state && origVa != 0) {
             if (ct->_bo.handle != 0 && _cmdBuf) {
                 [_cmdBuf recordImportedBo:ct->_bo];
                 [_state syncBo:&ct->_bo flags:NNV_SYNC_FLAG_FOR_GPU];
             }
-            [self emitCeClearTarget:ct va:origVa pitch:origPitch width:rw height:rh clearColor:_clearColor[i]];
-            _clearEmitted[i] = true;
+            const uint64_t dstVa = _usingRtShadow[i] ? ct->_rtShadowBo.gpuVa : origVa;
+            const uint32_t dstPitch = _usingRtShadow[i] ? static_cast<uint32_t>(ct->_rtShadowPitch) : origPitch;
+            if (_state->_use3dClear && _state->_hasGrCh && _cmdBuf &&
+                nnv_can_3d_clear_fmt(ct->_pixelFormat) &&
+                ((dstVa & 127ULL) == 0ULL) && ((dstPitch & 127ULL) == 0ULL)) {
+                clrP.rts[i].va = dstVa;
+                clrP.rts[i].pitch_bytes = dstPitch;
+                clrP.rts[i].width = rw;
+                clrP.rts[i].height = rh;
+                clrP.rts[i].hw_fmt = nnv_hw_color_fmt(ct->_pixelFormat);
+                clrP.rts[i].write_mask = 0xFU;
+                clrP.rts[i].do_clear = 1;
+                nnv_fill_3d_clear_rgba(ct->_pixelFormat, _clearColor[i], clrP.rts[i].clear_rgba);
+                if (clrP.width < rw) clrP.width = rw;
+                if (clrP.height < rh) clrP.height = rh;
+                clrRtCount = i + 1U;
+                _clearEmitted[i] = true;
+            } else {
+                [self emitCeClearTarget:ct va:dstVa pitch:dstPitch width:rw height:rh clearColor:_clearColor[i]];
+                _clearEmitted[i] = true;
+            }
+        }
+    }
+    if (clrRtCount > 0U && _state && _cmdBuf) {
+        clrP.class_3d = _state->_caps.class_3d ? _state->_caps.class_3d : kNnvClass3d;
+        clrP.rt_count = clrRtCount;
+        clrP.sem_va = 0ULL;
+        clrP.sem_value = 0ULL;
+        uint32_t clrWords[512];
+        uint32_t clrWordCount = 0U;
+        if (nnv_ffi_encode_3d_draw_ex_and_sem64(clrWords, 512, &clrP, &clrWordCount) == 0 && clrWordCount > 0U) {
+            [_cmdBuf appendGrWords:clrWords count:clrWordCount uploadBytes:0ULL uploadHalfMask:0U];
+        }
+    }
+    for (uint32_t i = 0; i < _rtCount && i < 8U; ++i) {
+        NNVTexture *ct = _colorTargets[i];
+        if (!ct) continue;
+        uint64_t origVa = [ct gpuVaForLevel:_colorLevels[i] slice:_colorSlices[i]];
+        uint32_t origPitch = [ct rowBytesForLevel:_colorLevels[i]];
+        uint32_t rh = static_cast<uint32_t>(std::max<NSUInteger>(1, ct->_height >> _colorLevels[i]));
+        if (_usingRtShadow[i] && (_drawCount > 0U || _doClear[i]) && origVa != 0) {
+            [self emitCeCopy2dSrc:ct->_rtShadowBo.gpuVa srcPitch:static_cast<uint32_t>(ct->_rtShadowPitch)
+                              dst:origVa dstPitch:origPitch rowBytes:origPitch rows:rh];
+        }
+        if (_drawCount > 0U || _doClear[i]) {
             [ct markModified];
+            if (_cmdBuf && [ct needsCpuShadowSync]) [_cmdBuf flushGrBatch];
             [ct refreshTicIfAllocated];
-        } else {
-            if (_usingRtShadow[i] && (_drawCount > 0U || _doClear[i]) && origVa != 0) {
-                [self emitCeCopy2dSrc:ct->_rtShadowBo.gpuVa srcPitch:static_cast<uint32_t>(ct->_rtShadowPitch)
-                                  dst:origVa dstPitch:origPitch rowBytes:origPitch rows:rh];
-            }
-            if (_drawCount > 0U || _doClear[i]) {
-                [ct markModified];
-                [ct refreshTicIfAllocated];
-            }
         }
         NNVTexture *rtResolve = _resolveTargets[i];
         if (rtResolve && rtResolve != ct &&
@@ -7553,6 +8202,7 @@ static inline void nnv_write_cb0_uav_slot(uint32_t *cb0, uint32_t slot, NNVTextu
                                   dst:dstVa dstPitch:dstPitch
                              rowBytes:std::min(origPitch, dstPitch) rows:rh];
                 [rtResolve markModified];
+                if (_cmdBuf && [rtResolve needsCpuShadowSync]) [_cmdBuf flushGrBatch];
                 [rtResolve refreshTicIfAllocated];
             }
         }
@@ -7574,16 +8224,12 @@ static inline void nnv_write_cb0_uav_slot(uint32_t *cb0, uint32_t slot, NNVTextu
             [self fillZtAndDsParams:&cp ztTex:ztTex ztLevel:zLvl ztSlice:zSlc
                                 ztW:zw ztH:zh origVa:zOrigVa origPitch:zOrigPitch clearOnly:true];
             if (cp.zt.va != 0ULL && (cp.zt.do_clear_depth || cp.zt.do_clear_stencil)) {
-                os_unfair_lock_lock(&_state->_lock);
-                uint64_t semVal = 0, semVa = 0;
-                [_state allocFenceForGrLocked:true outVal:&semVal outVa:&semVa];
-                os_unfair_lock_unlock(&_state->_lock);
-                cp.sem_va = semVa;
-                cp.sem_value = semVal;
+                cp.sem_va = 0ULL;
+                cp.sem_value = 0ULL;
                 uint32_t words[256];
                 uint32_t wordCount = 0;
                 if (nnv_ffi_encode_3d_draw_ex_and_sem64(words, 256, &cp, &wordCount) == 0 && wordCount > 0) {
-                    [_cmdBuf submitWords:words count:wordCount useGr:true semVal:semVal];
+                    [_cmdBuf appendGrWords:words count:wordCount uploadBytes:0ULL uploadHalfMask:0U];
                     _ztClearEmitted = true;
                 }
             }
@@ -7595,9 +8241,11 @@ static inline void nnv_write_cb0_uav_slot(uint32_t *cb0, uint32_t slot, NNVTextu
                                    dst:zOrigVa dstPitch:zOrigPitch dstIsBl:false dstHeight:zh
                               rowBytes:(zw * bpp) rows:zh];
             [ztTex markModified];
+            if (_cmdBuf && [ztTex needsCpuShadowSync]) [_cmdBuf flushGrBatch];
             [ztTex refreshTicIfAllocated];
         } else if (_drawCount > 0U || _ztClearEmitted) {
             [ztTex markModified];
+            if (_cmdBuf && [ztTex needsCpuShadowSync]) [_cmdBuf flushGrBatch];
             [ztTex refreshTicIfAllocated];
         }
         // Fallback clear for a separate S8 stencil attachment (NVC797 lacks separate SET_ST_*).
@@ -7757,10 +8405,12 @@ static inline void nnv_write_cb0_uav_slot(uint32_t *cb0, uint32_t slot, NNVTextu
 }
 - (void)setBytes:(const void *)bytes length:(NSUInteger)length atIndex:(NSUInteger)index {
     if (!_state || !bytes || length == 0 || index >= 32) return;
+    [_cmdBuf flushGrBatchIfUploadNear:static_cast<uint64_t>(length)];
     uint64_t va = 0;
     void *cpu = nullptr;
+    uint32_t halfMask = 0U;
     os_unfair_lock_lock(&_state->_lock);
-    bool ok = [_state allocUploadLocked:length align:16 outVa:&va outCpu:&cpu];
+    bool ok = [_state allocUploadLocked:length align:16 outVa:&va outCpu:&cpu outHalfMask:&halfMask];
     os_unfair_lock_unlock(&_state->_lock);
     if (ok && cpu) {
         memcpy(cpu, bytes, length);
@@ -7769,6 +8419,8 @@ static inline void nnv_write_cb0_uav_slot(uint32_t *cb0, uint32_t slot, NNVTextu
         _offsets[index] = 0;
         _inlineVa[index] = va;
         _inlineLen[index] = static_cast<uint32_t>(length);
+        _inlineHalfMask[index] = halfMask;
+        [_cmdBuf addGrBatchUploadBytes:nnv_align_up(length, 16ULL)];
     }
 }
 - (void)setBuffers:(const id<MTLBuffer> *)buffers offsets:(const NSUInteger *)offsets withRange:(NSRange)range {
@@ -7843,13 +8495,13 @@ static inline void nnv_write_cb0_uav_slot(uint32_t *cb0, uint32_t slot, NNVTextu
     }
     (void)[_state ensureHwRuntime];
     if (!_state->_hasGrCh) return;
+    [_cmdBuf flushGrBatchIfUploadNear:0ULL];
     uint64_t qmdVa = 0, cb0Va = 0;
     void *qmdCpu = nullptr, *cb0Cpu = nullptr;
+    uint32_t qmdHalf = 0U, cb0Half = 0U;
     os_unfair_lock_lock(&_state->_lock);
-    bool ok = [_state allocUploadLocked:256U align:256U outVa:&qmdVa outCpu:&qmdCpu] &&
-              [_state allocUploadLocked:NM_NAK_CB0_ROOT_SIZE_BYTES align:256U outVa:&cb0Va outCpu:&cb0Cpu];
-    uint64_t semVal = 0, semVa = 0;
-    [_state allocFenceForGrLocked:true outVal:&semVal outVa:&semVa];
+    bool ok = [_state allocUploadLocked:256U align:256U outVa:&qmdVa outCpu:&qmdCpu outHalfMask:&qmdHalf] &&
+              [_state allocUploadLocked:NM_NAK_CB0_ROOT_SIZE_BYTES align:256U outVa:&cb0Va outCpu:&cb0Cpu outHalfMask:&cb0Half];
     uint64_t zeroVa = _state->_scratchZeroBo.gpuVa;
     os_unfair_lock_unlock(&_state->_lock);
     if (!ok || !qmdCpu || !cb0Cpu) {
@@ -7891,6 +8543,9 @@ static inline void nnv_write_cb0_uav_slot(uint32_t *cb0, uint32_t slot, NNVTextu
         if (t->_bo.handle != 0) {
             if (_cmdBuf) [_cmdBuf recordImportedBo:t->_bo];
             [_state syncBo:&t->_bo flags:NNV_SYNC_FLAG_FOR_GPU];
+        }
+        if (_cmdBuf && [t needsCpuShadowSync]) {
+            [_cmdBuf flushGrBatch];
         }
         cb0Words[csTexBase + i] = [t ensureHardwareTicSlot];
         nnv_write_cb0_uav_slot(cb0Words, i, t);
@@ -7983,6 +8638,12 @@ static inline void nnv_write_cb0_uav_slot(uint32_t *cb0, uint32_t slot, NNVTextu
     uint32_t reqSlm = std::max(stage->slmSize,
                                (qmd[23] & 0x00FFFFFFU) + (qmd[50] & 0x00FFFFFFU));
     if (reqSlm > 0U || stage->crsSize > 0U) {
+        if (_state->_slmBo.gpuVa != 0ULL) {
+            uint64_t needPw = nnv_align_up(std::max<uint64_t>(0x1000ULL, static_cast<uint64_t>(reqSlm) * 32ULL + stage->crsSize), 0x200ULL);
+            if (needPw > _state->_slmBytesPerWarp) {
+                [_cmdBuf flushGrBatch];
+            }
+        }
         (void)[_state ensureSlmForBytesPerLane:reqSlm crsBytes:stage->crsSize];
         if (_state->_slmBo.gpuVa == 0ULL || _state->_slmBytesPerTpc == 0U) {
             if (sCsGuardLogs.fetch_add(1U, std::memory_order_relaxed) < 16U) {
@@ -8003,7 +8664,7 @@ static inline void nnv_write_cb0_uav_slot(uint32_t *cb0, uint32_t slot, NNVTextu
         _state->_slmBo.gpuVa ? _state->_slmBytesPerTpc : 0U,
         _state->_ticPoolBo.gpuVa, _state->_ticPoolBo.gpuVa ? (_state->_ticPoolEntries - 1U) : 0U,
         _state->_tscPoolBo.gpuVa, _state->_tscPoolBo.gpuVa ? (_state->_tscPoolEntries - 1U) : 0U,
-        semVa, semVal,
+        0ULL, 0ULL,
         words, 128, &wordCount);
     if (rc == 0 && wordCount > 0 && _cmdBuf) {
         memcpy(qmdCpu, qmd, sizeof(qmd));
@@ -8016,10 +8677,17 @@ static inline void nnv_write_cb0_uav_slot(uint32_t *cb0, uint32_t slot, NNVTextu
                       static_cast<uint32_t>(threadgroupsPerGrid.depth),
                       lx, ly, lz, stage->numGprs, totalSmem, reqSlm, barriers, qmd[17], qmd[20]);
         [_state setLastGrOp:opBuf];
-        [_cmdBuf submitWords:words count:wordCount useGr:true semVal:semVal];
+        uint32_t csHalfMask = qmdHalf | cb0Half;
+        for (uint32_t i = 0; i < 32U; ++i) {
+            if (_inlineVa[i] != 0ULL) csHalfMask |= _inlineHalfMask[i];
+        }
+        [_cmdBuf appendGrWords:words count:wordCount
+                   uploadBytes:(256ULL + NM_NAK_CB0_ROOT_SIZE_BYTES)
+                uploadHalfMask:csHalfMask];
         for (uint32_t i = 0; i < NM_NAK_CB0_MAX_TEX_SLOTS; ++i) {
             if (_textures[i] && (_textures[i]->_usage & MTLTextureUsageShaderWrite)) {
                 [_textures[i] markModified];
+                if ([_textures[i] needsCpuShadowSync]) [_cmdBuf flushGrBatch];
                 [_textures[i] refreshTicIfAllocated];
             }
         }
@@ -8138,32 +8806,30 @@ static inline void nnv_write_cb0_uav_slot(uint32_t *cb0, uint32_t slot, NNVTextu
             return;
         }
     }
-    if (_state && _state->_hasCeCh && src->_bo.gpuVa && dst->_bo.gpuVa) {
+    if (_state && _state->_hasCeCh && _cmdBuf && src->_bo.gpuVa && dst->_bo.gpuVa) {
         if (src->_bo.handle != 0) {
-            if (_cmdBuf && src->_bo.imported) [_cmdBuf recordImportedBo:src->_bo];
+            if (src->_bo.imported) [_cmdBuf recordImportedBo:src->_bo];
             [_state syncBo:&src->_bo flags:NNV_SYNC_FLAG_FOR_GPU];
         }
         if (dst->_bo.handle != 0) {
-            if (_cmdBuf) [_cmdBuf recordImportedBo:dst->_bo];
+            [_cmdBuf recordImportedBo:dst->_bo];
             [_state syncBo:&dst->_bo flags:NNV_SYNC_FLAG_FOR_GPU];
         }
         uint32_t clsCe = _state->_caps.class_copy ? _state->_caps.class_copy : kNnvClassCopy;
-        os_unfair_lock_lock(&_state->_lock);
-        uint64_t semVal = 0, semVa = 0;
-        [_state allocFenceForGrLocked:false outVal:&semVal outVa:&semVa];
-        os_unfair_lock_unlock(&_state->_lock);
-        uint32_t words[96];
-        uint32_t wordCount = 0;
-        if (nnv_ffi_encode_ce_obj_copy_and_sem64(
-                words, 96, clsCe, src->_bo.gpuVa + src->_boOffset + sourceOffset, dst->_bo.gpuVa + dst->_boOffset + destinationOffset,
-                static_cast<uint32_t>(size), semVa, semVal, &wordCount) == 0 && _cmdBuf) {
-            [_cmdBuf submitWords:words count:wordCount useGr:false semVal:semVal];
+        uint64_t srcVa = src->_bo.gpuVa + src->_boOffset + sourceOffset;
+        uint64_t dstVa = dst->_bo.gpuVa + dst->_boOffset + destinationOffset;
+        uint32_t len32 = static_cast<uint32_t>(size);
+        if ([_cmdBuf submitCeWithEncoder:^bool(uint64_t semVa, uint64_t semVal, uint32_t *words, uint32_t *outCount) {
+            return nnv_ffi_encode_ce_obj_copy_and_sem64(
+                words, 96, clsCe, srcVa, dstVa, len32, semVa, semVal, outCount) == 0;
+        }]) {
             return;
         }
     }
     void *s = [src contents];
     void *d = [dst contents];
     if (s && d) {
+        if (_cmdBuf) [_cmdBuf flushGrBatch];
         if (_state) [_state waitAllPendingTimeoutMs:500U];
         if (_state && src->_bo.handle != 0) [_state syncBo:&src->_bo flags:NNV_SYNC_FLAG_FOR_CPU];
         memcpy(static_cast<uint8_t *>(d) + destinationOffset, static_cast<const uint8_t *>(s) + sourceOffset, size);
@@ -8197,34 +8863,32 @@ static inline void nnv_write_cb0_uav_slot(uint32_t *cb0, uint32_t slot, NNVTextu
         NSUInteger tailLen = range.length - headLen - midLen;
         void *dcpu = ((headLen || tailLen) ? [dst contents] : nullptr);
         if (dcpu && (headLen || tailLen)) {
+            if (_cmdBuf) [_cmdBuf flushGrBatch];
             [_state waitAllPendingTimeoutMs:500U];
             if (headLen) memset(static_cast<uint8_t *>(dcpu) + headOff, value, headLen);
             if (tailLen) memset(static_cast<uint8_t *>(dcpu) + tailOff, value, tailLen);
             __asm__ volatile("dsb sy" ::: "memory");
         }
-        if (midLen > 0U && ((!headLen && !tailLen) || dcpu != nullptr)) {
+        if (midLen > 0U && ((!headLen && !tailLen) || dcpu != nullptr) && _cmdBuf) {
             if (dst->_bo.handle != 0) {
-                if (_cmdBuf) [_cmdBuf recordImportedBo:dst->_bo];
+                [_cmdBuf recordImportedBo:dst->_bo];
                 [_state syncBo:&dst->_bo flags:NNV_SYNC_FLAG_FOR_GPU];
             }
             uint32_t pat = static_cast<uint32_t>(value) * 0x01010101U;
             uint32_t clsCe = _state->_caps.class_copy ? _state->_caps.class_copy : kNnvClassCopy;
-            os_unfair_lock_lock(&_state->_lock);
-            uint64_t semVal = 0, semVa = 0;
-            [_state allocFenceForGrLocked:false outVal:&semVal outVa:&semVa];
-            os_unfair_lock_unlock(&_state->_lock);
-            uint32_t words[96];
-            uint32_t wordCount = 0;
-            if (nnv_ffi_encode_ce_obj_fill_and_sem64(
-                    words, 96, clsCe, dst->_bo.gpuVa + dst->_boOffset + midOff,
-                    static_cast<uint32_t>(midLen), pat, semVa, semVal, &wordCount) == 0 && _cmdBuf) {
-                [_cmdBuf submitWords:words count:wordCount useGr:false semVal:semVal];
+            uint64_t dstVa = dst->_bo.gpuVa + dst->_boOffset + midOff;
+            uint32_t midLen32 = static_cast<uint32_t>(midLen);
+            if ([_cmdBuf submitCeWithEncoder:^bool(uint64_t semVa, uint64_t semVal, uint32_t *words, uint32_t *outCount) {
+                return nnv_ffi_encode_ce_obj_fill_and_sem64(
+                    words, 96, clsCe, dstVa, midLen32, pat, semVa, semVal, outCount) == 0;
+            }]) {
                 return;
             }
         }
     }
     void *d = [dst contents];
     if (d) {
+        if (_cmdBuf) [_cmdBuf flushGrBatch];
         if (_state) [_state waitAllPendingTimeoutMs:500U];
         memset(static_cast<uint8_t *>(d) + range.location, value, range.length);
         if (_state && dst->_bo.handle != 0) {
@@ -8266,13 +8930,13 @@ static inline void nnv_write_cb0_uav_slot(uint32_t *cb0, uint32_t slot, NNVTextu
     uint32_t dstRows = nnv_row_count_for_mip(dst->_pixelFormat, std::max<NSUInteger>(1, dst->_height >> destinationLevel));
     uint64_t srcVaBase = [src gpuVaForLevel:sourceLevel slice:sourceSlice];
     uint64_t dstVaBase = [dst gpuVaForLevel:destinationLevel slice:destinationSlice];
-    if (_state && _state->_hasCeCh && srcVaBase != 0 && dstVaBase != 0) {
+    if (_state && _state->_hasCeCh && _cmdBuf && srcVaBase != 0 && dstVaBase != 0) {
         if (src->_bo.handle != 0) {
-            if (_cmdBuf) [_cmdBuf recordImportedBo:src->_bo];
+            [_cmdBuf recordImportedBo:src->_bo];
             [_state syncBo:&src->_bo flags:NNV_SYNC_FLAG_FOR_GPU];
         }
         if (dst->_bo.handle != 0) {
-            if (_cmdBuf) [_cmdBuf recordImportedBo:dst->_bo];
+            [_cmdBuf recordImportedBo:dst->_bo];
             [_state syncBo:&dst->_bo flags:NNV_SYNC_FLAG_FOR_GPU];
         }
         uint32_t clsCe = _state->_caps.class_copy ? _state->_caps.class_copy : kNnvClassCopy;
@@ -8282,19 +8946,13 @@ static inline void nnv_write_cb0_uav_slot(uint32_t *cb0, uint32_t slot, NNVTextu
                             static_cast<uint64_t>(srcOY) * srcPitch + srcOX;
             uint64_t dOff = (destinationOrigin.z + z) * static_cast<uint64_t>(dstPitch) * dstRows +
                             static_cast<uint64_t>(dstOY) * dstPitch + dstOX;
-            os_unfair_lock_lock(&_state->_lock);
-            uint64_t semVal = 0, semVa = 0;
-            [_state allocFenceForGrLocked:false outVal:&semVal outVa:&semVa];
-            os_unfair_lock_unlock(&_state->_lock);
-            uint32_t words[96];
-            uint32_t wordCount = 0;
-            if (nnv_ffi_encode_ce_copy_2d_and_sem64(
-                    words, 96, clsCe,
-                    srcVaBase + sOff, srcPitch,
-                    dstVaBase + dOff, dstPitch,
-                    rowBytes, rows, semVa, semVal, &wordCount) == 0 && _cmdBuf) {
-                [_cmdBuf submitWords:words count:wordCount useGr:false semVal:semVal];
-            } else {
+            uint64_t srcVa = srcVaBase + sOff;
+            uint64_t dstVa = dstVaBase + dOff;
+            if (![_cmdBuf submitCeWithEncoder:^bool(uint64_t semVa, uint64_t semVal, uint32_t *words, uint32_t *outCount) {
+                return nnv_ffi_encode_ce_copy_2d_and_sem64(
+                    words, 96, clsCe, srcVa, srcPitch, dstVa, dstPitch,
+                    rowBytes, rows, semVa, semVal, outCount) == 0;
+            }]) {
                 allOk = false;
                 break;
             }
@@ -8306,6 +8964,7 @@ static inline void nnv_write_cb0_uav_slot(uint32_t *cb0, uint32_t slot, NNVTextu
         }
     }
     if (src->_cpuBase && dst->_cpuBase) {
+        if (_cmdBuf) [_cmdBuf flushGrBatch];
         if (_state) [_state waitAllPendingTimeoutMs:500U];
         if (_state && src->_bo.handle != 0) [_state syncBo:&src->_bo flags:NNV_SYNC_FLAG_FOR_CPU];
         const uint8_t *sp = static_cast<const uint8_t *>(src->_cpuBase) + [src byteOffsetForLevel:sourceLevel slice:sourceSlice];
@@ -8348,13 +9007,13 @@ static inline void nnv_write_cb0_uav_slot(uint32_t *cb0, uint32_t slot, NNVTextu
     uint32_t dstRows = nnv_row_count_for_mip(dst->_pixelFormat, std::max<NSUInteger>(1, dst->_height >> destinationLevel));
     uint64_t dstVaBase = [dst gpuVaForLevel:destinationLevel slice:destinationSlice];
     uint64_t srcImgStride = sourceBytesPerImage ? sourceBytesPerImage : (static_cast<uint64_t>(srcPitch) * rows);
-    if (_state && _state->_hasCeCh && src->_bo.gpuVa != 0 && dstVaBase != 0) {
+    if (_state && _state->_hasCeCh && _cmdBuf && src->_bo.gpuVa != 0 && dstVaBase != 0) {
         if (src->_bo.handle != 0) {
-            if (_cmdBuf) [_cmdBuf recordImportedBo:src->_bo];
+            [_cmdBuf recordImportedBo:src->_bo];
             [_state syncBo:&src->_bo flags:NNV_SYNC_FLAG_FOR_GPU];
         }
         if (dst->_bo.handle != 0) {
-            if (_cmdBuf) [_cmdBuf recordImportedBo:dst->_bo];
+            [_cmdBuf recordImportedBo:dst->_bo];
             [_state syncBo:&dst->_bo flags:NNV_SYNC_FLAG_FOR_GPU];
         }
         uint32_t clsCe = _state->_caps.class_copy ? _state->_caps.class_copy : kNnvClassCopy;
@@ -8362,19 +9021,13 @@ static inline void nnv_write_cb0_uav_slot(uint32_t *cb0, uint32_t slot, NNVTextu
         for (NSUInteger z = 0; z < depth; ++z) {
             uint64_t dOff = (destinationOrigin.z + z) * static_cast<uint64_t>(dstPitch) * dstRows +
                             static_cast<uint64_t>(dstOY) * dstPitch + dstOX;
-            os_unfair_lock_lock(&_state->_lock);
-            uint64_t semVal = 0, semVa = 0;
-            [_state allocFenceForGrLocked:false outVal:&semVal outVa:&semVa];
-            os_unfair_lock_unlock(&_state->_lock);
-            uint32_t words[96];
-            uint32_t wordCount = 0;
-            if (nnv_ffi_encode_ce_copy_2d_and_sem64(
-                    words, 96, clsCe,
-                    src->_bo.gpuVa + src->_boOffset + sourceOffset + z * srcImgStride, srcPitch,
-                    dstVaBase + dOff, dstPitch,
-                    rowBytes, rows, semVa, semVal, &wordCount) == 0 && _cmdBuf) {
-                [_cmdBuf submitWords:words count:wordCount useGr:false semVal:semVal];
-            } else {
+            uint64_t srcVa = src->_bo.gpuVa + src->_boOffset + sourceOffset + z * srcImgStride;
+            uint64_t dstVa = dstVaBase + dOff;
+            if (![_cmdBuf submitCeWithEncoder:^bool(uint64_t semVa, uint64_t semVal, uint32_t *words, uint32_t *outCount) {
+                return nnv_ffi_encode_ce_copy_2d_and_sem64(
+                    words, 96, clsCe, srcVa, srcPitch, dstVa, dstPitch,
+                    rowBytes, rows, semVa, semVal, outCount) == 0;
+            }]) {
                 allOk = false;
                 break;
             }
@@ -8387,6 +9040,7 @@ static inline void nnv_write_cb0_uav_slot(uint32_t *cb0, uint32_t slot, NNVTextu
     }
     const uint8_t *scpu = static_cast<const uint8_t *>([src contents]);
     if (scpu && dst->_cpuBase) {
+        if (_cmdBuf) [_cmdBuf flushGrBatch];
         if (_state) [_state waitAllPendingTimeoutMs:500U];
         if (_state && src->_bo.handle != 0) [_state syncBo:&src->_bo flags:NNV_SYNC_FLAG_FOR_CPU];
         uint8_t *dp = static_cast<uint8_t *>(dst->_cpuBase) + [dst byteOffsetForLevel:destinationLevel slice:destinationSlice];
@@ -8430,13 +9084,13 @@ static inline void nnv_write_cb0_uav_slot(uint32_t *cb0, uint32_t slot, NNVTextu
     uint32_t srcRows = nnv_row_count_for_mip(src->_pixelFormat, std::max<NSUInteger>(1, src->_height >> sourceLevel));
     uint64_t srcVaBase = [src gpuVaForLevel:sourceLevel slice:sourceSlice];
     uint64_t dstImgStride = destinationBytesPerImage ? destinationBytesPerImage : (static_cast<uint64_t>(dstPitch) * rows);
-    if (_state && _state->_hasCeCh && srcVaBase != 0 && dst->_bo.gpuVa != 0) {
+    if (_state && _state->_hasCeCh && _cmdBuf && srcVaBase != 0 && dst->_bo.gpuVa != 0) {
         if (src->_bo.handle != 0) {
-            if (_cmdBuf) [_cmdBuf recordImportedBo:src->_bo];
+            [_cmdBuf recordImportedBo:src->_bo];
             [_state syncBo:&src->_bo flags:NNV_SYNC_FLAG_FOR_GPU];
         }
         if (dst->_bo.handle != 0) {
-            if (_cmdBuf) [_cmdBuf recordImportedBo:dst->_bo];
+            [_cmdBuf recordImportedBo:dst->_bo];
             [_state syncBo:&dst->_bo flags:NNV_SYNC_FLAG_FOR_GPU];
         }
         uint32_t clsCe = _state->_caps.class_copy ? _state->_caps.class_copy : kNnvClassCopy;
@@ -8444,19 +9098,13 @@ static inline void nnv_write_cb0_uav_slot(uint32_t *cb0, uint32_t slot, NNVTextu
         for (NSUInteger z = 0; z < depth; ++z) {
             uint64_t sOff = (sourceOrigin.z + z) * static_cast<uint64_t>(srcPitch) * srcRows +
                             static_cast<uint64_t>(srcOY) * srcPitch + srcOX;
-            os_unfair_lock_lock(&_state->_lock);
-            uint64_t semVal = 0, semVa = 0;
-            [_state allocFenceForGrLocked:false outVal:&semVal outVa:&semVa];
-            os_unfair_lock_unlock(&_state->_lock);
-            uint32_t words[96];
-            uint32_t wordCount = 0;
-            if (nnv_ffi_encode_ce_copy_2d_and_sem64(
-                    words, 96, clsCe,
-                    srcVaBase + sOff, srcPitch,
-                    dst->_bo.gpuVa + dst->_boOffset + destinationOffset + z * dstImgStride, dstPitch,
-                    rowBytes, rows, semVa, semVal, &wordCount) == 0 && _cmdBuf) {
-                [_cmdBuf submitWords:words count:wordCount useGr:false semVal:semVal];
-            } else {
+            uint64_t srcVa = srcVaBase + sOff;
+            uint64_t dstVa = dst->_bo.gpuVa + dst->_boOffset + destinationOffset + z * dstImgStride;
+            if (![_cmdBuf submitCeWithEncoder:^bool(uint64_t semVa, uint64_t semVal, uint32_t *words, uint32_t *outCount) {
+                return nnv_ffi_encode_ce_copy_2d_and_sem64(
+                    words, 96, clsCe, srcVa, srcPitch, dstVa, dstPitch,
+                    rowBytes, rows, semVa, semVal, outCount) == 0;
+            }]) {
                 allOk = false;
                 break;
             }
@@ -8465,6 +9113,7 @@ static inline void nnv_write_cb0_uav_slot(uint32_t *cb0, uint32_t slot, NNVTextu
     }
     uint8_t *dcpu = static_cast<uint8_t *>([dst contents]);
     if (src->_cpuBase && dcpu) {
+        if (_cmdBuf) [_cmdBuf flushGrBatch];
         if (_state) [_state waitAllPendingTimeoutMs:500U];
         if (_state && src->_bo.handle != 0) [_state syncBo:&src->_bo flags:NNV_SYNC_FLAG_FOR_CPU];
         const uint8_t *sp = static_cast<const uint8_t *>(src->_cpuBase) + [src byteOffsetForLevel:sourceLevel slice:sourceSlice];
@@ -8531,6 +9180,7 @@ static inline void nnv_write_cb0_uav_slot(uint32_t *cb0, uint32_t slot, NNVTextu
     if (![texture isKindOfClass:[NNVTexture class]]) return;
     NNVTexture *tex = (NNVTexture *)texture;
     if (!tex->_cpuBase || tex->_mipmapLevelCount <= 1U) return;
+    if (_cmdBuf) [_cmdBuf flushGrBatch];
     if (_state) [_state waitAllPendingTimeoutMs:500U];
     if (_state && tex->_bo.handle != 0) {
         [_state syncBo:&tex->_bo flags:NNV_SYNC_FLAG_FOR_CPU];
@@ -8661,7 +9311,10 @@ static inline void nnv_write_cb0_uav_slot(uint32_t *cb0, uint32_t slot, NNVTextu
         _completedHandlers = [[NSMutableArray alloc] init];
         _drawables = [[NSMutableArray alloc] init];
         _retainedObjects = [[NSMutableArray alloc] init];
+        _importedResources = [[NSMutableArray alloc] init];
         _pendingSignals = [[NSMutableArray alloc] init];
+        _grBatchUploadBytes = 0ULL;
+        _grBatchUploadHalfMask = 0U;
         pthread_mutex_init(&_waitMutex, nullptr);
         pthread_cond_init(&_waitCond, nullptr);
         _committed.store(false, std::memory_order_relaxed);
@@ -8672,6 +9325,7 @@ static inline void nnv_write_cb0_uav_slot(uint32_t *cb0, uint32_t slot, NNVTextu
     return self;
 }
 - (void)dealloc {
+    _grPendingWords.clear();
     if (_state && _anyGpuWork && !_committed.load(std::memory_order_acquire)) {
         (void)[_state waitForPendingGr:_pendingGrSem ce:_pendingCeSem timeoutMs:500U];
     }
@@ -8679,7 +9333,53 @@ static inline void nnv_write_cb0_uav_slot(uint32_t *cb0, uint32_t slot, NNVTextu
     pthread_mutex_destroy(&_waitMutex);
 }
 - (void)retainObj:(id)obj {
-    if (obj) [_retainedObjects addObject:obj];
+    if (!obj) return;
+    [_retainedObjects addObject:obj];
+    if ([obj isKindOfClass:[NNVBuffer class]]) {
+        NNVBuffer *b = (NNVBuffer *)obj;
+        if (b->_bo.imported && [_importedResources indexOfObjectIdenticalTo:b] == NSNotFound) {
+            [_importedResources addObject:b];
+        }
+        id<MTLHeap> h = b->_heap;
+        if ([h isKindOfClass:[NNVHeap class]] && ((NNVHeap *)h)->_bo.imported &&
+            [_importedResources indexOfObjectIdenticalTo:h] == NSNotFound) {
+            [_importedResources addObject:h];
+        }
+    } else if ([obj isKindOfClass:[NNVTexture class]]) {
+        NNVTexture *root = [(NNVTexture *)obj rootTexture];
+        if (root && root->_bo.imported && [_importedResources indexOfObjectIdenticalTo:root] == NSNotFound) {
+            [_importedResources addObject:root];
+        }
+        if (root && root->_parentBuffer && root->_parentBuffer->_bo.imported &&
+            [_importedResources indexOfObjectIdenticalTo:root->_parentBuffer] == NSNotFound) {
+            [_importedResources addObject:root->_parentBuffer];
+        }
+        id<MTLHeap> h = root ? root->_heap : nil;
+        if ([h isKindOfClass:[NNVHeap class]] && ((NNVHeap *)h)->_bo.imported &&
+            [_importedResources indexOfObjectIdenticalTo:h] == NSNotFound) {
+            [_importedResources addObject:h];
+        }
+    } else if ([obj isKindOfClass:[NNVHeap class]]) {
+        NNVHeap *h = (NNVHeap *)obj;
+        if (h->_bo.imported && [_importedResources indexOfObjectIdenticalTo:h] == NSNotFound) {
+            [_importedResources addObject:h];
+        }
+    }
+}
+- (void)stampImportedResourcesForGr:(bool)useGr fence:(uint64_t)semVal {
+    if (semVal == 0ULL || _importedResources.count == 0U) return;
+    for (id res in _importedResources) {
+        if ([res isKindOfClass:[NNVTexture class]]) {
+            NNVTexture *t = (NNVTexture *)res;
+            nnv_atomic_max_u64(useGr ? t->_lastGrFence : t->_lastCeFence, semVal);
+        } else if ([res isKindOfClass:[NNVBuffer class]]) {
+            NNVBuffer *b = (NNVBuffer *)res;
+            nnv_atomic_max_u64(useGr ? b->_lastGrFence : b->_lastCeFence, semVal);
+        } else if ([res isKindOfClass:[NNVHeap class]]) {
+            NNVHeap *h = (NNVHeap *)res;
+            nnv_atomic_max_u64(useGr ? h->_lastGrFence : h->_lastCeFence, semVal);
+        }
+    }
 }
 - (id<MTLDevice>)device { return _state ? _state->_device : nil; }
 - (id<MTLCommandQueue>)commandQueue { return _queue; }
@@ -8733,8 +9433,76 @@ static inline void nnv_write_cb0_uav_slot(uint32_t *cb0, uint32_t slot, NNVTextu
     }
     _touchedImports.push_back(bo);
 }
-- (void)submitWords:(const uint32_t *)words count:(uint32_t)count useGr:(bool)useGr semVal:(uint64_t)semVal {
-    if (!_state) return;
+- (void)appendGrWords:(const uint32_t *)words
+                count:(uint32_t)count
+          uploadBytes:(uint64_t)uploadBytes
+       uploadHalfMask:(uint32_t)halfMask {
+    if (!_state || !words || count == 0U) return;
+    const uint64_t pbLimit = (_state->_pbBo.bytes > kNnvRingGuardBytes)
+        ? (_state->_pbBo.bytes - kNnvRingGuardBytes)
+        : _state->_pbBo.bytes;
+    const uint32_t maxBatchWords = std::max<uint32_t>(
+        1024U,
+        static_cast<uint32_t>(std::min<uint64_t>(32768ULL, pbLimit / 16ULL)));
+    if (!_grPendingWords.empty() && (_grPendingWords.size() + count > maxBatchWords)) {
+        [self flushGrBatch];
+    }
+    _grPendingWords.insert(_grPendingWords.end(), words, words + count);
+    _grBatchUploadBytes += uploadBytes;
+    _grBatchUploadHalfMask |= halfMask;
+    const uint64_t upLimit = (_state->_uploadBo.bytes > 0ULL) ? (_state->_uploadBo.bytes / 4ULL) : 0ULL;
+    if (_grPendingWords.size() >= maxBatchWords || (upLimit > 0ULL && _grBatchUploadBytes >= upLimit)) {
+        [self flushGrBatch];
+    }
+}
+- (void)flushGrBatchIfUploadNear:(uint64_t)needBytes {
+    if (_grPendingWords.empty() || !_state) return;
+    if ([_state uploadHalfRemaining] < (needBytes + 65536ULL) ||
+        (_state->_uploadBo.bytes > 0ULL && _grBatchUploadBytes >= (_state->_uploadBo.bytes / 4ULL))) {
+        [self flushGrBatch];
+    }
+}
+- (void)addGrBatchUploadBytes:(uint64_t)bytes {
+    _grBatchUploadBytes += bytes;
+}
+- (void)flushGrBatch {
+    if (_grPendingWords.empty()) {
+        _grBatchUploadBytes = 0ULL;
+        _grBatchUploadHalfMask = 0U;
+        return;
+    }
+    if (!_state) {
+        _grPendingWords.clear();
+        _grBatchUploadBytes = 0ULL;
+        _grBatchUploadHalfMask = 0U;
+        return;
+    }
+    uint64_t semVal = 0ULL;
+    const bool ok = [_state submitGrBatchWords:_grPendingWords.data()
+                                         count:static_cast<uint32_t>(_grPendingWords.size())
+                                uploadHalfMask:_grBatchUploadHalfMask
+                                     outSemVal:&semVal];
+    _grPendingWords.clear();
+    _grBatchUploadBytes = 0ULL;
+    _grBatchUploadHalfMask = 0U;
+    if (ok) {
+        _anyGpuWork = true;
+        _lastSemValue = semVal;
+        if (semVal > _pendingGrSem) _pendingGrSem = semVal;
+        [self stampImportedResourcesForGr:true fence:semVal];
+    } else {
+        _lastWaitOk = false;
+    }
+}
+- (bool)submitWords:(const uint32_t *)words count:(uint32_t)count useGr:(bool)useGr semVal:(uint64_t)semVal {
+    if (!_state) return false;
+    if (!useGr && !_grPendingWords.empty()) {
+        [self flushGrBatch];
+    }
+    if (![_state submitPushbufWords:words count:count useGr:useGr waitSem:semVal waitNow:false timeoutMs:500U]) {
+        _lastWaitOk = false;
+        return false;
+    }
     _anyGpuWork = true;
     _lastSemValue = semVal;
     if (useGr) {
@@ -8742,9 +9510,29 @@ static inline void nnv_write_cb0_uav_slot(uint32_t *cb0, uint32_t slot, NNVTextu
     } else {
         if (semVal > _pendingCeSem) _pendingCeSem = semVal;
     }
-    if (![_state submitPushbufWords:words count:count useGr:useGr waitSem:semVal waitNow:false timeoutMs:500U]) {
-        _lastWaitOk = false;
+    [self stampImportedResourcesForGr:useGr fence:semVal];
+    return true;
+}
+- (bool)submitCeWithEncoder:(bool (^)(uint64_t semVa, uint64_t semVal, uint32_t *words, uint32_t *outCount))encoderBlock {
+    if (!_state || !_state->_hasCeCh || !encoderBlock) return false;
+    [self flushGrBatch];
+    pthread_mutex_lock(&_state->_ceSubmitLock);
+    os_unfair_lock_lock(&_state->_lock);
+    uint64_t semVal = 0ULL, semVa = 0ULL;
+    [_state allocFenceForGrLocked:false outVal:&semVal outVa:&semVa];
+    os_unfair_lock_unlock(&_state->_lock);
+    uint32_t words[96];
+    uint32_t wordCount = 0U;
+    bool ok = false;
+    if (encoderBlock(semVa, semVal, words, &wordCount) && wordCount > 0U) {
+        ok = [self submitWords:words count:wordCount useGr:false semVal:semVal];
+    } else {
+        os_unfair_lock_lock(&_state->_lock);
+        if (_state->_nextCeFence == semVal + 1ULL) _state->_nextCeFence = semVal;
+        os_unfair_lock_unlock(&_state->_lock);
     }
+    pthread_mutex_unlock(&_state->_ceSubmitLock);
+    return ok;
 }
 - (void)_finishBody {
     if (_state && _anyGpuWork) {
@@ -8755,6 +9543,7 @@ static inline void nnv_write_cb0_uav_slot(uint32_t *cb0, uint32_t slot, NNVTextu
             [_state syncBo:&bo flags:NNV_SYNC_FLAG_FOR_CPU];
         }
     }
+    [_importedResources removeAllObjects];
     [_retainedObjects removeAllObjects];
     for (NSDictionary *sig in _pendingSignals) {
         NNVSharedEvent *ev = sig[@"event"];
@@ -8808,6 +9597,7 @@ static inline void nnv_write_cb0_uav_slot(uint32_t *cb0, uint32_t slot, NNVTextu
     if (_committed.exchange(true, std::memory_order_acq_rel)) {
         return;
     }
+    [self flushGrBatch];
     static std::atomic<uint32_t> sCommits{0};
     uint32_t cidx = sCommits.fetch_add(1, std::memory_order_relaxed);
     if (cidx < 8U) {
@@ -8916,6 +9706,7 @@ static inline void nnv_write_cb0_uav_slot(uint32_t *cb0, uint32_t slot, NNVTextu
     for (id alloc in allocs) {
         if ([alloc isKindOfClass:[NNVTexture class]]) {
             NNVTexture *t = (NNVTexture *)alloc;
+            [self retainObj:t];
             if (t->_bo.handle != 0) {
                 [self recordImportedBo:t->_bo];
                 [_state syncBo:&t->_bo flags:NNV_SYNC_FLAG_FOR_GPU];
@@ -8923,6 +9714,7 @@ static inline void nnv_write_cb0_uav_slot(uint32_t *cb0, uint32_t slot, NNVTextu
             (void)[t ensureHardwareTicSlot];
         } else if ([alloc isKindOfClass:[NNVBuffer class]]) {
             NNVBuffer *b = (NNVBuffer *)alloc;
+            [self retainObj:b];
             if (b->_bo.handle != 0) {
                 [self recordImportedBo:b->_bo];
                 [_state syncBo:&b->_bo flags:NNV_SYNC_FLAG_FOR_GPU];
@@ -11095,6 +11887,7 @@ static_assert(sizeof(NnvImageFilterArgumentSPI) == 24 && sizeof(NnvImageFilterFu
     if (h->_state && h->_state->_hw) {
         bool ok = false;
         os_unfair_lock_lock(&h->_state->_lock);
+        [h->_state reapRetiredLocked];
         if (h->_size > kNnvLargeBoThreshold) {
             ok = [h->_state allocAndMapLargeBo:h->_size flags:kNnvMemCoherent out:&h->_bo outMmapPtr:&h->_mmapPtr outMmapLen:&h->_mmapLen];
         } else {

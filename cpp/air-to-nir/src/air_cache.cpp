@@ -284,10 +284,17 @@ bool write_all(int fd, const uint8_t *buf, size_t len) {
 }
 
 bool fsync_fd(int fd) {
+#ifdef __APPLE__
+    // Cache entries are regenerable and verified by magic + SHA-256 + atomic rename().
+    // WebKit.GPU sandbox denies fsync/F_FULLFSYNC (EPERM).
+    (void)fd;
+    return true;
+#else
 #ifdef F_FULLFSYNC
     if (::fcntl(fd, F_FULLFSYNC) == 0) return true;
 #endif
     return ::fsync(fd) == 0;
+#endif
 }
 
 bool is_metal_sandbox_cache_dir(const char *cache_dir) {
@@ -977,12 +984,14 @@ NmAirCacheStatus nm_air_cache_store(const char *cache_dir,
         return NM_AIR_CACHE_ERR_IO;
     }
 
+#ifndef __APPLE__
     // Best-effort parent directory fsync for crash durability
     const int dfd = ::open(sub.c_str(), O_RDONLY);
     if (dfd >= 0) {
         (void)::fsync(dfd);
         (void)::close(dfd);
     }
+#endif
     return NM_AIR_CACHE_STORED;
 }
 

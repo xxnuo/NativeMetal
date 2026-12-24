@@ -3496,7 +3496,13 @@ NmAirCacheStatus nm_nak_cache_store(const char *cache_dir,
 
     const int fd = ::open(tmp_path.c_str(), O_WRONLY | O_CREAT | O_EXCL, 0644);
     if (fd < 0) return NM_AIR_CACHE_ERR_IO;
+#ifdef __APPLE__
+    // Cache entries are regenerable and verified by magic + SHA-256 + atomic rename().
+    // WebKit.GPU sandbox denies fsync (syscall-unix 95 -> EPERM), which would unlink new cache files.
+    const bool ok = write_all(fd, file_buf.data(), file_buf.size());
+#else
     const bool ok = write_all(fd, file_buf.data(), file_buf.size()) && (::fsync(fd) == 0);
+#endif
     const bool closed = (::close(fd) == 0);
     if (!ok || !closed) {
         (void)::unlink(tmp_path.c_str());
@@ -3506,11 +3512,13 @@ NmAirCacheStatus nm_nak_cache_store(const char *cache_dir,
         (void)::unlink(tmp_path.c_str());
         return NM_AIR_CACHE_ERR_IO;
     }
+#ifndef __APPLE__
     const int dfd = ::open(sub.c_str(), O_RDONLY);
     if (dfd >= 0) {
         (void)::fsync(dfd);
         (void)::close(dfd);
     }
+#endif
     return NM_AIR_CACHE_STORED;
 }
 

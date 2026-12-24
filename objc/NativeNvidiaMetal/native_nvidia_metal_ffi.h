@@ -374,6 +374,19 @@ int32_t nnv_ffi_encode_3d_draw_ex_and_sem64(
     size_t max_words,
     const NnvDraw3dParams *params,
     uint32_t *out_word_count);
+int32_t nnv_ffi_encode_gr_sem64_notify(
+    uint32_t class_3d,
+    uint64_t sem_va,
+    uint64_t sem_value,
+    uint32_t *out_words,
+    uint32_t cap,
+    uint32_t *out_count);
+int32_t nnv_ffi_encode_gpfifo_sem_acq_geq_64(
+    uint64_t sem_va,
+    uint64_t sem_value,
+    uint32_t *out_words,
+    uint32_t cap,
+    uint32_t *out_count);
 int32_t nnv_ffi_encode_ce_fill_2d_and_sem64(
     uint32_t *out_words,
     size_t max_words,

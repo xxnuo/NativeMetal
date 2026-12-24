@@ -299,7 +299,9 @@ impl<T: NvidiaXnuTransport> NvidiaXnuDevice<T> {
             ),
             user_addr: 0,
             size_bytes,
-            mem_flags: NNV_MEM_FLAG_COHERENT | NNV_MEM_FLAG_VOLATILE | NNV_MEM_FLAG_GOP_SCANOUT,
+            // Map GOP scanout as SYSMEM_NCOH + VOLATILE (no COHERENT) so GA10B CE writes
+            // bypass Tegra234 SCF straight to DRAM where non-coherent NVDisplay ISO scans out.
+            mem_flags: NNV_MEM_FLAG_VOLATILE | NNV_MEM_FLAG_GOP_SCANOUT,
             page_size_bytes: NNV_PAGE_SIZE_4K,
         };
         let mut resp = NativeNvidiaImportUserRangeResp::default();
@@ -998,11 +1000,9 @@ impl<T: NvidiaXnuTransport> NvidiaXnuDevice<T> {
                 return Err(XnuNvidiaError::Timeout);
             }
             let t_ce = Instant::now();
-            // When inband_l2 is active, scanout_bo is PTE.VOL=1 (bypasses L2) and CE copy + sem64
-            // already ran FLUSH_ENABLE + SET_REFERENCE(0) (SYS_MEMBAR), so no kernel L2 flush is needed.
-            if !inband_l2 {
-                let _ = self.sync_bo(session.scanout_bo.handle, NNV_SYNC_FLAG_FOR_CPU, 0, 0);
-            }
+            // Tegra234 NVDisplay ISO is non-coherent and reads DRAM directly, so always flush
+            // GA10B L2 dirty lines + FB flush (~10 us) after CE write regardless of inband_l2.
+            let _ = self.sync_bo(session.scanout_bo.handle, NNV_SYNC_FLAG_FOR_CPU, 0, 0);
             let t_l2 = Instant::now();
             if fv == 1 || (fv % 120) == 0 {
                 let msg = format!(
@@ -1413,6 +1413,7 @@ mod tests {
         fence_box: Box<NativeNvidiaFencePage>,
         pb_mem: Box<[u8; 16384]>,
         scanout_mem: Box<[u8]>,
+        io_coherent: u32,
         next_handle: u32,
         next_va: u64,
         swaps: std::collections::VecDeque<NgpSwap>,
@@ -1420,12 +1421,17 @@ mod tests {
         submitted_dwords: Vec<Vec<u32>>,
         imports: u32,
         direct_gop_imports: u32,
+        scanout_mem_flags: Option<u32>,
         syncs: u32,
         sync_for_cpu: u32,
     }
 
     impl CeHandoffMock {
         fn new() -> Self {
+            Self::with_io_coherent(1)
+        }
+
+        fn with_io_coherent(io_coherent: u32) -> Self {
             let mut fence_box: Box<NativeNvidiaFencePage> = Box::new(unsafe { core::mem::zeroed() });
             fence_box.magic = NATIVE_NV_FENCE_MAGIC;
             fence_box.abi_version = NATIVE_NV_ABI_VERSION;
@@ -1433,6 +1439,7 @@ mod tests {
                 fence_box,
                 pb_mem: Box::new([0u8; 16384]),
                 scanout_mem: vec![0u8; 0x870000].into_boxed_slice(),
+                io_coherent,
                 next_handle: 1,
                 next_va: 0x1_0000_0000,
                 swaps: std::collections::VecDeque::new(),
@@ -1440,6 +1447,7 @@ mod tests {
                 submitted_dwords: Vec::new(),
                 imports: 0,
                 direct_gop_imports: 0,
+                scanout_mem_flags: None,
                 syncs: 0,
                 sync_for_cpu: 0,
             }
@@ -1459,7 +1467,7 @@ mod tests {
                         abi_version: NATIVE_NV_ABI_VERSION,
                         chip_id: NATIVE_NV_CHIP_GA10B,
                         sm_version: 87,
-                        io_coherent: 1,
+                        io_coherent: self.io_coherent,
                         class_gpfifo: 0xC76F,
                         class_3d: 0xC797,
                         class_compute: 0xC7C0,
@@ -1508,6 +1516,7 @@ mod tests {
                     let req = unsafe { core::ptr::read_unaligned(input.as_ptr().cast::<NativeNvidiaImportUserRangeReq>()) };
                     if (req.mem_flags & NNV_MEM_FLAG_GOP_SCANOUT) != 0 && req.user_addr == 0 {
                         self.direct_gop_imports += 1;
+                        self.scanout_mem_flags = Some(req.mem_flags);
                     }
                     let h = self.next_handle;
                     self.next_handle += 1;
@@ -1693,6 +1702,36 @@ mod tests {
             .unwrap());
         assert_eq!(idle_stats.timeouts, 1);
 
+        dev.end_gop_ce_session(session);
+    }
+
+    #[test]
+    fn gop_ce_swap_flushes_l2_and_uses_ncoh_with_no_cpu_cmo() {
+        let mut dev = NvidiaXnuDevice::open(CeHandoffMock::with_io_coherent(
+            1 | NNV_CAPS_IOCOH_NO_CPU_CMO,
+        ))
+        .unwrap();
+        let mut session = dev.begin_gop_ce_session(59).unwrap();
+        assert_eq!(
+            dev.transport.scanout_mem_flags,
+            Some(NNV_MEM_FLAG_VOLATILE | NNV_MEM_FLAG_GOP_SCANOUT)
+        );
+        dev.transport.swaps.push_back(NgpSwap {
+            sequence: 1,
+            address: 0x5_0000_0000,
+            bytes: 0x7EC000,
+            stride: 7680,
+            width: 1920,
+            height: 1080,
+            format: NGP_BGRX8888,
+            reserved: 7,
+        });
+        let mut stats = GopCePresentStats::default();
+        assert!(dev
+            .gop_ce_present_once(&mut session, 16, Duration::from_millis(50), &mut stats)
+            .unwrap());
+        assert_eq!(stats.presented, 1);
+        assert_eq!(dev.transport.sync_for_cpu, 1);
         dev.end_gop_ce_session(session);
     }
 
