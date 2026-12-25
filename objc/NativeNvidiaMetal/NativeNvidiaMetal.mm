@@ -1505,6 +1505,8 @@ struct NnvRetiredTic {
     uint64_t flushEpoch;
 };
 
+struct NnvCachedStageEntry;
+
 @interface NNVDeviceState : NSObject {
 @public
     os_unfair_lock _lock;
@@ -1547,6 +1549,9 @@ struct NnvRetiredTic {
     uint32_t _tscNextSlot;
     bool _ticPoolDirty;
     bool _tscPoolDirty;
+    std::atomic<uint64_t> _ticWriteGen;
+    std::atomic<uint64_t> _tscWriteGen;
+    uint32_t _gpuPriority;
     uint32_t _slmBytesPerWarp;
     uint32_t _slmBytesPerTpc;
     uint64_t _pbCursor;
@@ -1611,7 +1616,12 @@ struct NnvRetiredTic {
     std::atomic<uint64_t> _commitSeq;
     std::atomic<uint64_t> _completedCommitSeq;
     std::atomic<uint64_t> _allocatedBytes;
-    NSMutableDictionary<NSString *, NSData *> *_compiledCache;
+    uint64_t _retiredBoByteLimit;
+    uint32_t _retiredBoCountLimit;
+    std::mutex _compiledCacheMu;
+    std::unordered_map<std::array<uint8_t, 32>, std::shared_ptr<NnvCachedStageEntry>,
+                       NnvNakCacheKeyHash> _compiledStageCache;
+    uint64_t _compiledCacheBytes;
     NSMutableDictionary<NSString *, id> *_stitchedLibCache;
     dispatch_source_t _memPressureSource;
 }
@@ -1674,6 +1684,46 @@ static bool nnv_is_small_helper_proc(void) {
            strcmp(pn, "QuickLookSatellite") == 0;
 }
 
+static inline uint64_t nnv_physical_memory_bytes(void) {
+    static uint64_t sPhys = 0ULL;
+    static dispatch_once_t sOnce;
+    dispatch_once(&sOnce, ^{
+        sPhys = NSProcessInfo.processInfo.physicalMemory;
+    });
+    return sPhys;
+}
+
+static std::atomic<bool> gNnvWsInExternalUpdate{false};
+static std::atomic<bool> gNnvWsFinishHooked{false};
+static std::atomic<bool> gNnvWsAsyncEnabled{true};
+static os_unfair_lock gNnvWsStatesLock = OS_UNFAIR_LOCK_INIT;
+static NSHashTable<NNVDeviceState *> *gNnvWsStates = nil;
+
+static void nnv_ws_register_state(NNVDeviceState *state) {
+    if (!state) return;
+    os_unfair_lock_lock(&gNnvWsStatesLock);
+    if (!gNnvWsStates) {
+        gNnvWsStates = [NSHashTable weakObjectsHashTable];
+    }
+    [gNnvWsStates addObject:state];
+    os_unfair_lock_unlock(&gNnvWsStatesLock);
+}
+
+static void nnv_ws_drain_pending_submits(void) {
+    NSArray<NNVDeviceState *> *states = nil;
+    os_unfair_lock_lock(&gNnvWsStatesLock);
+    if (gNnvWsStates && gNnvWsStates.count > 0U) {
+        states = [gNnvWsStates allObjects];
+    }
+    os_unfair_lock_unlock(&gNnvWsStatesLock);
+    for (NNVDeviceState *st in states) {
+        if (st && st->_completionQueue &&
+            dispatch_get_specific(&kNnvCompletionQueueKey) != (__bridge void *)st) {
+            dispatch_sync(st->_completionQueue, ^{});
+        }
+    }
+}
+
 @implementation NNVDeviceState
 
 - (instancetype)initWithAcceleratorPort:(unsigned)port {
@@ -1728,8 +1778,9 @@ static bool nnv_is_small_helper_proc(void) {
     const char *clr3dEnv = getenv("NNV_3D_CLEAR");
     _use3dClear = !(clr3dEnv && clr3dEnv[0] == '0');
     const char *gpuSyncEnv = getenv("NNV_GPU_SYNC");
-    // Opt-in only until ACQUIRE_SWITCH_TSG_EN is silicon-verified across multi-client GR/CE load.
-    _gpuSync = (gpuSyncEnv && gpuSyncEnv[0] == '1');
+    // Default on (GR<->CE NVC76F acquire/release ordering audited lock-safe & acyclic);
+    // override with NNV_GPU_SYNC=0 to fall back to CPU fence waits.
+    _gpuSync = !(gpuSyncEnv && gpuSyncEnv[0] == '0');
     const char *cbEnv = getenv("NNV_BLIT_COMPUTE");
     _disableComputeBlit = (cbEnv && cbEnv[0] == '0');
     const char *spinEnv = getenv("NNV_SPIN_US");
@@ -1756,12 +1807,18 @@ static bool nnv_is_small_helper_proc(void) {
     _commitSeq.store(0ULL, std::memory_order_relaxed);
     _completedCommitSeq.store(0ULL, std::memory_order_relaxed);
     _allocatedBytes.store(0ULL, std::memory_order_relaxed);
-    _compiledCache = [[NSMutableDictionary alloc] init];
+    _ticWriteGen.store(1ULL, std::memory_order_relaxed);
+    _tscWriteGen.store(1ULL, std::memory_order_relaxed);
+    _compiledCacheBytes = 0ULL;
     _stitchedLibCache = [[NSMutableDictionary alloc] init];
     nnv_resolve_cache_dir(_cacheDir, sizeof(_cacheDir));
 
     const bool isWs = (getprogname() && strcmp(getprogname(), "WindowServer") == 0);
     const bool isSmallHelper = !isWs && nnv_is_small_helper_proc();
+    const bool isXLargeMem = nnv_physical_memory_bytes() >= (32ULL * 1024ULL * 1024ULL * 1024ULL);
+    _gpuPriority = isWs ? NNV_PRIO_HIGH : NNV_PRIO_MEDIUM;
+    _retiredBoByteLimit = (isWs && isXLargeMem) ? (512ULL << 20U) : (256ULL << 20U);
+    _retiredBoCountLimit = (isWs && isXLargeMem) ? 1024U : 512U;
     _ticPoolEntries  = isWs ? 65536U : (isSmallHelper ? 512U : 2048U);
     _ticPrimaryLimit = isWs ? 32768U : (isSmallHelper ? 256U : 1024U);
     _tscPoolEntries  = isWs ? 4096U  : (isSmallHelper ? 128U : 512U);
@@ -1794,6 +1851,10 @@ static bool nnv_is_small_helper_proc(void) {
     if (_hw) {
         gActiveKlogHw.store(_hw, std::memory_order_release);
         nnv_install_crash_loggers();
+        if (isWs) {
+            nnv_ws_register_state(self);
+            (void)nnv_ffi_set_priority(_hw, NNV_PRIO_ALL_CHANNELS, NNV_PRIO_HIGH, 0U, nullptr, nullptr);
+        }
         if (isWs && port != IO_OBJECT_NULL) {
             io_connect_t presentConn = IO_OBJECT_NULL;
             if (IOServiceOpen(port, mach_task_self(), kNnvOpenTypeMetal, &presentConn) == KERN_SUCCESS &&
@@ -1828,19 +1889,23 @@ static bool nnv_is_small_helper_proc(void) {
             NNVDeviceState *strongSelf = weakSelf;
             if (!strongSelf) return;
             __attribute__((objc_precise_lifetime)) NSMutableDictionary *dropStitched = nil;
-            __attribute__((objc_precise_lifetime)) NSMutableDictionary *dropCompiled = nil;
+            std::unordered_map<std::array<uint8_t, 32>, std::shared_ptr<NnvCachedStageEntry>,
+                               NnvNakCacheKeyHash> dropCompiled;
             os_unfair_lock_lock(&strongSelf->_lock);
             if (strongSelf->_stitchedLibCache.count > 0u) {
                 dropStitched = strongSelf->_stitchedLibCache;
                 strongSelf->_stitchedLibCache = [[NSMutableDictionary alloc] init];
             }
-            if (strongSelf->_compiledCache.count > 0u) {
-                dropCompiled = strongSelf->_compiledCache;
-                strongSelf->_compiledCache = [[NSMutableDictionary alloc] init];
-            }
             os_unfair_lock_unlock(&strongSelf->_lock);
+            {
+                std::lock_guard<std::mutex> ck(strongSelf->_compiledCacheMu);
+                if (!strongSelf->_compiledStageCache.empty()) {
+                    dropCompiled.swap(strongSelf->_compiledStageCache);
+                    strongSelf->_compiledCacheBytes = 0ULL;
+                }
+            }
             dropStitched = nil;
-            dropCompiled = nil;
+            dropCompiled.clear();
             std::shared_ptr<NmNakCompiler> dropCompiler;
             os_unfair_lock_lock(&strongSelf->_compilerLock);
             if (strongSelf->_compiler && strongSelf->_compilerActiveCompiles == 0U) {
@@ -1873,8 +1938,11 @@ static bool nnv_is_small_helper_proc(void) {
         const bool hasGr = (nnv_ffi_create_channel(_hw, cls3d, 256U, 0U, &grCh) == 0);
         const bool hasCe = (nnv_ffi_create_channel(_hw, clsCe, 256U, 1U, &ceCh) == 0);
 
-        const uint64_t pbBytes = isWs ? (4ULL * 1024ULL * 1024ULL) : (isSmallHelper ? (512ULL * 1024ULL) : (1024ULL * 1024ULL));
-        const uint64_t upBytes = isWs ? (16ULL * 1024ULL * 1024ULL) : (isSmallHelper ? (2ULL * 1024ULL * 1024ULL) : (4ULL * 1024ULL * 1024ULL));
+        const bool isXLargeMem = nnv_physical_memory_bytes() >= (32ULL * 1024ULL * 1024ULL * 1024ULL);
+        const uint64_t pbBytes = isWs ? (isXLargeMem ? (8ULL * 1024ULL * 1024ULL) : (4ULL * 1024ULL * 1024ULL))
+                                      : (isSmallHelper ? (512ULL * 1024ULL) : (1024ULL * 1024ULL));
+        const uint64_t upBytes = isWs ? (isXLargeMem ? (32ULL * 1024ULL * 1024ULL) : (16ULL * 1024ULL * 1024ULL))
+                                      : (isSmallHelper ? (2ULL * 1024ULL * 1024ULL) : (4ULL * 1024ULL * 1024ULL));
         NnvBoAlloc semBo = {}, pbBo = {}, zeroBo = {}, upBo = {}, ticBo = {}, tscBo = {};
         (void)[self allocAndMapBo:4096U flags:kNnvMemVolatile needCpu:true out:&semBo];
         (void)[self allocAndMapBo:(pbBytes + kNnvRingGuardBytes) flags:kNnvMemVolatile needCpu:true out:&pbBo];
@@ -2021,6 +2089,14 @@ static bool nnv_is_small_helper_proc(void) {
     }
     _completionQueue = nil;
     if (_hw) {
+        std::unordered_map<std::array<uint8_t, 32>, std::shared_ptr<NnvCachedStageEntry>,
+                           NnvNakCacheKeyHash> dropCompiled;
+        {
+            std::lock_guard<std::mutex> ck(_compiledCacheMu);
+            dropCompiled.swap(_compiledStageCache);
+            _compiledCacheBytes = 0ULL;
+        }
+        dropCompiled.clear();
         [self waitAllPendingTimeoutMs:500U];
         NnvDeviceHandle *expected = _hw;
         gActiveKlogHw.compare_exchange_strong(expected, nullptr, std::memory_order_acq_rel);
@@ -2192,6 +2268,7 @@ static bool nnv_is_small_helper_proc(void) {
                 uint8_t *base = reinterpret_cast<uint8_t *>(_ticPoolBo.cpuAddr);
                 memcpy(base + static_cast<size_t>(slot) * 32U, base, 32U);
                 _ticPoolDirty = true;
+                _ticWriteGen.fetch_add(1ULL, std::memory_order_release);
             }
             _ticFreeList.push_back(slot);
         }
@@ -2217,7 +2294,7 @@ static bool nnv_is_small_helper_proc(void) {
         _retiredBoBytes += bo->bytes;
         _retiredBos.push_back(item);
         memset(bo, 0, sizeof(*bo));
-        while ((_retiredBoBytes > (256ULL << 20U) || _retiredBos.size() > 512U) && !_retiredBos.empty()) {
+        while ((_retiredBoBytes > _retiredBoByteLimit || _retiredBos.size() > _retiredBoCountLimit) && !_retiredBos.empty()) {
             const NnvRetiredBo &front = _retiredBos.front();
             if (front.flushEpoch > 0ULL && _flushEpoch < front.flushEpoch) break;
             const uint64_t wGr = std::max(front.grFence, front.flushEpoch > 0ULL ? _lastDrainGrFence : 0ULL);
@@ -2264,8 +2341,13 @@ static bool nnv_is_small_helper_proc(void) {
     if ((flags & NNV_SYNC_FLAG_FOR_GPU) != 0U) {
         // CPU writes are snooped by GPU SYS_MEM_COHERENT reads; only stale GA10B L2 lines need
         // dropping, done once in flushPendingL2InvalLocked right before the next GPFIFO submit.
-        __atomic_thread_fence(__ATOMIC_SEQ_CST);
-        _l2InvalPending.store(true, std::memory_order_release);
+        // Avoid redundant SEQ_CST + store bouncing when already pending in this batch.
+        if (!_l2InvalPending.load(std::memory_order_relaxed)) {
+            __atomic_thread_fence(__ATOMIC_SEQ_CST);
+            _l2InvalPending.store(true, std::memory_order_release);
+        } else {
+            __atomic_thread_fence(__ATOMIC_RELEASE);
+        }
     }
     if ((flags & NNV_SYNC_FLAG_FOR_CPU) != 0U) {
         // GA10B L2 is write-back and Tegra234 coherency is one-way (GPU snoops CPU via SCF,
@@ -3024,6 +3106,7 @@ static bool nnv_is_small_helper_proc(void) {
         uint8_t *base = reinterpret_cast<uint8_t *>(_ticPoolBo.cpuAddr);
         memcpy(base + static_cast<size_t>(slot) * 32U, base, 32U);
         _ticPoolDirty = true;
+        _ticWriteGen.fetch_add(1ULL, std::memory_order_release);
     }
     _ticFreeList.push_back(slot);
     os_unfair_lock_unlock(&_lock);
@@ -3039,6 +3122,7 @@ static bool nnv_is_small_helper_proc(void) {
             uint8_t *base = reinterpret_cast<uint8_t *>(_ticPoolBo.cpuAddr);
             memcpy(base + static_cast<size_t>(slot) * 32U, base, 32U);
             _ticPoolDirty = true;
+            _ticWriteGen.fetch_add(1ULL, std::memory_order_release);
         }
         _ticFreeList.push_back(slot);
     } else {
@@ -3082,6 +3166,7 @@ static bool nnv_is_small_helper_proc(void) {
     if (_ticPoolBo.cpuMapped && _ticPoolBo.cpuAddr) {
         memcpy(reinterpret_cast<uint8_t *>(_ticPoolBo.cpuAddr) + static_cast<size_t>(slot) * 32U, words8, 32U);
         _ticPoolDirty = true;
+        _ticWriteGen.fetch_add(1ULL, std::memory_order_release);
     }
     os_unfair_lock_unlock(&_lock);
 }
@@ -3099,6 +3184,7 @@ static bool nnv_is_small_helper_proc(void) {
     if (_tscPoolBo.cpuMapped && _tscPoolBo.cpuAddr) {
         memcpy(reinterpret_cast<uint8_t *>(_tscPoolBo.cpuAddr) + static_cast<size_t>(slot) * 32U, words, 32U);
         _tscPoolDirty = true;
+        _tscWriteGen.fetch_add(1ULL, std::memory_order_release);
     }
     return slot;
 }
@@ -5873,10 +5959,42 @@ static BOOL nnv_extract_fc_values(NNVFunction *fn, std::vector<NmAirFuncConstVal
 // ============================================================================
 // Compiled Shader Artifact (SPH + SASS / QMD in GPU BO)
 // ============================================================================
+struct NnvCachedStageEntry {
+    __weak NNVDeviceState *state = nil;
+    NnvBoAlloc codeBo{};
+    uint32_t codeBytes = 0;
+    uint32_t numGprs = 16;
+    uint32_t inputCount = 0;
+    uint32_t qmdWords[96]{};
+    uint32_t qmdSizeB = 0;
+    uint32_t smemSizeB = 0;
+    uint32_t slmSize = 0;
+    uint32_t crsSize = 0;
+    uint32_t maxWarpsPerSm = 0;
+    uint32_t imageblockSampleBytes = 0;
+    uint32_t localSize[3]{1, 1, 1};
+    NmNakVaryingLink outVaryings[NM_NAK_MAX_VARYING_LINKS]{};
+    uint32_t outVaryingCount = 0;
+    uint32_t inlineTscShifted[NM_NAK_CB0_MAX_INLINE_SAMPLER_SLOTS]{};
+    uint32_t inlineSamplerCount = 0;
+    uint32_t fbFetchMask = 0;
+    char fnName[96]{};
+
+    ~NnvCachedStageEntry() {
+        NNVDeviceState *st = state;
+        if (st && st->_hw && codeBo.handle != 0) {
+            os_unfair_lock_lock(&st->_lock);
+            [st releaseBo:&codeBo];
+            os_unfair_lock_unlock(&st->_lock);
+        }
+    }
+};
+
 struct NnvCompiledStage {
     bool valid = false;
     bool fallback = false;
-    NnvBoAlloc codeBo;
+    NnvBoAlloc codeBo{};
+    std::shared_ptr<NnvCachedStageEntry> cacheRef;
     uint32_t codeBytes = 0;
     uint32_t numGprs = 16;
     uint32_t inputCount = 0;
@@ -5895,6 +6013,34 @@ struct NnvCompiledStage {
     uint32_t fbFetchMask = 0;
     char fnName[96]{};
 };
+
+static constexpr uint64_t kNnvCompiledCacheMaxBytes = 256ULL * 1024ULL * 1024ULL;
+static constexpr size_t kNnvCompiledCacheMaxEntries = 4096U;
+
+static inline void nnv_populate_stage_from_cache(const std::shared_ptr<NnvCachedStageEntry> &entry,
+                                                 NnvCompiledStage *out) {
+    out->valid = true;
+    out->fallback = false;
+    out->codeBo = entry->codeBo;
+    out->cacheRef = entry;
+    out->codeBytes = entry->codeBytes;
+    out->numGprs = entry->numGprs;
+    out->inputCount = entry->inputCount;
+    memcpy(out->qmdWords, entry->qmdWords, sizeof(out->qmdWords));
+    out->qmdSizeB = entry->qmdSizeB;
+    out->smemSizeB = entry->smemSizeB;
+    out->slmSize = entry->slmSize;
+    out->crsSize = entry->crsSize;
+    out->maxWarpsPerSm = entry->maxWarpsPerSm;
+    out->imageblockSampleBytes = entry->imageblockSampleBytes;
+    memcpy(out->localSize, entry->localSize, sizeof(out->localSize));
+    memcpy(out->outVaryings, entry->outVaryings, sizeof(out->outVaryings));
+    out->outVaryingCount = entry->outVaryingCount;
+    memcpy(out->inlineTscShifted, entry->inlineTscShifted, sizeof(out->inlineTscShifted));
+    out->inlineSamplerCount = entry->inlineSamplerCount;
+    out->fbFetchMask = entry->fbFetchMask;
+    memcpy(out->fnName, entry->fnName, sizeof(out->fnName));
+}
 
 // SM 8.7 (GA10B) CTA register-file budget helpers (matches Mesa nak/ir.rs:9820-9842):
 // 65,536 32-bit GPRs per SM across 4 subpartitions; warps allocate in multiples of 4 (128 threads),
@@ -6103,7 +6249,7 @@ static bool nnv_compile_function_stage(NNVDeviceState *state,
                                        MTLLinkedFunctions *linkedFns,
                                        NnvCompiledStage *out,
                                        const uint32_t localSizeOverride[3] = nullptr) {
-    memset(out, 0, sizeof(*out));
+    *out = NnvCompiledStage{};
     const BOOL hasBitcode = (fn && fn->_metallibData && fn->_metallibData.length > 0);
     const BOOL hasStitch = (fn && fn->_isStitched && fn->_stitchData != nil &&
                             !fn->_stitchData->_nodes.empty());
@@ -6186,6 +6332,19 @@ static bool nnv_compile_function_stage(NNVDeviceState *state,
     std::array<uint8_t, 32> keyArr{};
     if (haveKey) {
         std::memcpy(keyArr.data(), cacheKey.bytes, 32U);
+        // Fast in-process memory cache hit: retain shared uploaded codeBo without disk I/O or SHA-256.
+        std::shared_ptr<NnvCachedStageEntry> cachedEntry;
+        {
+            std::lock_guard<std::mutex> ck(state->_compiledCacheMu);
+            auto cit = state->_compiledStageCache.find(keyArr);
+            if (cit != state->_compiledStageCache.end()) {
+                cachedEntry = cit->second;
+            }
+        }
+        if (cachedEntry && cachedEntry->codeBo.handle != 0 && cachedEntry->codeBo.gpuVa != 0) {
+            nnv_populate_stage_from_cache(cachedEntry, out);
+            return true;
+        }
     }
 
     std::shared_ptr<NnvNakInFlightCompile> flight;
@@ -6225,8 +6384,9 @@ static bool nnv_compile_function_stage(NNVDeviceState *state,
         std::shared_ptr<NmNakCompiler> comp = [state acquireCompiler];
         if (comp) {
             gTlsCompilingFn = req.function_name;
-            st = nm_nak_compile_cached_linked(
-                comp.get(), state->_cacheDir, &req, vsVaryings, vsVaryingCount, &compiled, &cacheHit);
+            st = nm_nak_compile_cached_linked_with_key(
+                comp.get(), state->_cacheDir, &req, vsVaryings, vsVaryingCount,
+                haveKey ? &cacheKey : nullptr, &compiled, &cacheHit);
             gTlsCompilingFn = nullptr;
             [state releaseCompiler:std::move(comp) dropOnIdle:releaseCompilerAfter];
         }
@@ -6349,6 +6509,48 @@ static bool nnv_compile_function_stage(NNVDeviceState *state,
         out->fallback = true;
     }
     os_unfair_lock_unlock(&state->_lock);
+    if (out->valid && haveKey && out->codeBo.handle != 0 && out->codeBo.gpuVa != 0) {
+        auto entry = std::make_shared<NnvCachedStageEntry>();
+        entry->state = state;
+        entry->codeBo = out->codeBo;
+        entry->codeBytes = out->codeBytes;
+        entry->numGprs = out->numGprs;
+        entry->inputCount = out->inputCount;
+        memcpy(entry->qmdWords, out->qmdWords, sizeof(entry->qmdWords));
+        entry->qmdSizeB = out->qmdSizeB;
+        entry->smemSizeB = out->smemSizeB;
+        entry->slmSize = out->slmSize;
+        entry->crsSize = out->crsSize;
+        entry->maxWarpsPerSm = out->maxWarpsPerSm;
+        entry->imageblockSampleBytes = out->imageblockSampleBytes;
+        memcpy(entry->localSize, out->localSize, sizeof(entry->localSize));
+        memcpy(entry->outVaryings, out->outVaryings, sizeof(entry->outVaryings));
+        entry->outVaryingCount = out->outVaryingCount;
+        memcpy(entry->inlineTscShifted, out->inlineTscShifted, sizeof(entry->inlineTscShifted));
+        entry->inlineSamplerCount = out->inlineSamplerCount;
+        entry->fbFetchMask = out->fbFetchMask;
+        memcpy(entry->fnName, out->fnName, sizeof(entry->fnName));
+        std::unordered_map<std::array<uint8_t, 32>, std::shared_ptr<NnvCachedStageEntry>,
+                           NnvNakCacheKeyHash> evicted;
+        {
+            std::lock_guard<std::mutex> ck(state->_compiledCacheMu);
+            if (state->_compiledStageCache.size() >= kNnvCompiledCacheMaxEntries ||
+                state->_compiledCacheBytes + entry->codeBo.bytes > kNnvCompiledCacheMaxBytes) {
+                evicted.swap(state->_compiledStageCache);
+                state->_compiledCacheBytes = 0ULL;
+            }
+            auto [it, inserted] = state->_compiledStageCache.emplace(keyArr, entry);
+            if (inserted) {
+                state->_compiledCacheBytes += entry->codeBo.bytes;
+                out->cacheRef = entry;
+            } else {
+                // Another thread won the race to populate this key; share the winning entry
+                // and let our duplicate `entry` drop outside locks.
+                nnv_populate_stage_from_cache(it->second, out);
+            }
+        }
+        evicted.clear();
+    }
     if (compIdx <= 24U) {
         nnv_klog("compiled #%llu fn=%s fcs=%zu hit=%d sass=%zuB gprs=%u in=%u vout=%u va=0x%llx",
                  (unsigned long long)compIdx, req.function_name ?: "<null>", fcBuf.size(), cacheHit,
@@ -6465,12 +6667,18 @@ static bool nnv_compile_function_stage(NNVDeviceState *state,
     return self;
 }
 - (void)dealloc {
-    if (_state) {
+    std::shared_ptr<NnvCachedStageEntry> dropVs = std::move(_vs.cacheRef);
+    std::shared_ptr<NnvCachedStageEntry> dropFs = std::move(_fs.cacheRef);
+    if (dropVs) memset(&_vs.codeBo, 0, sizeof(_vs.codeBo));
+    if (dropFs) memset(&_fs.codeBo, 0, sizeof(_fs.codeBo));
+    if (_state && (_vs.codeBo.handle != 0 || _fs.codeBo.handle != 0)) {
         os_unfair_lock_lock(&_state->_lock);
-        [_state releaseBo:&_vs.codeBo];
-        [_state releaseBo:&_fs.codeBo];
+        if (_vs.codeBo.handle != 0) [_state releaseBo:&_vs.codeBo];
+        if (_fs.codeBo.handle != 0) [_state releaseBo:&_fs.codeBo];
         os_unfair_lock_unlock(&_state->_lock);
     }
+    dropVs.reset();
+    dropFs.reset();
 }
 - (id<MTLDevice>)device { return _device; }
 - (NSUInteger)maxTotalThreadsPerThreadgroup { return 1024U; }
@@ -6542,19 +6750,29 @@ static bool nnv_compile_function_stage(NNVDeviceState *state,
         nnv_klog("CS-RECOMPILE fn=%.48s tg=%ux%ux%u gprs=%u->%u ok=%d fits=%d",
                  _cs.fnName, lx, ly, lz, _cs.numGprs, variant.numGprs, ok ? 1 : 0, fits ? 1 : 0);
     }
-    if (!fits && variant.codeBo.handle != 0) {
-        os_unfair_lock_lock(&_state->_lock);
-        [_state releaseBo:&variant.codeBo];
-        os_unfair_lock_unlock(&_state->_lock);
+    if (!fits && (variant.cacheRef || variant.codeBo.handle != 0)) {
+        std::shared_ptr<NnvCachedStageEntry> dropVar = std::move(variant.cacheRef);
+        if (dropVar) {
+            memset(&variant.codeBo, 0, sizeof(variant.codeBo));
+        } else {
+            os_unfair_lock_lock(&_state->_lock);
+            [_state releaseBo:&variant.codeBo];
+            os_unfair_lock_unlock(&_state->_lock);
+        }
+        dropVar.reset();
         variant.valid = false;
     }
     os_unfair_lock_lock(&_variantLock);
     auto [insIt, inserted] = _tgVariants.emplace(tgKey, variant);
     const NnvCompiledStage *res = nullptr;
+    std::shared_ptr<NnvCachedStageEntry> dropDup;
     if (inserted) {
         res = fits ? &insIt->second : nullptr;
     } else {
-        if (variant.codeBo.handle != 0) {
+        if (variant.cacheRef) {
+            dropDup = std::move(variant.cacheRef);
+            memset(&variant.codeBo, 0, sizeof(variant.codeBo));
+        } else if (variant.codeBo.handle != 0) {
             os_unfair_lock_lock(&_state->_lock);
             [_state releaseBo:&variant.codeBo];
             os_unfair_lock_unlock(&_state->_lock);
@@ -6562,20 +6780,33 @@ static bool nnv_compile_function_stage(NNVDeviceState *state,
         res = nnv_stage_fits_cta(insIt->second, threads) ? &insIt->second : nullptr;
     }
     os_unfair_lock_unlock(&_variantLock);
+    dropDup.reset();
     return res;
 }
 - (void)dealloc {
+    std::vector<std::shared_ptr<NnvCachedStageEntry>> dropRefs;
     if (_state) {
         os_unfair_lock_lock(&_variantLock);
-        os_unfair_lock_lock(&_state->_lock);
-        [_state releaseBo:&_cs.codeBo];
+        if (_cs.cacheRef) {
+            dropRefs.push_back(std::move(_cs.cacheRef));
+            memset(&_cs.codeBo, 0, sizeof(_cs.codeBo));
+        }
         for (auto &kv : _tgVariants) {
-            [_state releaseBo:&kv.second.codeBo];
+            if (kv.second.cacheRef) {
+                dropRefs.push_back(std::move(kv.second.cacheRef));
+                memset(&kv.second.codeBo, 0, sizeof(kv.second.codeBo));
+            }
+        }
+        os_unfair_lock_lock(&_state->_lock);
+        if (_cs.codeBo.handle != 0) [_state releaseBo:&_cs.codeBo];
+        for (auto &kv : _tgVariants) {
+            if (kv.second.codeBo.handle != 0) [_state releaseBo:&kv.second.codeBo];
         }
         _tgVariants.clear();
         os_unfair_lock_unlock(&_state->_lock);
         os_unfair_lock_unlock(&_variantLock);
     }
+    dropRefs.clear();
 }
 - (id<MTLDevice>)device { return _device; }
 - (NSUInteger)maxTotalThreadsPerThreadgroup { return nnv_max_threads_for_stage(_cs); }
@@ -7252,12 +7483,17 @@ static inline uint64_t nnv_compute_texture_heap_bytes(MTLTextureDescriptor *desc
     NSMutableArray *_importedResources;
     std::vector<NnvBoAlloc> _touchedImports;
     std::vector<uint32_t> _grPendingWords;
+    NnvGrStateCache _grState;
     uint64_t _grBatchUploadBytes;
     uint32_t _grBatchUploadHalfMask;
     NSMutableArray<NSDictionary *> *_pendingSignals;
     NSMutableDictionary *_userDict;
     pthread_mutex_t _waitMutex;
     pthread_cond_t _waitCond;
+    std::atomic<uint32_t> _activeEncoderTotalAtomic;
+    uint32_t _activeEncoderCount;
+    BOOL _activeEncoderOwnerValid;
+    pthread_t _activeEncoderOwnerThread;
     std::atomic<bool> _committed;
     std::atomic<uint8_t> _finishState; // 0=pending, 1=running, 2=done
     uint64_t _commitSeq;
@@ -7274,6 +7510,9 @@ static inline uint64_t nnv_compute_texture_heap_bytes(MTLTextureDescriptor *desc
 - (void)flushGrBatchIfUploadNear:(uint64_t)needBytes;
 - (void)addGrBatchUploadBytes:(uint64_t)bytes;
 - (void)flushGrBatch;
+- (void)_beginActiveEncoder;
+- (void)_endActiveEncoder;
+- (void)_waitForActiveEncodersBeforeCommit;
 - (bool)submitWords:(const uint32_t *)words count:(uint32_t)count useGr:(bool)useGr semVal:(uint64_t)semVal;
 - (bool)submitCeWithEncoder:(bool (^)(uint64_t semVa, uint64_t semVal, uint32_t *words, uint32_t *outCount))encoderBlock;
 @end
@@ -7305,6 +7544,7 @@ static inline void nnv_write_cb0_uav_slot(uint32_t *cb0, uint32_t slot, NNVTextu
     if (!self) return nil;
     _cmdBuf = cb;
     _state = cb ? cb->_state : nil;
+    if (_cmdBuf) [_cmdBuf _beginActiveEncoder];
     _frontFaceCcw = false; // Metal default frontFacingWinding is MTLWindingClockwise
     if (desc) {
         _passWidth = static_cast<uint32_t>(desc.renderTargetWidth);
@@ -7574,7 +7814,9 @@ static inline void nnv_write_cb0_uav_slot(uint32_t *cb0, uint32_t slot, NNVTextu
         } else if (bufs[i] && bufs[i]->_bo.gpuVa != 0 && (bufs[i]->_boOffset + offs[i]) < bufs[i]->_bo.bytes) {
             if (bufs[i]->_bo.handle != 0 && _state) {
                 if (_cmdBuf) [_cmdBuf recordImportedBo:bufs[i]->_bo];
-                [_state syncBo:&bufs[i]->_bo flags:NNV_SYNC_FLAG_FOR_GPU];
+                if ([bufs[i] storageMode] != MTLStorageModePrivate) {
+                    [_state syncBo:&bufs[i]->_bo flags:NNV_SYNC_FLAG_FOR_GPU];
+                }
             }
             va = bufs[i]->_bo.gpuVa + bufs[i]->_boOffset + offs[i];
             uint64_t avail = bufs[i]->_bo.bytes - (bufs[i]->_boOffset + offs[i]);
@@ -7592,7 +7834,9 @@ static inline void nnv_write_cb0_uav_slot(uint32_t *cb0, uint32_t slot, NNVTextu
         if (!t) continue;
         if (t->_bo.handle != 0 && _state) {
             if (_cmdBuf) [_cmdBuf recordImportedBo:t->_bo];
-            [_state syncBo:&t->_bo flags:NNV_SYNC_FLAG_FOR_GPU];
+            if ([t storageMode] != MTLStorageModePrivate) {
+                [_state syncBo:&t->_bo flags:NNV_SYNC_FLAG_FOR_GPU];
+            }
         }
         if (_cmdBuf && [t needsCpuShadowSync]) {
             [_cmdBuf flushGrBatch];
@@ -8106,7 +8350,12 @@ static inline void nnv_write_cb0_uav_slot(uint32_t *cb0, uint32_t slot, NNVTextu
 
     uint32_t words[1024];
     uint32_t wordCount = 0;
-    if (nnv_ffi_encode_3d_draw_ex_and_sem64(words, 1024, &p, &wordCount) == 0 && wordCount > 0 && _cmdBuf) {
+    NNVCommandBuffer *cb = _cmdBuf;
+    const uint64_t ticGen = _state->_ticWriteGen.load(std::memory_order_acquire);
+    const uint64_t tscGen = _state->_tscWriteGen.load(std::memory_order_acquire);
+    if (nnv_ffi_encode_3d_draw_ex_stateful(
+            words, 1024, &p, cb ? &cb->_grState : nullptr, ticGen, tscGen, &wordCount) == 0 &&
+        wordCount > 0 && cb) {
         char opBuf[160];
         std::snprintf(opBuf, sizeof(opBuf), "3D vs=%.36s fs=%.36s rt=%ux%u cnt=%u",
                       _pipeline ? _pipeline->_vs.fnName : "?",
@@ -8162,9 +8411,22 @@ static inline void nnv_write_cb0_uav_slot(uint32_t *cb0, uint32_t slot, NNVTextu
            firstElem:0 elemCount:static_cast<uint32_t>(indexCount)
        instanceCount:static_cast<uint32_t>(instanceCount) baseVertex:static_cast<int32_t>(baseVertex) baseInstance:static_cast<uint32_t>(baseInstance)];
 }
+- (void)dealloc {
+    if (!_ended && _cmdBuf) {
+        _ended = true;
+        [_cmdBuf _endActiveEncoder];
+    }
+}
 - (void)endEncoding {
     if (_ended) return;
     _ended = true;
+    struct NnvRenderEncGuard {
+        __weak NNVCommandBuffer *cb;
+        ~NnvRenderEncGuard() {
+            NNVCommandBuffer *strong = cb;
+            if (strong) [strong _endActiveEncoder];
+        }
+    } encGuard{_cmdBuf};
     NnvDraw3dParams clrP = {};
     uint32_t clrRtCount = 0U;
     for (uint32_t i = 0; i < _rtCount && i < 8U; ++i) {
@@ -8427,6 +8689,7 @@ static inline void nnv_write_cb0_uav_slot(uint32_t *cb0, uint32_t slot, NNVTextu
     if (self) {
         _cmdBuf = cb;
         _state = cb ? cb->_state : nil;
+        if (_cmdBuf) [_cmdBuf _beginActiveEncoder];
     }
     return self;
 }
@@ -8726,9 +8989,14 @@ static inline void nnv_write_cb0_uav_slot(uint32_t *cb0, uint32_t slot, NNVTextu
         for (uint32_t i = 0; i < 32U; ++i) {
             if (_inlineVa[i] != 0ULL) csHalfMask |= _inlineHalfMask[i];
         }
-        [_cmdBuf appendGrWords:words count:wordCount
-                   uploadBytes:(256ULL + NM_NAK_CB0_ROOT_SIZE_BYTES)
-                uploadHalfMask:csHalfMask];
+        NNVCommandBuffer *cb = _cmdBuf;
+        [cb appendGrWords:words count:wordCount
+              uploadBytes:(256ULL + NM_NAK_CB0_ROOT_SIZE_BYTES)
+           uploadHalfMask:csHalfMask];
+        cb->_grState.compute_since_3d = 1U;
+        cb->_grState.slm_va = 0ULL;
+        cb->_grState.slm_total_bytes = 0ULL;
+        cb->_grState.slm_bytes_per_warp = 0U;
         for (uint32_t i = 0; i < NM_NAK_CB0_MAX_TEX_SLOTS; ++i) {
             if (_textures[i] && (_textures[i]->_usage & MTLTextureUsageShaderWrite)) {
                 [_textures[i] markModified];
@@ -8786,14 +9054,40 @@ static inline void nnv_write_cb0_uav_slot(uint32_t *cb0, uint32_t slot, NNVTextu
 - (void)useHeaps:(const id<MTLHeap> *)heaps count:(NSUInteger)count {
     for (NSUInteger i = 0; i < count; ++i) [self useHeap:(heaps ? heaps[i] : nil)];
 }
-- (void)memoryBarrierWithScope:(MTLBarrierScope)scope {}
-- (void)memoryBarrierWithResources:(const id<MTLResource> *)resources count:(NSUInteger)count {}
+- (void)memoryBarrierWithScope:(MTLBarrierScope)scope {
+    (void)scope;
+    if (_ended || !_cmdBuf || !_state || !_state->_hasGrCh) return;
+    uint32_t barWords[8] = {};
+    uint32_t barCount = 0U;
+    if (nnv_ffi_encode_compute_barrier(barWords, 8U, &barCount) == 0 && barCount > 0U) {
+        [_cmdBuf appendGrWords:barWords count:barCount uploadBytes:0ULL uploadHalfMask:0U];
+    }
+}
+- (void)memoryBarrierWithResources:(const id<MTLResource> *)resources count:(NSUInteger)count {
+    (void)resources;
+    if (count == 0U) return;
+    [self memoryBarrierWithScope:MTLBarrierScopeBuffers];
+}
 - (void)pushDebugGroup:(NSString *)string {}
 - (void)popDebugGroup {}
 - (void)insertDebugSignpost:(NSString *)string {}
+- (void)dealloc {
+    if (!_ended && _cmdBuf) {
+        _ended = true;
+        [_cmdBuf _endActiveEncoder];
+    }
+}
 - (void)endEncoding {
-    if (_cmdBuf) [_cmdBuf flushGrBatch];
+    if (_ended) return;
     _ended = true;
+    struct NnvComputeEncGuard {
+        __weak NNVCommandBuffer *cb;
+        ~NnvComputeEncGuard() {
+            NNVCommandBuffer *strong = cb;
+            if (strong) [strong _endActiveEncoder];
+        }
+    } encGuard{_cmdBuf};
+    if (_cmdBuf) [_cmdBuf flushGrBatch];
 }
 @end
 
@@ -8805,6 +9099,7 @@ static inline void nnv_write_cb0_uav_slot(uint32_t *cb0, uint32_t slot, NNVTextu
     if (self) {
         _cmdBuf = cb;
         _state = cb ? cb->_state : nil;
+        if (_cmdBuf) [_cmdBuf _beginActiveEncoder];
     }
     return self;
 }
@@ -9334,9 +9629,23 @@ static inline void nnv_write_cb0_uav_slot(uint32_t *cb0, uint32_t slot, NNVTextu
 - (void)pushDebugGroup:(NSString *)string {}
 - (void)popDebugGroup {}
 - (void)insertDebugSignpost:(NSString *)string {}
+- (void)dealloc {
+    if (!_ended && _cmdBuf) {
+        _ended = true;
+        [_cmdBuf _endActiveEncoder];
+    }
+}
 - (void)endEncoding {
-    if (_cmdBuf) [_cmdBuf flushGrBatch];
+    if (_ended) return;
     _ended = true;
+    struct NnvBlitEncGuard {
+        __weak NNVCommandBuffer *cb;
+        ~NnvBlitEncGuard() {
+            NNVCommandBuffer *strong = cb;
+            if (strong) [strong _endActiveEncoder];
+        }
+    } encGuard{_cmdBuf};
+    if (_cmdBuf) [_cmdBuf flushGrBatch];
 }
 @end
 
@@ -9344,6 +9653,8 @@ static inline void nnv_write_cb0_uav_slot(uint32_t *cb0, uint32_t slot, NNVTextu
 @public
     __weak id _device;
     NNVDeviceState *_state;
+    NSUInteger _gpuPriority;
+    NSUInteger _bgGpuPriority;
 }
 - (instancetype)initWithState:(NNVDeviceState *)state;
 @end
@@ -9364,10 +9675,15 @@ static inline void nnv_write_cb0_uav_slot(uint32_t *cb0, uint32_t slot, NNVTextu
         _retainedObjects = [[NSMutableArray alloc] init];
         _importedResources = [[NSMutableArray alloc] init];
         _pendingSignals = [[NSMutableArray alloc] init];
+        _grState = {};
         _grBatchUploadBytes = 0ULL;
         _grBatchUploadHalfMask = 0U;
         pthread_mutex_init(&_waitMutex, nullptr);
         pthread_cond_init(&_waitCond, nullptr);
+        _activeEncoderTotalAtomic.store(0U, std::memory_order_relaxed);
+        _activeEncoderCount = 0U;
+        _activeEncoderOwnerValid = NO;
+        _activeEncoderOwnerThread = pthread_t{};
         _committed.store(false, std::memory_order_relaxed);
         _finishState.store(0U, std::memory_order_relaxed);
         _commitSeq = 0ULL;
@@ -9393,6 +9709,7 @@ static inline void nnv_write_cb0_uav_slot(uint32_t *cb0, uint32_t slot, NNVTextu
         }
         os_unfair_lock_unlock(&_state->_lock);
         _grPendingWords.clear();
+        _grState = {};
         _grBatchUploadHalfMask = 0U;
     }
     if (_state && _anyGpuWork && !_committed.load(std::memory_order_acquire)) {
@@ -9587,6 +9904,7 @@ static inline void nnv_write_cb0_uav_slot(uint32_t *cb0, uint32_t slot, NNVTextu
     }
     os_unfair_lock_unlock(&_state->_lock);
     _grPendingWords.clear();
+    _grState = {};
     _grBatchUploadBytes = 0ULL;
     _grBatchUploadHalfMask = 0U;
     if (ok) {
@@ -9697,7 +10015,47 @@ static inline void nnv_write_cb0_uav_slot(uint32_t *cb0, uint32_t slot, NNVTextu
         pthread_mutex_unlock(&_waitMutex);
     }
 }
+- (void)_beginActiveEncoder {
+    pthread_mutex_lock(&_waitMutex);
+    _activeEncoderCount += 1U;
+    if (_activeEncoderCount == 1U) {
+        _activeEncoderOwnerThread = pthread_self();
+        _activeEncoderOwnerValid = YES;
+    }
+    _activeEncoderTotalAtomic.store(_activeEncoderCount, std::memory_order_release);
+    pthread_mutex_unlock(&_waitMutex);
+}
+- (void)_endActiveEncoder {
+    pthread_mutex_lock(&_waitMutex);
+    if (_activeEncoderCount > 0U) _activeEncoderCount -= 1U;
+    if (_activeEncoderCount == 0U) _activeEncoderOwnerValid = NO;
+    const uint32_t total = _activeEncoderCount;
+    _activeEncoderTotalAtomic.store(total, std::memory_order_release);
+    if (total == 0U) pthread_cond_broadcast(&_waitCond);
+    pthread_mutex_unlock(&_waitMutex);
+}
+- (void)_waitForActiveEncodersBeforeCommit {
+    if (_activeEncoderTotalAtomic.load(std::memory_order_acquire) == 0U) {
+        return;
+    }
+    const pthread_t selfThr = pthread_self();
+    struct timespec ts = {};
+    clock_gettime(CLOCK_REALTIME, &ts);
+    ts.tv_sec += 2;
+    pthread_mutex_lock(&_waitMutex);
+    while (_activeEncoderCount > 0U) {
+        // Avoid self-deadlock when a caller commits while holding an open encoder on the same thread.
+        if (_activeEncoderOwnerValid && pthread_equal(_activeEncoderOwnerThread, selfThr)) {
+            break;
+        }
+        if (pthread_cond_timedwait(&_waitCond, &_waitMutex, &ts) == ETIMEDOUT) {
+            break;
+        }
+    }
+    pthread_mutex_unlock(&_waitMutex);
+}
 - (void)commit {
+    [self _waitForActiveEncodersBeforeCommit];
     if (_committed.exchange(true, std::memory_order_acq_rel)) {
         return;
     }
@@ -9718,7 +10076,9 @@ static inline void nnv_write_cb0_uav_slot(uint32_t *cb0, uint32_t slot, NNVTextu
             h((id<MTLCommandBuffer>)self);
         }
     }
-    if (!_state || !_state->_completionQueue || _state->_syncCommit) {
+    const bool wsForceSync = gNnvWsInExternalUpdate.load(std::memory_order_acquire) &&
+                             !gNnvWsAsyncEnabled.load(std::memory_order_acquire);
+    if (!_state || !_state->_completionQueue || _state->_syncCommit || wsForceSync) {
         if (_state && _state->_completionQueue &&
             dispatch_get_specific(&kNnvCompletionQueueKey) != (__bridge void *)_state) {
             dispatch_sync(_state->_completionQueue, ^{});
@@ -9794,7 +10154,11 @@ static inline void nnv_write_cb0_uav_slot(uint32_t *cb0, uint32_t slot, NNVTextu
 - (void)setErrorOptions:(NSUInteger)opts {}
 - (void)setResourceGroups:(const id *)groups count:(NSUInteger)count {}
 - (void)commitAndHold {}
-- (BOOL)commitAndWaitUntilSubmitted { [self commit]; return YES; }
+- (BOOL)commitAndWaitUntilSubmitted {
+    [self _waitForActiveEncodersBeforeCommit];
+    [self commit];
+    return YES;
+}
 - (void)addPresentedHandler:(void (^)(id<MTLCommandBuffer>))block {
     if (block) [self addCompletedHandler:block];
 }
@@ -9866,6 +10230,8 @@ static inline void nnv_write_cb0_uav_slot(uint32_t *cb0, uint32_t slot, NNVTextu
     if (self) {
         _state = state;
         _device = state ? state->_device : nil;
+        _gpuPriority = (state && state->_gpuPriority == NNV_PRIO_HIGH) ? 0U : 1U;
+        _bgGpuPriority = 1U;
         if (_state) (void)[_state ensureHwRuntime];
     }
     return self;
@@ -9892,12 +10258,44 @@ static inline void nnv_write_cb0_uav_slot(uint32_t *cb0, uint32_t slot, NNVTextu
 }
 - (void)setCompletionQueue:(dispatch_queue_t)queue {}
 - (void)setSubmissionQueue:(dispatch_queue_t)queue {}
-- (BOOL)setGPUPriority:(NSUInteger)priority { return YES; }
-- (BOOL)setGPUPriority:(NSUInteger)priority offset:(uint16_t)offset { return YES; }
-- (NSUInteger)getGPUPriority { return 1; }
-- (BOOL)setBackgroundGPUPriority:(NSUInteger)priority { return YES; }
-- (BOOL)setBackgroundGPUPriority:(NSUInteger)priority offset:(uint16_t)offset { return YES; }
-- (NSUInteger)getBackgroundGPUPriority { return 1; }
+static inline uint32_t nnv_map_mtl_gpu_priority(NSUInteger mtlPrio) {
+    // Apple IOGPUMetalCommandQueue priority: 0=High, 1=Normal/Medium, 2/4/5=Low/Background.
+    switch (mtlPrio) {
+        case 0U: return NNV_PRIO_HIGH;
+        case 1U: return NNV_PRIO_MEDIUM;
+        default: return NNV_PRIO_LOW;
+    }
+}
+- (BOOL)setGPUPriority:(NSUInteger)priority {
+    return [self setGPUPriority:priority offset:0];
+}
+- (BOOL)setGPUPriority:(NSUInteger)priority offset:(uint16_t)offset {
+    (void)offset;
+    if (priority == 3U || priority > 5U) return NO;
+    _gpuPriority = priority;
+    if (_state && _state->_hw) {
+        const uint32_t nvPrio = nnv_map_mtl_gpu_priority(priority);
+        uint32_t applied = nvPrio;
+        (void)nnv_ffi_set_priority(_state->_hw, NNV_PRIO_ALL_CHANNELS, nvPrio, 0U, &applied, nullptr);
+        _state->_gpuPriority = applied;
+    }
+    return YES;
+}
+- (NSUInteger)getGPUPriority { return _gpuPriority; }
+- (BOOL)setBackgroundGPUPriority:(NSUInteger)priority {
+    return [self setBackgroundGPUPriority:priority offset:0];
+}
+- (BOOL)setBackgroundGPUPriority:(NSUInteger)priority offset:(uint16_t)offset {
+    (void)offset;
+    if (priority == 3U || priority > 5U) return NO;
+    _bgGpuPriority = priority;
+    if (_state && _state->_hw && _state->_gpuPriority != NNV_PRIO_HIGH) {
+        const uint32_t nvPrio = nnv_map_mtl_gpu_priority(priority);
+        (void)nnv_ffi_set_priority(_state->_hw, NNV_PRIO_ALL_CHANNELS, nvPrio, 0U, nullptr, nullptr);
+    }
+    return YES;
+}
+- (NSUInteger)getBackgroundGPUPriority { return _bgGpuPriority; }
 - (BOOL)setBackgroundEnable:(BOOL)enable { return YES; }
 - (BOOL)isBackgroundEnabled { return NO; }
 - (void)setExecutionEnabled:(BOOL)enable {}
@@ -9968,7 +10366,7 @@ static inline qos_class_t nnv_floor_live_qos(qos_class_t qos) {
 }
 
 static constexpr uint32_t kNnvMaxCompilerWorkers = 8u;
-static constexpr uint32_t kNnvDefaultCompilerWorkers = 2u;
+static constexpr uint32_t kNnvDefaultCompilerWorkers = 6u;
 
 class NnvLargeStackPool {
 public:
@@ -13232,10 +13630,79 @@ static void nnv_apply_default_ca_prefs(void) {
     });
 }
 
+static void nnv_init_ws_ca_pacing_and_hooks(void) {
+    char bootargs[2048] = {};
+    size_t len = sizeof(bootargs) - 1u;
+    if (sysctlbyname("kern.bootargs", bootargs, &len, nullptr, 0) == 0 && len > 0u) {
+        bootargs[std::min<size_t>(len, sizeof(bootargs) - 1u)] = '\0';
+    } else {
+        bootargs[0] = '\0';
+    }
+
+    // 1. Default-enable CA_FORCE_TRIPLE_BUFFERED_LATENCY (aligned with upstream 5a3b1bf),
+    // overridable via ca-triple-buffer=0 boot-arg or /tmp/nm_disable_triple_buf.
+    const bool disableTriple = nnv_bootargs_has_token(bootargs, "ca-triple-buffer=0") ||
+                               access("/tmp/nm_disable_triple_buf", F_OK) == 0;
+    if (!disableTriple) {
+        auto setOption = reinterpret_cast<void (*)(unsigned, bool)>(dlsym(RTLD_DEFAULT, "CASetDebugOption"));
+        auto optionName = reinterpret_cast<const char *(*)(unsigned)>(dlsym(RTLD_DEFAULT, "CAGetDebugOptionEnvVariableName"));
+        unsigned index = ~0u;
+        for (unsigned i = 0; optionName && i < 1024; ++i) {
+            const char *name = optionName(i);
+            if (!name) break;
+            if (strcmp(name, "CA_FORCE_TRIPLE_BUFFERED_LATENCY") == 0) {
+                index = i;
+                break;
+            }
+        }
+        const bool ok = (setOption != nullptr && index != ~0u);
+        if (ok) {
+            setOption(index, true);
+        }
+        os_log(nnv_log(), "NativeNvidiaMetal: CA_FORCE_TRIPLE_BUFFERED_LATENCY %{public}s (idx=%u)",
+               ok ? "enabled" : "not found", index);
+    }
+
+    // 2. WindowServer external-update async submit offload hooks (aligned with upstream 95d7462).
+    // Overridable via ca-ws-async=0 boot-arg or NNV_WS_ASYNC=0 env var.
+    const char *wsAsyncEnv = getenv("NNV_WS_ASYNC");
+    const bool wsAsyncOn = !nnv_bootargs_has_token(bootargs, "ca-ws-async=0") &&
+                           !(wsAsyncEnv && wsAsyncEnv[0] == '0');
+    gNnvWsAsyncEnabled.store(wsAsyncOn, std::memory_order_release);
+
+    Class display = objc_getClass("CAWindowServerDisplay");
+    if (!display) return;
+    static SEL beginSel = sel_registerName("beginExternalUpdate:usingSoftwareRenderer:");
+    Method beginM = class_getInstanceMethod(display, beginSel);
+    if (beginM && method_getNumberOfArguments(beginM) == 4) {
+        static auto beginOriginal = reinterpret_cast<uint64_t (*)(id, SEL, void *, uint64_t)>(
+            method_getImplementation(beginM));
+        method_setImplementation(beginM, imp_implementationWithBlock(^uint64_t(id selfObj, void *update, uint64_t software) {
+            gNnvWsInExternalUpdate.store(true, std::memory_order_release);
+            return beginOriginal(selfObj, beginSel, update, software);
+        }));
+    }
+    static SEL finishSel = sel_registerName("finishExternalUpdate:withFlags:debugInfo:");
+    Method finishM = class_getInstanceMethod(display, finishSel);
+    if (finishM && method_getNumberOfArguments(finishM) == 5) {
+        static auto finishOriginal = reinterpret_cast<BOOL (*)(id, SEL, void *, uint32_t, uint64_t)>(
+            method_getImplementation(finishM));
+        method_setImplementation(finishM, imp_implementationWithBlock(^BOOL(id selfObj, void *update, uint32_t flags, uint64_t debugInfo) {
+            nnv_ws_drain_pending_submits();
+            gNnvWsInExternalUpdate.store(false, std::memory_order_release);
+            return finishOriginal(selfObj, finishSel, update, flags, debugInfo);
+        }));
+        gNnvWsFinishHooked.store(true, std::memory_order_release);
+        os_log(nnv_log(), "NativeNvidiaMetal: hooked CAWindowServerDisplay externalUpdate (wsAsync=%d)",
+               wsAsyncOn ? 1 : 0);
+    }
+}
+
 __attribute__((constructor)) static void nnv_ws_early_ca_prefs(void) {
     const char *pn = getprogname();
     if (pn && strcmp(pn, "WindowServer") == 0) {
         nnv_apply_default_ca_prefs();
+        nnv_init_ws_ca_pacing_and_hooks();
     }
 }
 

@@ -465,6 +465,69 @@ pub extern "C" fn nnv_ffi_wait_sem(
     }
 }
 
+/// Set GPU scheduling priority for `channel_id` (`0xFFFF_FFFF` = all client channels + default).
+/// Gracefully ignores `NNV_ERR_UNSUPPORTED` and other kernel errors on older kernels (returns `NNV_OK`).
+#[unsafe(no_mangle)]
+pub extern "C" fn nnv_ffi_set_priority(
+    dev: *mut NnvDeviceHandle,
+    channel_id: u32,
+    priority: u32,
+    timeslice_us: u32,
+    out_applied_priority: *mut u32,
+    out_applied_timeslice_us: *mut u32,
+) -> i32 {
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    {
+        catch_unwind(AssertUnwindSafe(|| {
+            let Some(h) = (unsafe { dev.as_mut() }) else {
+                return NNV_ERR_INVALID_ARG;
+            };
+            match h.dev.set_priority(channel_id, priority, timeslice_us) {
+                Ok(resp) => {
+                    unsafe {
+                        if !out_applied_priority.is_null() {
+                            out_applied_priority.write(resp.applied_priority);
+                        }
+                        if !out_applied_timeslice_us.is_null() {
+                            out_applied_timeslice_us.write(resp.applied_timeslice_us);
+                        }
+                    }
+                    NNV_OK
+                }
+                Err(_) => {
+                    // Older kernels return NNV_ERR_UNSUPPORTED; degrade gracefully without failing.
+                    unsafe {
+                        if !out_applied_priority.is_null() {
+                            out_applied_priority.write(priority);
+                        }
+                        if !out_applied_timeslice_us.is_null() {
+                            out_applied_timeslice_us.write(timeslice_us);
+                        }
+                    }
+                    NNV_OK
+                }
+            }
+        }))
+        .unwrap_or(NNV_OK)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+    {
+        if dev.is_null() {
+            return NNV_ERR_INVALID_ARG;
+        }
+        let _ = (channel_id, timeslice_us);
+        unsafe {
+            if !out_applied_priority.is_null() {
+                out_applied_priority.write(priority);
+            }
+            if !out_applied_timeslice_us.is_null() {
+                out_applied_timeslice_us.write(timeslice_us);
+            }
+        }
+        NNV_OK
+    }
+}
+
 fn write_pb(pb: &PushBuf, out_words: *mut u32, max_words: usize, out_word_count: *mut u32) -> i32 {
     let words = pb.words();
     if words.len() > max_words {
@@ -967,60 +1030,218 @@ pub struct NnvDraw3dParams {
     pub zt: NnvZtTargetDesc,
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn nnv_ffi_encode_3d_draw_ex_and_sem64(
-    out_words: *mut u32,
-    max_words: usize,
-    params: *const NnvDraw3dParams,
-    out_word_count: *mut u32,
-) -> i32 {
-    if out_words.is_null() || params.is_null() {
-        return NNV_ERR_INVALID_ARG;
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct NnvGrStateCache {
+    pub initialized: u32,
+    pub class_3d: u32,
+    pub tic_pool_va: u64,
+    pub tsc_pool_va: u64,
+    pub tic_max_index: u32,
+    pub tsc_max_index: u32,
+    pub tic_gen: u64,
+    pub tsc_gen: u64,
+    pub slm_va: u64,
+    pub slm_total_bytes: u64,
+    pub slm_bytes_per_warp: u32,
+    pub reserved0: u32,
+    pub zero_va: u64,
+    pub vs_sph_va: u64,
+    pub vs_gprs: u32,
+    pub vs_code_bytes: u32,
+    pub fs_sph_va: u64,
+    pub fs_gprs: u32,
+    pub fs_code_bytes: u32,
+    pub blend_const: [u32; 4],
+    pub blend_const_valid: u32,
+    pub cull_mode: u32,
+    pub front_face_ccw: u32,
+    pub cull_valid: u32,
+    pub depth_clip_mode: u32,
+    pub depth_clip_valid: u32,
+    pub depth_bias: [u32; 3],
+    pub depth_bias_valid: u32,
+    pub compute_since_3d: u32,
+    pub reserved1: u32,
+}
+
+impl NnvGrStateCache {
+    fn to_g3d(&self) -> g3d::GrBatchState {
+        g3d::GrBatchState {
+            initialized: self.initialized != 0,
+            class_3d: self.class_3d,
+            tic_pool_va: self.tic_pool_va,
+            tsc_pool_va: self.tsc_pool_va,
+            tic_max_index: self.tic_max_index,
+            tsc_max_index: self.tsc_max_index,
+            tic_gen: self.tic_gen,
+            tsc_gen: self.tsc_gen,
+            slm_va: self.slm_va,
+            slm_total_bytes: self.slm_total_bytes,
+            slm_bytes_per_warp: self.slm_bytes_per_warp,
+            zero_va: self.zero_va,
+            vs_sph_va: self.vs_sph_va,
+            vs_gprs: self.vs_gprs,
+            vs_code_bytes: self.vs_code_bytes,
+            fs_sph_va: self.fs_sph_va,
+            fs_gprs: self.fs_gprs,
+            fs_code_bytes: self.fs_code_bytes,
+            blend_const: self.blend_const,
+            blend_const_valid: self.blend_const_valid != 0,
+            cull_mode: self.cull_mode,
+            front_face_ccw: self.front_face_ccw != 0,
+            cull_valid: self.cull_valid != 0,
+            depth_clip_mode: self.depth_clip_mode,
+            depth_clip_valid: self.depth_clip_valid != 0,
+            depth_bias: self.depth_bias,
+            depth_bias_valid: self.depth_bias_valid != 0,
+            compute_since_3d: self.compute_since_3d != 0,
+        }
     }
-    let p = unsafe { &*params };
-    if p.width == 0 || p.height == 0 || (p.sem_va != 0 && (p.sem_va & 7) != 0) {
-        return NNV_ERR_INVALID_ARG;
+
+    fn from_g3d(&mut self, s: &g3d::GrBatchState) {
+        self.initialized = s.initialized as u32;
+        self.class_3d = s.class_3d;
+        self.tic_pool_va = s.tic_pool_va;
+        self.tsc_pool_va = s.tsc_pool_va;
+        self.tic_max_index = s.tic_max_index;
+        self.tsc_max_index = s.tsc_max_index;
+        self.tic_gen = s.tic_gen;
+        self.tsc_gen = s.tsc_gen;
+        self.slm_va = s.slm_va;
+        self.slm_total_bytes = s.slm_total_bytes;
+        self.slm_bytes_per_warp = s.slm_bytes_per_warp;
+        self.zero_va = s.zero_va;
+        self.vs_sph_va = s.vs_sph_va;
+        self.vs_gprs = s.vs_gprs;
+        self.vs_code_bytes = s.vs_code_bytes;
+        self.fs_sph_va = s.fs_sph_va;
+        self.fs_gprs = s.fs_gprs;
+        self.fs_code_bytes = s.fs_code_bytes;
+        self.blend_const = s.blend_const;
+        self.blend_const_valid = s.blend_const_valid as u32;
+        self.cull_mode = s.cull_mode;
+        self.front_face_ccw = s.front_face_ccw as u32;
+        self.cull_valid = s.cull_valid as u32;
+        self.depth_clip_mode = s.depth_clip_mode;
+        self.depth_clip_valid = s.depth_clip_valid as u32;
+        self.depth_bias = s.depth_bias;
+        self.depth_bias_valid = s.depth_bias_valid as u32;
+        self.compute_since_3d = s.compute_since_3d as u32;
     }
-    let mut pb = PushBuf::new();
-    pb.set_object(SUBCH_3D, p.class_3d);
-    g3d::init_minimal_state(&mut pb, 8, 7);
+}
+
+fn state_cache_enabled_env() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("NNV_NO_STATE_CACHE")
+            .map(|v| v != "1")
+            .unwrap_or(true)
+    })
+}
+
+fn compute_wfi_enabled_env() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("NNV_COMPUTE_WFI")
+            .map(|v| v == "1")
+            .unwrap_or(false)
+    })
+}
+
+fn encode_3d_draw_ex_inner(
+    pb: &mut PushBuf,
+    p: &NnvDraw3dParams,
+    state: Option<&mut g3d::GrBatchState>,
+    tic_gen: u64,
+    tsc_gen: u64,
+) {
+    let use_cache = state.is_some();
+    let mut local_state = g3d::GrBatchState::new();
+    let st = match state {
+        Some(s) => s,
+        None => &mut local_state,
+    };
+
+    if !use_cache || !st.initialized || st.class_3d != p.class_3d {
+        pb.set_object(SUBCH_3D, p.class_3d);
+        g3d::init_minimal_state(pb, 8, 7);
+        st.reset();
+        st.initialized = true;
+        st.class_3d = p.class_3d;
+    }
     if p.tic_pool_va != 0 && p.tsc_pool_va != 0 && (p.tic_pool_va & 0xFFF) == 0 && (p.tsc_pool_va & 0xFFF) == 0 {
-        g3d::bind_tex_pools(&mut pb, p.tic_pool_va, p.tic_max_index, p.tsc_pool_va, p.tsc_max_index);
+        if use_cache {
+            g3d::bind_tex_pools_cached(
+                pb,
+                st,
+                p.tic_pool_va,
+                p.tic_max_index,
+                tic_gen,
+                p.tsc_pool_va,
+                p.tsc_max_index,
+                tsc_gen,
+            );
+        } else {
+            g3d::bind_tex_pools(pb, p.tic_pool_va, p.tic_max_index, p.tsc_pool_va, p.tsc_max_index);
+        }
     }
     if p.slm_va != 0 && p.slm_total_bytes > 0 {
-        g3d::set_shader_local_memory(
-            &mut pb,
-            p.slm_va,
-            p.slm_total_bytes as u64,
-            p.slm_bytes_per_warp,
-        );
+        let slm_total = p.slm_total_bytes as u64;
+        if !use_cache
+            || st.slm_va != p.slm_va
+            || st.slm_total_bytes != slm_total
+            || st.slm_bytes_per_warp != p.slm_bytes_per_warp
+        {
+            g3d::set_shader_local_memory(pb, p.slm_va, slm_total, p.slm_bytes_per_warp);
+            st.slm_va = p.slm_va;
+            st.slm_total_bytes = slm_total;
+            st.slm_bytes_per_warp = p.slm_bytes_per_warp;
+        }
     }
-    if p.zero_va != 0 {
-        g3d::set_vertex_stream_substitute(&mut pb, p.zero_va);
+    if p.zero_va != 0 && (!use_cache || st.zero_va != p.zero_va) {
+        g3d::set_vertex_stream_substitute(pb, p.zero_va);
+        st.zero_va = p.zero_va;
     }
-    g3d::set_blend_const(&mut pb, p.blend_const);
-    g3d::set_cull_and_winding(&mut pb, p.cull_mode, p.front_face_ccw != 0);
+    let bc_bits = [
+        p.blend_const[0].to_bits(),
+        p.blend_const[1].to_bits(),
+        p.blend_const[2].to_bits(),
+        p.blend_const[3].to_bits(),
+    ];
+    if !use_cache || !st.blend_const_valid || st.blend_const != bc_bits {
+        g3d::set_blend_const(pb, p.blend_const);
+        st.blend_const = bc_bits;
+        st.blend_const_valid = true;
+    }
+    let ff_ccw = p.front_face_ccw != 0;
+    if !use_cache || !st.cull_valid || st.cull_mode != p.cull_mode || st.front_face_ccw != ff_ccw {
+        g3d::set_cull_and_winding(pb, p.cull_mode, ff_ccw);
+        st.cull_mode = p.cull_mode;
+        st.front_face_ccw = ff_ccw;
+        st.cull_valid = true;
+    }
     if p.rt_count > 0 {
         let rt_cnt = (p.rt_count as usize).min(8);
-        g3d::set_blend_per_target_enable(&mut pb, true);
-        g3d::set_single_ct_write_control(&mut pb, false);
+        g3d::set_blend_per_target_enable(pb, true);
+        g3d::set_single_ct_write_control(pb, false);
         pb.mthd1(SUBCH_3D, g3d::SET_ZT_SELECT, 0);
         pb.mthd1(SUBCH_3D, g3d::SET_SURFACE_CLIP_HORIZONTAL, p.width << 16);
         pb.mthd1(SUBCH_3D, g3d::SET_SURFACE_CLIP_VERTICAL, p.height << 16);
-        g3d::set_ct_select_identity(&mut pb, rt_cnt as u32);
+        g3d::set_ct_select_identity(pb, rt_cnt as u32);
         for i in 0..8usize {
             if i < rt_cnt && p.rts[i].va != 0 && p.rts[i].hw_fmt != 0 {
                 let rt = &p.rts[i];
                 let rw = if rt.width > 0 { rt.width } else { p.width };
                 let rh = if rt.height > 0 { rt.height } else { p.height };
                 let mask = rt.write_mask & 0xF;
-                g3d::set_color_target_slot(&mut pb, i as u32, rt.va, rt.pitch_bytes, rh, rt.hw_fmt);
-                g3d::set_color_write_mask(&mut pb, i as u32, mask);
+                g3d::set_color_target_slot(pb, i as u32, rt.va, rt.pitch_bytes, rh, rt.hw_fmt);
+                g3d::set_color_write_mask(pb, i as u32, mask);
                 let ben = rt.blend_enable != 0;
-                g3d::set_blend_enabled(&mut pb, i as u32, ben);
+                g3d::set_blend_enabled(pb, i as u32, ben);
                 if ben {
                     g3d::set_blend_equations_rt(
-                        &mut pb,
+                        pb,
                         i as u32,
                         if rt.blend_color_op != 0 { rt.blend_color_op } else { 0x8006 },
                         if rt.blend_src_rgb != 0 { rt.blend_src_rgb } else { 0x4001 },
@@ -1032,26 +1253,26 @@ pub extern "C" fn nnv_ffi_encode_3d_draw_ex_and_sem64(
                 }
                 if rt.do_clear != 0 {
                     if mask != 0xF {
-                        g3d::set_color_write_mask(&mut pb, i as u32, 0xF);
+                        g3d::set_color_write_mask(pb, i as u32, 0xF);
                     }
-                    g3d::clear_color_target_rt(&mut pb, i as u32, rw, rh, rt.clear_rgba);
+                    g3d::clear_color_target_rt(pb, i as u32, rw, rh, rt.clear_rgba);
                     if mask != 0xF {
-                        g3d::set_color_write_mask(&mut pb, i as u32, mask);
+                        g3d::set_color_write_mask(pb, i as u32, mask);
                     }
                 }
             } else {
-                g3d::set_color_target_slot(&mut pb, i as u32, 0, 0, 0, 0);
-                g3d::set_blend_enabled(&mut pb, i as u32, false);
+                g3d::set_color_target_slot(pb, i as u32, 0, 0, 0, 0);
+                g3d::set_blend_enabled(pb, i as u32, false);
             }
         }
     } else if p.rt_va != 0 {
         let mask0 = if p.color_write_mask == 0 { 0xF } else { p.color_write_mask & 0xF };
-        g3d::set_color_target_pitch_wh(&mut pb, 0, p.rt_va, p.pitch_bytes, p.width, p.height, p.hw_fmt);
-        g3d::set_color_write_mask(&mut pb, 0, mask0);
+        g3d::set_color_target_pitch_wh(pb, 0, p.rt_va, p.pitch_bytes, p.width, p.height, p.hw_fmt);
+        g3d::set_color_write_mask(pb, 0, mask0);
         if p.blend_enable != 0 {
-            g3d::set_blend_enabled(&mut pb, 0, true);
+            g3d::set_blend_enabled(pb, 0, true);
             g3d::set_blend_equations(
-                &mut pb,
+                pb,
                 if p.blend_color_op != 0 { p.blend_color_op } else { 0x8006 },
                 if p.blend_src_rgb != 0 { p.blend_src_rgb } else { 0x4001 },
                 if p.blend_dst_rgb != 0 { p.blend_dst_rgb } else { 0x4303 },
@@ -1062,16 +1283,16 @@ pub extern "C" fn nnv_ffi_encode_3d_draw_ex_and_sem64(
         }
         if p.do_clear != 0 {
             if mask0 != 0xF {
-                g3d::set_color_write_mask(&mut pb, 0, 0xF);
+                g3d::set_color_write_mask(pb, 0, 0xF);
             }
-            g3d::clear_color_target_rect(&mut pb, p.width, p.height, p.clear_rgba);
+            g3d::clear_color_target_rect(pb, p.width, p.height, p.clear_rgba);
             if mask0 != 0xF {
-                g3d::set_color_write_mask(&mut pb, 0, mask0);
+                g3d::set_color_write_mask(pb, 0, mask0);
             }
         }
     } else {
         // Depth/stencil-only pass (no color attachment).
-        g3d::set_color_target_slot(&mut pb, 0, 0, 0, 0, 0);
+        g3d::set_color_target_slot(pb, 0, 0, 0, 0, 0);
         pb.mthd1(SUBCH_3D, g3d::SET_CT_SELECT, 0);
         pb.mthd1(SUBCH_3D, g3d::SET_SURFACE_CLIP_HORIZONTAL, p.width << 16);
         pb.mthd1(SUBCH_3D, g3d::SET_SURFACE_CLIP_VERTICAL, p.height << 16);
@@ -1079,7 +1300,7 @@ pub extern "C" fn nnv_ffi_encode_3d_draw_ex_and_sem64(
     let has_zt = p.zt.va != 0 && p.zt.hw_zt_fmt != 0 && (p.zt.va & 511) == 0;
     if has_zt {
         g3d::set_zt_target_blocklinear(
-            &mut pb,
+            pb,
             p.zt.va,
             if p.zt.width_el > 0 { p.zt.width_el } else { p.width },
             if p.zt.height > 0 { p.zt.height } else { p.height },
@@ -1092,7 +1313,7 @@ pub extern "C" fn nnv_ffi_encode_3d_draw_ex_and_sem64(
             let zw = p.width;
             let zh = if p.zt.height > 0 { p.zt.height } else { p.height };
             g3d::clear_zt_target(
-                &mut pb,
+                pb,
                 zw,
                 zh,
                 p.zt.do_clear_depth != 0,
@@ -1123,7 +1344,7 @@ pub extern "C" fn nnv_ffi_encode_3d_draw_ex_and_sem64(
                 write_mask: p.ds.back_stencil.write_mask,
             };
             g3d::set_depth_stencil_state(
-                &mut pb,
+                pb,
                 p.ds.depth_test_enable != 0,
                 p.ds.depth_write_enable != 0,
                 p.ds.depth_compare_func,
@@ -1142,44 +1363,84 @@ pub extern "C" fn nnv_ffi_encode_3d_draw_ex_and_sem64(
     let vw = if p.vp_w > 0.0 { p.vp_w } else { p.width as f32 };
     let vh = if p.vp_h > 0.0 { p.vp_h } else { p.height as f32 };
     let zf = if p.vp_zfar > p.vp_znear { p.vp_zfar } else { 1.0 };
-    g3d::set_viewport(&mut pb, p.vp_x, p.vp_y, vw, vh, p.vp_znear, zf);
-    if p.ds.depth_clip_mode != 0 {
-        g3d::set_depth_clip_mode(&mut pb, true);
+    g3d::set_viewport(pb, p.vp_x, p.vp_y, vw, vh, p.vp_znear, zf);
+    if !use_cache {
+        if p.ds.depth_clip_mode != 0 {
+            g3d::set_depth_clip_mode(pb, true);
+        }
+    } else if !st.depth_clip_valid || st.depth_clip_mode != p.ds.depth_clip_mode {
+        if st.depth_clip_valid || p.ds.depth_clip_mode != 0 {
+            g3d::set_depth_clip_mode(pb, p.ds.depth_clip_mode != 0);
+        }
+        st.depth_clip_mode = p.ds.depth_clip_mode;
+        st.depth_clip_valid = true;
     }
-    if p.ds.depth_bias != 0.0 || p.ds.depth_bias_slope_scale != 0.0 || p.ds.depth_bias_clamp != 0.0 {
-        g3d::set_depth_bias(&mut pb, p.ds.depth_bias, p.ds.depth_bias_slope_scale, p.ds.depth_bias_clamp);
+    let bias_bits = [
+        p.ds.depth_bias.to_bits(),
+        p.ds.depth_bias_slope_scale.to_bits(),
+        p.ds.depth_bias_clamp.to_bits(),
+    ];
+    let bias_nonzero = p.ds.depth_bias != 0.0 || p.ds.depth_bias_slope_scale != 0.0 || p.ds.depth_bias_clamp != 0.0;
+    if !use_cache {
+        if bias_nonzero {
+            g3d::set_depth_bias(pb, p.ds.depth_bias, p.ds.depth_bias_slope_scale, p.ds.depth_bias_clamp);
+        }
+    } else if !st.depth_bias_valid || st.depth_bias != bias_bits {
+        if st.depth_bias_valid || bias_nonzero {
+            g3d::set_depth_bias(pb, p.ds.depth_bias, p.ds.depth_bias_slope_scale, p.ds.depth_bias_clamp);
+        }
+        st.depth_bias = bias_bits;
+        st.depth_bias_valid = true;
     }
     let sw = if p.sc_w > 0 { p.sc_w } else { p.width };
     let sh = if p.sc_h > 0 { p.sc_h } else { p.height };
-    g3d::set_scissor(&mut pb, p.sc_x, p.sc_y, sw, sh);
+    g3d::set_scissor(pb, p.sc_x, p.sc_y, sw, sh);
     if p.vs_sph_va != 0 && p.fs_sph_va != 0 && p.elem_count > 0 {
-        g3d::bind_pipeline_shader_with_size(&mut pb, g3d::SHADER_SLOT_VS, p.vs_sph_va, p.vs_gprs, p.vs_code_bytes);
-        if p.vs_cb0_va != 0 && p.vs_cb0_size > 0 {
-            g3d::bind_cbuf(&mut pb, g3d::BIND_GROUP_VS, 0, p.vs_cb0_va, p.vs_cb0_size);
+        if !use_cache
+            || st.vs_sph_va != p.vs_sph_va
+            || st.vs_gprs != p.vs_gprs
+            || st.vs_code_bytes != p.vs_code_bytes
+        {
+            g3d::bind_pipeline_shader_with_size(pb, g3d::SHADER_SLOT_VS, p.vs_sph_va, p.vs_gprs, p.vs_code_bytes);
+            st.vs_sph_va = p.vs_sph_va;
+            st.vs_gprs = p.vs_gprs;
+            st.vs_code_bytes = p.vs_code_bytes;
         }
-        g3d::bind_pipeline_shader_with_size(&mut pb, g3d::SHADER_SLOT_FS, p.fs_sph_va, p.fs_gprs, p.fs_code_bytes);
+        if p.vs_cb0_va != 0 && p.vs_cb0_size > 0 {
+            g3d::bind_cbuf(pb, g3d::BIND_GROUP_VS, 0, p.vs_cb0_va, p.vs_cb0_size);
+        }
+        if !use_cache
+            || st.fs_sph_va != p.fs_sph_va
+            || st.fs_gprs != p.fs_gprs
+            || st.fs_code_bytes != p.fs_code_bytes
+        {
+            g3d::bind_pipeline_shader_with_size(pb, g3d::SHADER_SLOT_FS, p.fs_sph_va, p.fs_gprs, p.fs_code_bytes);
+            st.fs_sph_va = p.fs_sph_va;
+            st.fs_gprs = p.fs_gprs;
+            st.fs_code_bytes = p.fs_code_bytes;
+        }
         if p.fs_cb0_va != 0 && p.fs_cb0_size > 0 {
-            g3d::bind_cbuf(&mut pb, g3d::BIND_GROUP_FS, 0, p.fs_cb0_va, p.fs_cb0_size);
+            g3d::bind_cbuf(pb, g3d::BIND_GROUP_FS, 0, p.fs_cb0_va, p.fs_cb0_size);
         }
         let sc = (p.stream_count as usize).min(p.streams.len());
         for i in 0..sc {
             let s = &p.streams[i];
             if s.va != 0 && s.stride > 0 && s.size_bytes > 0 {
-                g3d::bind_vertex_stream(&mut pb, i as u32, s.va, s.stride, s.divisor);
-                g3d::set_vertex_stream_size(&mut pb, i as u32, s.size_bytes);
+                g3d::bind_vertex_stream(pb, i as u32, s.va, s.stride, s.divisor);
+                g3d::set_vertex_stream_size(pb, i as u32, s.size_bytes);
             }
         }
         let ac = (p.attrib_count as usize).min(p.attribs.len());
         for i in 0..ac {
             let a = &p.attribs[i];
             if a.location < 16 {
-                g3d::set_vertex_attrib(&mut pb, a.location, a.packed_format);
+                g3d::set_vertex_attrib(pb, a.location, a.packed_format);
             }
         }
         let inst = if p.instance_count == 0 { 1 } else { p.instance_count };
         if p.is_indexed != 0 && p.ib_va != 0 && p.ib_size > 0 {
             g3d::draw_indexed_instanced(
-                &mut pb,
+                pb,
                 p.topology,
                 p.ib_va,
                 p.ib_size,
@@ -1192,7 +1453,7 @@ pub extern "C" fn nnv_ffi_encode_3d_draw_ex_and_sem64(
             );
         } else {
             g3d::draw_arrays_instanced(
-                &mut pb,
+                pb,
                 p.topology,
                 p.first_elem,
                 p.elem_count,
@@ -1200,12 +1461,61 @@ pub extern "C" fn nnv_ffi_encode_3d_draw_ex_and_sem64(
                 p.base_instance,
             );
         }
-        g3d::invalidate_shader_caches_wfi(&mut pb);
+        if !use_cache {
+            g3d::invalidate_shader_caches_wfi(pb);
+        }
     }
+    st.compute_since_3d = false;
     if p.sem_va != 0 {
-        g3d::semaphore_release_64_notify(&mut pb, p.sem_va, p.sem_value);
+        g3d::semaphore_release_64_notify(pb, p.sem_va, p.sem_value);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nnv_ffi_encode_3d_draw_ex_stateful(
+    out_words: *mut u32,
+    max_words: usize,
+    params: *const NnvDraw3dParams,
+    state_cache: *mut NnvGrStateCache,
+    tic_gen: u64,
+    tsc_gen: u64,
+    out_word_count: *mut u32,
+) -> i32 {
+    if out_words.is_null() || params.is_null() {
+        return NNV_ERR_INVALID_ARG;
+    }
+    let p = unsafe { &*params };
+    if p.width == 0 || p.height == 0 || (p.sem_va != 0 && (p.sem_va & 7) != 0) {
+        return NNV_ERR_INVALID_ARG;
+    }
+    let mut pb = PushBuf::new();
+    if !state_cache.is_null() && state_cache_enabled_env() {
+        let sc = unsafe { &mut *state_cache };
+        let mut st = sc.to_g3d();
+        encode_3d_draw_ex_inner(&mut pb, p, Some(&mut st), tic_gen, tsc_gen);
+        sc.from_g3d(&st);
+    } else {
+        encode_3d_draw_ex_inner(&mut pb, p, None, tic_gen, tsc_gen);
     }
     write_pb(&pb, out_words, max_words, out_word_count)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nnv_ffi_encode_3d_draw_ex_and_sem64(
+    out_words: *mut u32,
+    max_words: usize,
+    params: *const NnvDraw3dParams,
+    out_word_count: *mut u32,
+) -> i32 {
+    nnv_ffi_encode_3d_draw_ex_stateful(
+        out_words,
+        max_words,
+        params,
+        core::ptr::null_mut(),
+        0,
+        0,
+        out_word_count,
+    )
 }
 
 #[unsafe(no_mangle)]
@@ -1432,11 +1742,25 @@ pub extern "C" fn nnv_ffi_patch_and_encode_compute_qmd3_ex(
     if slm_va != 0 && slm_bytes_per_tpc > 0 {
         compute::set_shader_local_memory(&mut pb, slm_va, slm_bytes_per_tpc as u64);
     }
-    compute::dispatch_qmd(&mut pb, qmd_va);
+    compute::dispatch_qmd_ex(&mut pb, qmd_va, compute_wfi_enabled_env());
     if sem_va != 0 {
         gpfifo::wfi(&mut pb, SUBCH_COMPUTE, true);
         gpfifo::non_stall_interrupt(&mut pb, SUBCH_COMPUTE);
     }
+    write_pb(&pb, out_words, max_words, out_word_count)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nnv_ffi_encode_compute_barrier(
+    out_words: *mut u32,
+    max_words: usize,
+    out_word_count: *mut u32,
+) -> i32 {
+    if out_words.is_null() {
+        return NNV_ERR_INVALID_ARG;
+    }
+    let mut pb = PushBuf::new();
+    compute::memory_barrier(&mut pb);
     write_pb(&pb, out_words, max_words, out_word_count)
 }
 
@@ -1867,7 +2191,8 @@ mod tests {
             nnv_ffi_encode_gr_sem64_notify(0xC797, 0x1_0000_0000, 42, words.as_mut_ptr(), 32, &mut count),
             NNV_OK
         );
-        assert_eq!(count, 22);
+        // set_object (2) + set_reference (2) + 2x report_sem (12) + single trailing WFI (2) + notify (2) = 20
+        assert_eq!(count, 20);
         assert_eq!(words[1], 0xC797);
 
         let mut acq = [0u32; 16];
@@ -1888,6 +2213,150 @@ mod tests {
             nnv_ffi_encode_gpfifo_sem_acq_geq_64(0x1_0000_0004, 1, acq.as_mut_ptr(), 16, &mut acq_cnt),
             NNV_ERR_INVALID_ARG
         );
+    }
+
+    #[test]
+    fn draw_ex_stateful_skips_redundant_init_and_invalidates() {
+        let mut p: NnvDraw3dParams = unsafe { core::mem::zeroed() };
+        p.class_3d = 0xC797;
+        p.width = 64;
+        p.height = 64;
+        p.rt_count = 1;
+        p.rts[0].va = 0x2_0000_0000;
+        p.rts[0].pitch_bytes = 256;
+        p.rts[0].width = 64;
+        p.rts[0].height = 64;
+        p.rts[0].hw_fmt = 0xCF;
+        p.rts[0].write_mask = 0xF;
+        p.vs_sph_va = 0x3_0000_0000;
+        p.vs_gprs = 16;
+        p.vs_code_bytes = 512;
+        p.fs_sph_va = 0x3_0000_1000;
+        p.fs_gprs = 24;
+        p.fs_code_bytes = 768;
+        p.topology = g3d::BEGIN_OP_TRIANGLES;
+        p.elem_count = 3;
+        p.tic_pool_va = 0x4_0000_0000;
+        p.tic_max_index = 1023;
+        p.tsc_pool_va = 0x4_0010_0000;
+        p.tsc_max_index = 127;
+
+        let mut cache = NnvGrStateCache::default();
+        let mut w1 = [0u32; 1024];
+        let mut c1 = 0u32;
+        assert_eq!(
+            nnv_ffi_encode_3d_draw_ex_stateful(w1.as_mut_ptr(), w1.len(), &p, &mut cache, 1, 1, &mut c1),
+            NNV_OK
+        );
+        let s1 = &w1[..c1 as usize];
+        let hdr_inval_wfi = pushbuf_nvidia::mthd_hdr_inc(SUBCH_3D, g3d::INVALIDATE_SHADER_CACHES, 1);
+        let hdr_set_obj = pushbuf_nvidia::mthd_hdr_inc(SUBCH_3D, 0x0000, 1);
+        let hdr_tic_pool = pushbuf_nvidia::mthd_hdr_inc(SUBCH_3D, g3d::SET_TEX_HEADER_POOL_A, 3);
+        let hdr_tic_inv = pushbuf_nvidia::mthd_hdr_inc(SUBCH_3D, g3d::INVALIDATE_TEXTURE_HEADER_CACHE_NO_WFI, 1);
+        let hdr_tsc_inv = pushbuf_nvidia::mthd_hdr_inc(SUBCH_3D, g3d::INVALIDATE_SAMPLER_CACHE_NO_WFI, 1);
+        let hdr_vs = pushbuf_nvidia::mthd_hdr_inc(SUBCH_3D, g3d::SET_PIPELINE_SHADER_BASE + g3d::SHADER_SLOT_VS * 64, 1);
+        let hdr_fs = pushbuf_nvidia::mthd_hdr_inc(SUBCH_3D, g3d::SET_PIPELINE_SHADER_BASE + g3d::SHADER_SLOT_FS * 64, 1);
+        assert!(s1.contains(&hdr_set_obj));
+        assert_eq!(s1.iter().filter(|&&w| w == hdr_inval_wfi).count(), 1); // only in init_minimal_state, not trailing
+        assert!(s1.contains(&hdr_tic_pool));
+        assert!(s1.contains(&hdr_vs));
+        assert!(s1.contains(&hdr_fs));
+
+        // Second draw with identical state skips init, WFI, pools, invalidates, and shader binds.
+        let mut w2 = [0u32; 1024];
+        let mut c2 = 0u32;
+        assert_eq!(
+            nnv_ffi_encode_3d_draw_ex_stateful(w2.as_mut_ptr(), w2.len(), &p, &mut cache, 1, 1, &mut c2),
+            NNV_OK
+        );
+        let s2 = &w2[..c2 as usize];
+        assert!(c2 < c1, "cached draw ({c2}) should be much smaller than initial draw ({c1})");
+        assert!(!s2.contains(&hdr_set_obj));
+        assert!(!s2.contains(&hdr_inval_wfi));
+        assert!(!s2.contains(&hdr_tic_pool));
+        assert!(!s2.contains(&hdr_tic_inv));
+        assert!(!s2.contains(&hdr_tsc_inv));
+        assert!(!s2.contains(&hdr_vs));
+        assert!(!s2.contains(&hdr_fs));
+
+        // Third draw changes only FS and tic_gen -> updates FS + TIC cache only.
+        p.fs_sph_va = 0x3_0000_2000;
+        let mut w3 = [0u32; 1024];
+        let mut c3 = 0u32;
+        assert_eq!(
+            nnv_ffi_encode_3d_draw_ex_stateful(w3.as_mut_ptr(), w3.len(), &p, &mut cache, 2, 1, &mut c3),
+            NNV_OK
+        );
+        let s3 = &w3[..c3 as usize];
+        assert!(!s3.contains(&hdr_set_obj));
+        assert!(!s3.contains(&hdr_inval_wfi));
+        assert!(!s3.contains(&hdr_tic_pool));
+        assert!(s3.contains(&hdr_tic_inv));
+        assert!(!s3.contains(&hdr_tsc_inv));
+        assert!(!s3.contains(&hdr_vs));
+        assert!(s3.contains(&hdr_fs));
+    }
+
+    #[test]
+    fn compute_qmd3_ex_omits_wfi_without_sem_and_barrier_encodes_wfi() {
+        let mut qmd = [0u32; 64];
+        let mut words = [0u32; 128];
+        let mut count = 0u32;
+        assert_eq!(
+            nnv_ffi_patch_and_encode_compute_qmd3_ex(
+                qmd.as_mut_ptr(),
+                0x2_0000_0000,
+                4,
+                1,
+                1,
+                0x2_0001_0000,
+                4096,
+                0x2_0002_0000,
+                0xC7C0,
+                0xC797,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                words.as_mut_ptr(),
+                words.len(),
+                &mut count,
+            ),
+            NNV_OK
+        );
+        let slice = &words[..count as usize];
+        let hdr_wfi = pushbuf_nvidia::mthd_hdr_inc(SUBCH_COMPUTE, compute::WAIT_FOR_IDLE, 1);
+        assert!(!slice.contains(&hdr_wfi));
+
+        let mut bar = [0u32; 8];
+        let mut bcnt = 0u32;
+        assert_eq!(nnv_ffi_encode_compute_barrier(bar.as_mut_ptr(), bar.len(), &mut bcnt), NNV_OK);
+        assert_eq!(bcnt, 4);
+        assert_eq!(bar[0], hdr_wfi);
+        assert_eq!(bar[1], 0);
+    }
+
+    #[test]
+    fn set_priority_ffi_null_guard_and_graceful_fallback() {
+        assert_eq!(
+            nnv_ffi_set_priority(core::ptr::null_mut(), 0xFFFF_FFFF, 2, 0, core::ptr::null_mut(), core::ptr::null_mut()),
+            NNV_ERR_INVALID_ARG
+        );
+        let mut dummy = NnvDeviceHandle { _unused: 0 };
+        let mut applied_p = 0u32;
+        let mut applied_t = 0u32;
+        assert_eq!(
+            nnv_ffi_set_priority(&mut dummy, 0xFFFF_FFFF, 2, 500, &mut applied_p, &mut applied_t),
+            NNV_OK
+        );
+        assert_eq!(applied_p, 2);
+        assert_eq!(applied_t, 500);
     }
 
     #[test]

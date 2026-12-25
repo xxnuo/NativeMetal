@@ -29,6 +29,11 @@ pub const NNV_SEL_IMPORT_USER_RANGE: u32 = 9;
 pub const NNV_SEL_SYNC_BO: u32 = 10;
 pub const NNV_SEL_DEBUG_LOG: u32 = 11;
 pub const NNV_SEL_WAIT_SEM: u32 = 12;
+pub const NNV_SEL_SET_PRIORITY: u32 = 13;
+
+pub const NNV_PRIO_LOW: u32 = 0;
+pub const NNV_PRIO_MEDIUM: u32 = 1;
+pub const NNV_PRIO_HIGH: u32 = 2;
 
 pub const NATIVE_NV_OPEN_TYPE_METAL: u32 = 0x4E56;
 pub const NATIVE_NV_BO_MEM_TYPE_FLAG: u32 = 0x8000_0000;
@@ -307,6 +312,25 @@ pub struct NativeNvidiaWaitSemResp {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct NativeNvidiaSetPriorityReq {
+    pub hdr: NativeNvidiaHeader,
+    pub channel_id: u32,      // 0xFFFF_FFFF = all channels of client + default for new channels
+    pub priority: u32,
+    pub timeslice_us: u32,    // 0 = kernel default for priority
+    pub reserved: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct NativeNvidiaSetPriorityResp {
+    pub status: i32,
+    pub applied_priority: u32,
+    pub applied_timeslice_us: u32,
+    pub reserved: u32,
+}
+
+#[repr(C)]
 #[derive(Clone, Copy)]
 pub struct NativeNvidiaFencePage {
     pub magic: u32,
@@ -414,6 +438,10 @@ const _: () = {
     assert!(size_of::<NativeNvidiaWaitSemReq>() <= NATIVE_NV_MIG_MAX_BYTES);
     assert!(size_of::<NativeNvidiaWaitSemResp>() == 16);
     assert!(size_of::<NativeNvidiaWaitSemResp>() <= NATIVE_NV_MIG_MAX_BYTES);
+    assert!(size_of::<NativeNvidiaSetPriorityReq>() == 32);
+    assert!(size_of::<NativeNvidiaSetPriorityReq>() <= NATIVE_NV_MIG_MAX_BYTES);
+    assert!(size_of::<NativeNvidiaSetPriorityResp>() == 16);
+    assert!(size_of::<NativeNvidiaSetPriorityResp>() <= NATIVE_NV_MIG_MAX_BYTES);
     assert!(size_of::<NativeNvidiaFencePage>() == 4096);
     assert!(size_of::<NgpMode>() == 40);
     assert!(size_of::<NgpPresent>() == 32);

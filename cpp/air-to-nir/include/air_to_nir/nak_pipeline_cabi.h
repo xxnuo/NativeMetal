@@ -183,6 +183,16 @@ NmAirStatus      nm_nak_compile_cached_linked(NmNakCompiler *compiler,
                                               NmNakCompiledShader *out_shader,
                                               int *out_cache_hit);
 
+/* Same as nm_nak_compile_cached_linked(), reusing a caller-precomputed key to avoid hashing twice. */
+NmAirStatus      nm_nak_compile_cached_linked_with_key(NmNakCompiler *compiler,
+                                                       const char *cache_dir,
+                                                       const NmAirCompileRequest *req,
+                                                       const NmNakVaryingLink *vs_out_varyings,
+                                                       uint32_t vs_out_varying_count,
+                                                       const NmAirCacheKey *precomputed_key,
+                                                       NmNakCompiledShader *out_shader,
+                                                       int *out_cache_hit);
+
 #ifdef __cplusplus
 }
 #endif

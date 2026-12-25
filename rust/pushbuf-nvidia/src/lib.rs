@@ -686,12 +686,159 @@ pub mod compute {
         );
     }
 
-    pub fn dispatch_qmd(pb: &mut PushBuf, qmd_va: u64) {
+    pub fn dispatch_qmd_ex(pb: &mut PushBuf, qmd_va: u64, wait_for_idle: bool) {
         assert_eq!(qmd_va & 0xFF, 0, "QMD address must be 256B aligned");
         pb.mthd1(SUBCH_COMPUTE, INVALIDATE_SHADER_CACHES_NO_WFI, (1 << 0) | (1 << 4) | (1 << 12));
         pb.mthd1(SUBCH_COMPUTE, SEND_PCAS_A, (qmd_va >> 8) as u32);
         pb.immd(SUBCH_COMPUTE, SEND_SIGNALING_PCAS2_B, PCAS2_INVALIDATE_COPY_SCHEDULE);
+        if wait_for_idle {
+            pb.mthd1(SUBCH_COMPUTE, WAIT_FOR_IDLE, 0);
+        }
+    }
+
+    pub fn dispatch_qmd(pb: &mut PushBuf, qmd_va: u64) {
+        dispatch_qmd_ex(pb, qmd_va, false);
+    }
+
+    pub fn memory_barrier(pb: &mut PushBuf) {
         pb.mthd1(SUBCH_COMPUTE, WAIT_FOR_IDLE, 0);
+        pb.mthd1(SUBCH_COMPUTE, INVALIDATE_SHADER_CACHES_NO_WFI, (1 << 0) | (1 << 4) | (1 << 12));
+    }
+
+    /// Per-batch 3D register dirty tracker to skip redundant `init_minimal_state`,
+    /// `INVALIDATE_SHADER_CACHES`, shader binds, and TIC/TSC cache invalidates within a GR batch.
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub struct GrBatchState {
+        pub initialized: bool,
+        pub class_3d: u32,
+        pub tic_pool_va: u64,
+        pub tsc_pool_va: u64,
+        pub tic_max_index: u32,
+        pub tsc_max_index: u32,
+        pub tic_gen: u64,
+        pub tsc_gen: u64,
+        pub slm_va: u64,
+        pub slm_total_bytes: u64,
+        pub slm_bytes_per_warp: u32,
+        pub zero_va: u64,
+        pub vs_sph_va: u64,
+        pub vs_gprs: u32,
+        pub vs_code_bytes: u32,
+        pub fs_sph_va: u64,
+        pub fs_gprs: u32,
+        pub fs_code_bytes: u32,
+        pub blend_const: [u32; 4],
+        pub blend_const_valid: bool,
+        pub cull_mode: u32,
+        pub front_face_ccw: bool,
+        pub cull_valid: bool,
+        pub depth_clip_mode: u32,
+        pub depth_clip_valid: bool,
+        pub depth_bias: [u32; 3],
+        pub depth_bias_valid: bool,
+        pub compute_since_3d: bool,
+    }
+
+    impl GrBatchState {
+        pub const fn new() -> Self {
+            Self {
+                initialized: false,
+                class_3d: 0,
+                tic_pool_va: 0,
+                tsc_pool_va: 0,
+                tic_max_index: 0,
+                tsc_max_index: 0,
+                tic_gen: 0,
+                tsc_gen: 0,
+                slm_va: 0,
+                slm_total_bytes: 0,
+                slm_bytes_per_warp: 0,
+                zero_va: 0,
+                vs_sph_va: 0,
+                vs_gprs: 0,
+                vs_code_bytes: 0,
+                fs_sph_va: 0,
+                fs_gprs: 0,
+                fs_code_bytes: 0,
+                blend_const: [0; 4],
+                blend_const_valid: false,
+                cull_mode: 0,
+                front_face_ccw: false,
+                cull_valid: false,
+                depth_clip_mode: 0,
+                depth_clip_valid: false,
+                depth_bias: [0; 3],
+                depth_bias_valid: false,
+                compute_since_3d: false,
+            }
+        }
+
+        pub fn reset(&mut self) {
+            *self = Self::new();
+        }
+
+        pub fn mark_compute_dispatched(&mut self) {
+            self.compute_since_3d = true;
+            // Compute shares SLM window/base configuration with 3D; force re-check on return to 3D.
+            self.slm_va = 0;
+            self.slm_total_bytes = 0;
+            self.slm_bytes_per_warp = 0;
+        }
+    }
+
+    pub fn invalidate_tic_cache_no_wfi(pb: &mut PushBuf) {
+        pb.mthd1(SUBCH_3D, INVALIDATE_TEXTURE_HEADER_CACHE_NO_WFI, 0);
+        pb.mthd1(SUBCH_3D, INVALIDATE_TEXTURE_DATA_CACHE_NO_WFI, 0);
+    }
+
+    pub fn invalidate_tsc_cache_no_wfi(pb: &mut PushBuf) {
+        pb.mthd1(SUBCH_3D, INVALIDATE_SAMPLER_CACHE_NO_WFI, 0);
+    }
+
+    /// Bind TIC/TSC pools only when the pool base/limit changed, and invalidate only the
+    /// cache whose generation counter actually advanced since the previous draw in the batch.
+    pub fn bind_tex_pools_cached(
+        pb: &mut PushBuf,
+        state: &mut GrBatchState,
+        tic_pool_va: u64,
+        max_tic_idx: u32,
+        tic_gen: u64,
+        tsc_pool_va: u64,
+        max_tsc_idx: u32,
+        tsc_gen: u64,
+    ) {
+        assert_eq!(tic_pool_va & 0xFFF, 0, "TIC pool VA must be 4K aligned");
+        assert_eq!(tsc_pool_va & 0xFFF, 0, "TSC pool VA must be 4K aligned");
+        let tic_pool_changed = state.tic_pool_va != tic_pool_va || state.tic_max_index != max_tic_idx;
+        let tsc_pool_changed = state.tsc_pool_va != tsc_pool_va || state.tsc_max_index != max_tsc_idx;
+        let tic_dirty = tic_pool_changed || state.tic_gen != tic_gen || state.compute_since_3d;
+        let tsc_dirty = tsc_pool_changed || state.tsc_gen != tsc_gen || state.compute_since_3d;
+        if tic_pool_changed {
+            pb.inc(
+                SUBCH_3D,
+                SET_TEX_HEADER_POOL_A,
+                &[(tic_pool_va >> 32) as u32, tic_pool_va as u32, max_tic_idx],
+            );
+            state.tic_pool_va = tic_pool_va;
+            state.tic_max_index = max_tic_idx;
+        }
+        if tic_dirty {
+            invalidate_tic_cache_no_wfi(pb);
+            state.tic_gen = tic_gen;
+        }
+        if tsc_pool_changed {
+            pb.inc(
+                SUBCH_3D,
+                SET_TEX_SAMPLER_POOL_A,
+                &[(tsc_pool_va >> 32) as u32, tsc_pool_va as u32, max_tsc_idx],
+            );
+            state.tsc_pool_va = tsc_pool_va;
+            state.tsc_max_index = max_tsc_idx;
+        }
+        if tsc_dirty {
+            invalidate_tsc_cache_no_wfi(pb);
+            state.tsc_gen = tsc_gen;
+        }
     }
 
     pub fn bind_tex_pools(
@@ -1318,6 +1465,142 @@ pub mod g3d {
         pb.mthd1(SUBCH_3D, INVALIDATE_SHADER_CACHES_NO_WFI, (1 << 0) | (1 << 4) | (1 << 12));
     }
 
+    /// Per-batch 3D register dirty tracker to skip redundant `init_minimal_state`,
+    /// `INVALIDATE_SHADER_CACHES`, shader binds, and TIC/TSC cache invalidates within a GR batch.
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub struct GrBatchState {
+        pub initialized: bool,
+        pub class_3d: u32,
+        pub tic_pool_va: u64,
+        pub tsc_pool_va: u64,
+        pub tic_max_index: u32,
+        pub tsc_max_index: u32,
+        pub tic_gen: u64,
+        pub tsc_gen: u64,
+        pub slm_va: u64,
+        pub slm_total_bytes: u64,
+        pub slm_bytes_per_warp: u32,
+        pub zero_va: u64,
+        pub vs_sph_va: u64,
+        pub vs_gprs: u32,
+        pub vs_code_bytes: u32,
+        pub fs_sph_va: u64,
+        pub fs_gprs: u32,
+        pub fs_code_bytes: u32,
+        pub blend_const: [u32; 4],
+        pub blend_const_valid: bool,
+        pub cull_mode: u32,
+        pub front_face_ccw: bool,
+        pub cull_valid: bool,
+        pub depth_clip_mode: u32,
+        pub depth_clip_valid: bool,
+        pub depth_bias: [u32; 3],
+        pub depth_bias_valid: bool,
+        pub compute_since_3d: bool,
+    }
+
+    impl GrBatchState {
+        pub const fn new() -> Self {
+            Self {
+                initialized: false,
+                class_3d: 0,
+                tic_pool_va: 0,
+                tsc_pool_va: 0,
+                tic_max_index: 0,
+                tsc_max_index: 0,
+                tic_gen: 0,
+                tsc_gen: 0,
+                slm_va: 0,
+                slm_total_bytes: 0,
+                slm_bytes_per_warp: 0,
+                zero_va: 0,
+                vs_sph_va: 0,
+                vs_gprs: 0,
+                vs_code_bytes: 0,
+                fs_sph_va: 0,
+                fs_gprs: 0,
+                fs_code_bytes: 0,
+                blend_const: [0; 4],
+                blend_const_valid: false,
+                cull_mode: 0,
+                front_face_ccw: false,
+                cull_valid: false,
+                depth_clip_mode: 0,
+                depth_clip_valid: false,
+                depth_bias: [0; 3],
+                depth_bias_valid: false,
+                compute_since_3d: false,
+            }
+        }
+
+        pub fn reset(&mut self) {
+            *self = Self::new();
+        }
+
+        pub fn mark_compute_dispatched(&mut self) {
+            self.compute_since_3d = true;
+            // Compute shares SLM window/base configuration with 3D; force re-check on return to 3D.
+            self.slm_va = 0;
+            self.slm_total_bytes = 0;
+            self.slm_bytes_per_warp = 0;
+        }
+    }
+
+    pub fn invalidate_tic_cache_no_wfi(pb: &mut PushBuf) {
+        pb.mthd1(SUBCH_3D, INVALIDATE_TEXTURE_HEADER_CACHE_NO_WFI, 0);
+        pb.mthd1(SUBCH_3D, INVALIDATE_TEXTURE_DATA_CACHE_NO_WFI, 0);
+    }
+
+    pub fn invalidate_tsc_cache_no_wfi(pb: &mut PushBuf) {
+        pb.mthd1(SUBCH_3D, INVALIDATE_SAMPLER_CACHE_NO_WFI, 0);
+    }
+
+    /// Bind TIC/TSC pools only when the pool base/limit changed, and invalidate only the
+    /// cache whose generation counter actually advanced since the previous draw in the batch.
+    pub fn bind_tex_pools_cached(
+        pb: &mut PushBuf,
+        state: &mut GrBatchState,
+        tic_pool_va: u64,
+        max_tic_idx: u32,
+        tic_gen: u64,
+        tsc_pool_va: u64,
+        max_tsc_idx: u32,
+        tsc_gen: u64,
+    ) {
+        assert_eq!(tic_pool_va & 0xFFF, 0, "TIC pool VA must be 4K aligned");
+        assert_eq!(tsc_pool_va & 0xFFF, 0, "TSC pool VA must be 4K aligned");
+        let tic_pool_changed = state.tic_pool_va != tic_pool_va || state.tic_max_index != max_tic_idx;
+        let tsc_pool_changed = state.tsc_pool_va != tsc_pool_va || state.tsc_max_index != max_tsc_idx;
+        let tic_dirty = tic_pool_changed || state.tic_gen != tic_gen || state.compute_since_3d;
+        let tsc_dirty = tsc_pool_changed || state.tsc_gen != tsc_gen || state.compute_since_3d;
+        if tic_pool_changed {
+            pb.inc(
+                SUBCH_3D,
+                SET_TEX_HEADER_POOL_A,
+                &[(tic_pool_va >> 32) as u32, tic_pool_va as u32, max_tic_idx],
+            );
+            state.tic_pool_va = tic_pool_va;
+            state.tic_max_index = max_tic_idx;
+        }
+        if tic_dirty {
+            invalidate_tic_cache_no_wfi(pb);
+            state.tic_gen = tic_gen;
+        }
+        if tsc_pool_changed {
+            pb.inc(
+                SUBCH_3D,
+                SET_TEX_SAMPLER_POOL_A,
+                &[(tsc_pool_va >> 32) as u32, tsc_pool_va as u32, max_tsc_idx],
+            );
+            state.tsc_pool_va = tsc_pool_va;
+            state.tsc_max_index = max_tsc_idx;
+        }
+        if tsc_dirty {
+            invalidate_tsc_cache_no_wfi(pb);
+            state.tsc_gen = tsc_gen;
+        }
+    }
+
     pub fn bind_tex_pools(
         pb: &mut PushBuf,
         tic_pool_va: u64,
@@ -1632,8 +1915,9 @@ pub mod g3d {
     }
 
     /// Release 64-bit 3D semaphore, then host WFI + `NON_STALL_INTERRUPT` to wake kernel waiters.
+    /// `NVC56F_SET_REFERENCE` already acts as WFI + SYS_MEMBAR on Ampere (`nvk`), so a single
+    /// trailing `WFI(SCOPE_ALL)` suffices to ensure the 64-bit semaphore write lands before the IRQ.
     pub fn semaphore_release_64_notify(pb: &mut PushBuf, sem_va: u64, value: u64) {
-        gpfifo::wfi(pb, SUBCH_3D, true);
         gpfifo::set_reference(pb, SUBCH_3D, 0);
         semaphore_release_64(pb, sem_va, value);
         gpfifo::wfi(pb, SUBCH_3D, true);
@@ -2658,17 +2942,65 @@ mod tests {
         let mut pb_3d = PushBuf::new();
         g3d::semaphore_release_64_notify(&mut pb_3d, 0x2_0000_0020, 99);
         let gw = pb_3d.words();
-        assert_eq!(gw.len(), 20);
-        assert_eq!(gw[0], mthd_hdr_inc(SUBCH_3D, gpfifo::WFI, 1));
-        assert_eq!(gw[2], mthd_hdr_inc(SUBCH_3D, gpfifo::SET_REFERENCE, 1));
-        assert_eq!(gw[16], mthd_hdr_inc(SUBCH_3D, gpfifo::WFI, 1));
-        assert_eq!(gw[17], gpfifo::WFI_SCOPE_ALL);
-        assert_eq!(gw[18], 0x2001_0008);
-        assert_eq!(gw[19], 0);
+        assert_eq!(gw.len(), 18);
+        assert_eq!(gw[0], mthd_hdr_inc(SUBCH_3D, gpfifo::SET_REFERENCE, 1));
+        assert_eq!(gw[1], 0);
+        assert_eq!(gw[14], mthd_hdr_inc(SUBCH_3D, gpfifo::WFI, 1));
+        assert_eq!(gw[15], gpfifo::WFI_SCOPE_ALL);
+        assert_eq!(gw[16], 0x2001_0008);
+        assert_eq!(gw[17], 0);
 
         let mut pb_inval = PushBuf::new();
         gpfifo::l2_sysmem_invalidate(&mut pb_inval, SUBCH_3D);
         let iw = pb_inval.words();
         assert_eq!(iw, &[mthd_hdr_inc(SUBCH_3D, gpfifo::MEM_OP_A, 4), 0, 0, 0, gpfifo::MEM_OP_L2_SYSMEM_INVALIDATE << 27]);
+    }
+
+    #[test]
+    fn compute_dispatch_omits_wfi_by_default() {
+        let mut pb_fast = PushBuf::new();
+        compute::dispatch_qmd(&mut pb_fast, 0x1_0000_0100);
+        let fw = pb_fast.words();
+        assert!(!fw.windows(2).any(|s| s[0] == mthd_hdr_inc(SUBCH_COMPUTE, compute::WAIT_FOR_IDLE, 1)));
+
+        let mut pb_wfi = PushBuf::new();
+        compute::dispatch_qmd_ex(&mut pb_wfi, 0x1_0000_0100, true);
+        let ww = pb_wfi.words();
+        assert!(ww.windows(2).any(|s| s[0] == mthd_hdr_inc(SUBCH_COMPUTE, compute::WAIT_FOR_IDLE, 1) && s[1] == 0));
+
+        let mut pb_bar = PushBuf::new();
+        compute::memory_barrier(&mut pb_bar);
+        let bw = pb_bar.words();
+        assert_eq!(bw[0], mthd_hdr_inc(SUBCH_COMPUTE, compute::WAIT_FOR_IDLE, 1));
+        assert_eq!(bw[1], 0);
+        assert_eq!(bw[2], mthd_hdr_inc(SUBCH_COMPUTE, compute::INVALIDATE_SHADER_CACHES_NO_WFI, 1));
+    }
+
+    #[test]
+    fn gr_batch_state_tex_pool_dirty_tracking() {
+        let mut st = g3d::GrBatchState::new();
+        let mut pb1 = PushBuf::new();
+        g3d::bind_tex_pools_cached(&mut pb1, &mut st, 0x1000_0000, 1023, 1, 0x1020_0000, 127, 1);
+        assert!(pb1.words().iter().any(|&w| w == mthd_hdr_inc(SUBCH_3D, g3d::SET_TEX_HEADER_POOL_A, 3)));
+        assert!(pb1.words().iter().any(|&w| w == mthd_hdr_inc(SUBCH_3D, g3d::INVALIDATE_TEXTURE_HEADER_CACHE_NO_WFI, 1)));
+        assert!(pb1.words().iter().any(|&w| w == mthd_hdr_inc(SUBCH_3D, g3d::INVALIDATE_SAMPLER_CACHE_NO_WFI, 1)));
+
+        // Unchanged pools & generations emit nothing.
+        let mut pb2 = PushBuf::new();
+        g3d::bind_tex_pools_cached(&mut pb2, &mut st, 0x1000_0000, 1023, 1, 0x1020_0000, 127, 1);
+        assert!(pb2.words().is_empty());
+
+        // Only TIC generation changed -> only TIC/data cache invalidated, no pool rebind, no TSC invalidation.
+        let mut pb3 = PushBuf::new();
+        g3d::bind_tex_pools_cached(&mut pb3, &mut st, 0x1000_0000, 1023, 2, 0x1020_0000, 127, 1);
+        assert!(!pb3.words().iter().any(|&w| w == mthd_hdr_inc(SUBCH_3D, g3d::SET_TEX_HEADER_POOL_A, 3)));
+        assert!(pb3.words().iter().any(|&w| w == mthd_hdr_inc(SUBCH_3D, g3d::INVALIDATE_TEXTURE_HEADER_CACHE_NO_WFI, 1)));
+        assert!(!pb3.words().iter().any(|&w| w == mthd_hdr_inc(SUBCH_3D, g3d::INVALIDATE_SAMPLER_CACHE_NO_WFI, 1)));
+
+        // Only TSC generation changed -> only sampler cache invalidated.
+        let mut pb4 = PushBuf::new();
+        g3d::bind_tex_pools_cached(&mut pb4, &mut st, 0x1000_0000, 1023, 2, 0x1020_0000, 127, 2);
+        assert!(!pb4.words().iter().any(|&w| w == mthd_hdr_inc(SUBCH_3D, g3d::INVALIDATE_TEXTURE_HEADER_CACHE_NO_WFI, 1)));
+        assert!(pb4.words().iter().any(|&w| w == mthd_hdr_inc(SUBCH_3D, g3d::INVALIDATE_SAMPLER_CACHE_NO_WFI, 1)));
     }
 }

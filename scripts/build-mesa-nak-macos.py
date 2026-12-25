@@ -158,6 +158,55 @@ def write_arm64e_cross_files(stub_dir: pathlib.Path, bin_dir: pathlib.Path, sysr
     return cross_file
 
 
+def apply_uma_weakstore_patch(mesa_src: pathlib.Path) -> None:
+    """Relax plain non-coherent/non-volatile global stores in NAK from strong.gpu to weak STG.E.
+
+    On UMA (shared system RAM), strong.gpu global stores incur ~70-100 ns extra latency per
+    threadgroup. Coherent/volatile stores stay strong.gpu, and setting NVMTL_NAK_STRONG_STORES=1
+    at runtime restores strong.gpu globally.
+    """
+    from_nir = mesa_src / "src" / "nouveau" / "compiler" / "nak" / "from_nir.rs"
+    if not from_nir.is_file():
+        return
+    text = from_nir.read_text()
+    marker = "NVMTL_NAK_STRONG_STORES"
+    if marker in text:
+        return
+    old = """            nir_intrinsic_store_global_nv => {
+                let data = self.get_src(&srcs[0]);
+                let size_B =
+                    (srcs[0].bit_size() / 8) * srcs[0].num_components();
+                assert!(u32::from(size_B) <= intrin.align());
+                let access = MemAccess {
+                    mem_type: MemType::from_size(size_B, false),
+                    space: MemSpace::Global(MemAddrType::A64),
+                    order: MemOrder::Strong(MemScope::GPU),"""
+    new = """            nir_intrinsic_store_global_nv => {
+                let data = self.get_src(&srcs[0]);
+                let size_B =
+                    (srcs[0].bit_size() / 8) * srcs[0].num_components();
+                assert!(u32::from(size_B) <= intrin.align());
+                static STRONG_STORES: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                let strong_stores = *STRONG_STORES.get_or_init(|| {
+                    std::env::var_os("NVMTL_NAK_STRONG_STORES").is_some_and(|v| v != "0")
+                });
+                let store_order = if !strong_stores
+                    && (intrin.access() & (ACCESS_COHERENT | ACCESS_VOLATILE)) == 0
+                {
+                    MemOrder::Weak
+                } else {
+                    MemOrder::Strong(MemScope::GPU)
+                };
+                let access = MemAccess {
+                    mem_type: MemType::from_size(size_B, false),
+                    space: MemSpace::Global(MemAddrType::A64),
+                    order: store_order,"""
+    if text.count(old) != 1:
+        raise SystemExit(f"unable to apply UMA weakstore patch to {from_nir} (matches={text.count(old)})")
+    from_nir.write_text(text.replace(old, new, 1))
+    print(f"PATCHED: UMA weakstore (STG.E) in {from_nir}")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--mesa-src", type=pathlib.Path, required=True)
@@ -167,9 +216,12 @@ def main() -> int:
     parser.add_argument("--ninja", type=str, default="ninja")
     parser.add_argument("--macos-min", type=str, default="27.0")
     parser.add_argument("--arch", choices=["arm64", "arm64e"], default="arm64")
+    parser.add_argument("--no-weakstore", action="store_true", help="Skip UMA weakstore STG.E patch")
     args = parser.parse_args()
 
     mesa_src = args.mesa_src.resolve()
+    if not args.no_weakstore:
+        apply_uma_weakstore_patch(mesa_src)
     build_dir = args.build_dir.resolve()
     stub_dir = args.stub_dir.resolve()
     pc_dir = stub_dir / "pkgconfig"

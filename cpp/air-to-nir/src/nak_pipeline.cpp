@@ -3633,20 +3633,28 @@ NmAirStatus nm_nak_compile_cached(NmNakCompiler *compiler,
     return nm_nak_compile_cached_linked(compiler, cache_dir, req, nullptr, 0u, out_shader, out_cache_hit);
 }
 
-NmAirStatus nm_nak_compile_cached_linked(NmNakCompiler *compiler,
-                                         const char *cache_dir,
-                                         const NmAirCompileRequest *req,
-                                         const NmNakVaryingLink *vs_out_varyings,
-                                         uint32_t vs_out_varying_count,
-                                         NmNakCompiledShader *out_shader,
-                                         int *out_cache_hit) {
+NmAirStatus nm_nak_compile_cached_linked_with_key(NmNakCompiler *compiler,
+                                                  const char *cache_dir,
+                                                  const NmAirCompileRequest *req,
+                                                  const NmNakVaryingLink *vs_out_varyings,
+                                                  uint32_t vs_out_varying_count,
+                                                  const NmAirCacheKey *precomputed_key,
+                                                  NmNakCompiledShader *out_shader,
+                                                  int *out_cache_hit) {
     if (out_cache_hit) *out_cache_hit = 0;
     if (!compiler || !req || !out_shader) return NM_AIR_ERR_INVALID_ARGUMENT;
     const bool bypass = (req->flags & (NM_AIR_FLAG_CAPTURE_DISASM | NM_AIR_FLAG_CAPTURE_NIR)) != 0;
     NmAirCacheKey key{};
-    const bool have_key = cache_dir && cache_dir[0] && !bypass &&
-                          nm_nak_cache_compute_key_linked(compiler->chip_id, req,
-                                                          vs_out_varyings, vs_out_varying_count, &key) == NM_AIR_OK;
+    bool have_key = false;
+    if (cache_dir && cache_dir[0] && !bypass) {
+        if (precomputed_key) {
+            key = *precomputed_key;
+            have_key = true;
+        } else {
+            have_key = nm_nak_cache_compute_key_linked(compiler->chip_id, req,
+                                                       vs_out_varyings, vs_out_varying_count, &key) == NM_AIR_OK;
+        }
+    }
     if (have_key && nm_nak_cache_load(cache_dir, compiler->chip_id, &key, out_shader) == NM_AIR_CACHE_HIT) {
         if (out_cache_hit) *out_cache_hit = 1;
         return NM_AIR_OK;
@@ -3656,6 +3664,18 @@ NmAirStatus nm_nak_compile_cached_linked(NmNakCompiler *compiler,
         (void)nm_nak_cache_store(cache_dir, &key, out_shader);
     }
     return st;
+}
+
+NmAirStatus nm_nak_compile_cached_linked(NmNakCompiler *compiler,
+                                         const char *cache_dir,
+                                         const NmAirCompileRequest *req,
+                                         const NmNakVaryingLink *vs_out_varyings,
+                                         uint32_t vs_out_varying_count,
+                                         NmNakCompiledShader *out_shader,
+                                         int *out_cache_hit) {
+    return nm_nak_compile_cached_linked_with_key(compiler, cache_dir, req,
+                                                 vs_out_varyings, vs_out_varying_count,
+                                                 nullptr, out_shader, out_cache_hit);
 }
 
 } // extern "C"

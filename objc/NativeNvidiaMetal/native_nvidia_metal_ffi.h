@@ -114,12 +114,24 @@ int32_t nnv_ffi_wait_fence(
     uint64_t target_value,
     uint32_t timeout_ms,
     uint64_t *out_completed);
+#define NNV_PRIO_LOW          0U
+#define NNV_PRIO_MEDIUM       1U
+#define NNV_PRIO_HIGH         2U
+#define NNV_PRIO_ALL_CHANNELS 0xFFFFFFFFU
+
 int32_t nnv_ffi_wait_sem(
     NnvDeviceHandle *dev,
     uint32_t bo_handle,
     uint64_t offset,
     uint64_t target,
     uint64_t timeout_ns);
+int32_t nnv_ffi_set_priority(
+    NnvDeviceHandle *dev,
+    uint32_t channel_id,
+    uint32_t priority,
+    uint32_t timeslice_us,
+    uint32_t *out_applied_priority,
+    uint32_t *out_applied_timeslice_us);
 
 int32_t nnv_ffi_encode_ce_copy_and_sem64(
     uint32_t *out_words,
@@ -369,6 +381,47 @@ typedef struct NnvDraw3dParams {
     NnvZtTargetDesc zt;
 } NnvDraw3dParams;
 
+typedef struct NnvGrStateCache {
+    uint32_t initialized;
+    uint32_t class_3d;
+    uint64_t tic_pool_va;
+    uint64_t tsc_pool_va;
+    uint32_t tic_max_index;
+    uint32_t tsc_max_index;
+    uint64_t tic_gen;
+    uint64_t tsc_gen;
+    uint64_t slm_va;
+    uint64_t slm_total_bytes;
+    uint32_t slm_bytes_per_warp;
+    uint32_t reserved0;
+    uint64_t zero_va;
+    uint64_t vs_sph_va;
+    uint32_t vs_gprs;
+    uint32_t vs_code_bytes;
+    uint64_t fs_sph_va;
+    uint32_t fs_gprs;
+    uint32_t fs_code_bytes;
+    uint32_t blend_const[4];
+    uint32_t blend_const_valid;
+    uint32_t cull_mode;
+    uint32_t front_face_ccw;
+    uint32_t cull_valid;
+    uint32_t depth_clip_mode;
+    uint32_t depth_clip_valid;
+    uint32_t depth_bias[3];
+    uint32_t depth_bias_valid;
+    uint32_t compute_since_3d;
+    uint32_t reserved1;
+} NnvGrStateCache;
+
+int32_t nnv_ffi_encode_3d_draw_ex_stateful(
+    uint32_t *out_words,
+    size_t max_words,
+    const NnvDraw3dParams *params,
+    NnvGrStateCache *state_cache,
+    uint64_t tic_gen,
+    uint64_t tsc_gen,
+    uint32_t *out_word_count);
 int32_t nnv_ffi_encode_3d_draw_ex_and_sem64(
     uint32_t *out_words,
     size_t max_words,
@@ -473,6 +526,10 @@ int32_t nnv_ffi_patch_and_encode_compute_qmd3_ex(
     uint32_t tsc_max_index,
     uint64_t sem_va,
     uint64_t sem_value,
+    uint32_t *out_words,
+    size_t max_words,
+    uint32_t *out_word_count);
+int32_t nnv_ffi_encode_compute_barrier(
     uint32_t *out_words,
     size_t max_words,
     uint32_t *out_word_count);

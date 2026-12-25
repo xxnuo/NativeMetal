@@ -563,6 +563,47 @@ impl<T: NvidiaXnuTransport> NvidiaXnuDevice<T> {
         Ok(resp.completed_value)
     }
 
+    /// Set scheduling priority (and optional timeslice in microseconds, 0 = kernel default)
+    /// for a channel or all channels (`0xFFFF_FFFF`) of this client.
+    pub fn set_priority(
+        &mut self,
+        channel_id: u32,
+        priority: u32,
+        timeslice_us: u32,
+    ) -> Result<NativeNvidiaSetPriorityResp, XnuNvidiaError> {
+        let req = NativeNvidiaSetPriorityReq {
+            hdr: NativeNvidiaHeader::new(
+                NNV_SEL_SET_PRIORITY,
+                core::mem::size_of::<NativeNvidiaSetPriorityReq>(),
+            ),
+            channel_id,
+            priority,
+            timeslice_us,
+            reserved: 0,
+        };
+        let mut resp = NativeNvidiaSetPriorityResp {
+            status: 0,
+            applied_priority: 0,
+            applied_timeslice_us: 0,
+            reserved: 0,
+        };
+        let got = self.transport.call_struct_method(
+            NNV_SEL_SET_PRIORITY,
+            as_bytes(&req),
+            as_bytes_mut(&mut resp),
+        )?;
+        if got < core::mem::size_of::<NativeNvidiaSetPriorityResp>() {
+            return Err(XnuNvidiaError::ShortReply {
+                expected: core::mem::size_of::<NativeNvidiaSetPriorityResp>(),
+                got,
+            });
+        }
+        if resp.status != NNV_OK {
+            return Err(XnuNvidiaError::AbiStatus(resp.status));
+        }
+        Ok(resp)
+    }
+
     /// Block in the kernel via GA10B non-stall IRQ until the 64-bit semaphore at
     /// `(bo_handle, offset_bytes)` reaches `target_value` or `timeout_ns` expires.
     /// Returns `Err(XnuNvidiaError::AbiStatus(NNV_ERR_UNSUPPORTED))` when disabled
@@ -1330,6 +1371,30 @@ mod tests {
                     output[..b.len()].copy_from_slice(b);
                     Ok(b.len())
                 }
+                NNV_SEL_SET_PRIORITY => {
+                    assert_eq!(input.len(), 32);
+                    let req = unsafe { core::ptr::read_unaligned(input.as_ptr().cast::<NativeNvidiaSetPriorityReq>()) };
+                    assert_eq!(req.hdr.selector, NNV_SEL_SET_PRIORITY);
+                    assert_eq!(req.hdr.struct_size, 32);
+                    let r = if req.priority > NNV_PRIO_HIGH {
+                        NativeNvidiaSetPriorityResp {
+                            status: NNV_ERR_UNSUPPORTED,
+                            applied_priority: 0,
+                            applied_timeslice_us: 0,
+                            reserved: 0,
+                        }
+                    } else {
+                        NativeNvidiaSetPriorityResp {
+                            status: NNV_OK,
+                            applied_priority: req.priority,
+                            applied_timeslice_us: if req.timeslice_us == 0 { 1000 } else { req.timeslice_us },
+                            reserved: 0,
+                        }
+                    };
+                    let b = as_bytes(&r);
+                    output[..b.len()].copy_from_slice(b);
+                    Ok(b.len())
+                }
                 NNV_SEL_FREE_BO | NNV_SEL_UNMAP_BO | NNV_SEL_DESTROY_CHANNEL | NNV_SEL_DEBUG_LOG => Ok(0),
                 _ => Err(XnuNvidiaError::Unsupported("unknown selector")),
             }
@@ -1774,5 +1839,23 @@ mod tests {
             .unwrap();
         assert_eq!(imp.bytes, sz_32g);
         dev.free_bo(imp.handle).unwrap();
+    }
+
+    #[test]
+    fn set_priority_abi_encoding_and_unsupported() {
+        assert_eq!(core::mem::size_of::<NativeNvidiaSetPriorityReq>(), 32);
+        assert_eq!(core::mem::size_of::<NativeNvidiaSetPriorityResp>(), 16);
+        let mut dev = NvidiaXnuDevice::open(MockTransport::new(NGP_BGRX8888)).unwrap();
+        let resp = dev.set_priority(0xFFFF_FFFF, NNV_PRIO_HIGH, 0).unwrap();
+        assert_eq!(resp.status, NNV_OK);
+        assert_eq!(resp.applied_priority, NNV_PRIO_HIGH);
+        assert_eq!(resp.applied_timeslice_us, 1000);
+        let resp2 = dev.set_priority(7, NNV_PRIO_LOW, 250).unwrap();
+        assert_eq!(resp2.applied_priority, NNV_PRIO_LOW);
+        assert_eq!(resp2.applied_timeslice_us, 250);
+        assert!(matches!(
+            dev.set_priority(0xFFFF_FFFF, 99, 0),
+            Err(XnuNvidiaError::AbiStatus(NNV_ERR_UNSUPPORTED))
+        ));
     }
 }
