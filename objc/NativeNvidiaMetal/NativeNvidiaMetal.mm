@@ -1829,11 +1829,12 @@ static void nnv_ws_drain_pending_submits(void) {
         kern_return_t kr = IOServiceOpen(port, mach_task_self(), kNnvOpenTypeMetal, &accelConn);
         if (kr == KERN_SUCCESS && accelConn != IO_OBJECT_NULL) {
             io_connect_t gopConn = nnv_open_optional_gop_connect();
+            // nnv_ffi_open takes ownership of accelConn and gopConn via IoKitNvidiaTransport
+            // and closes both in Drop on error; never double-close here (triggers EXC_GUARD
+            // GUARD_TYPE_MACH_PORT INVALID_NAME in sandboxed WebKit.WebContent).
             _hw = nnv_ffi_open(accelConn, gopConn, &_caps);
             if (!_hw) {
                 os_log_error(nnv_log(), "NativeNvidiaMetal: nnv_ffi_open failed");
-                if (gopConn != IO_OBJECT_NULL) IOServiceClose(gopConn);
-                IOServiceClose(accelConn);
             }
         } else {
             os_log_error(nnv_log(), "NativeNvidiaMetal: IOServiceOpen(type=0x%x) failed kr=0x%x",
@@ -5690,6 +5691,9 @@ struct NnvFlatStitchNode {
     BOOL _hasFcMeta;
     NSDictionary<NSString *, MTLFunctionConstant *> *_functionConstantsDictionary;
     NSSet<NSNumber *> *_declaredFcIndices;
+    BOOL _stitchReflectionParsed;
+    NSArray *_stitchArguments;
+    id _stitchReturnType;
     uint8_t _bitCodeHash[32];
     uint8_t _fcHash[32];
     BOOL _isStitched;
@@ -5700,6 +5704,214 @@ struct NnvFlatStitchNode {
                             options:(MTLFunctionOptions)options
                     specializedName:(NSString *)specializedName;
 @end
+
+@interface NSObject (NnvMetalReflectionSPI)
+- (instancetype)initWithDataType:(NSUInteger)dataType;
+- (instancetype)initWithMembers:(const void *)members count:(NSUInteger)count typeName:(NSString *)typeName;
+- (instancetype)initWithName:(NSString *)name type:(NSUInteger)type access:(NSUInteger)access index:(NSUInteger)index active:(BOOL)active arrayLength:(NSUInteger)arrayLength typeDescription:(id)typeDescription;
+@end
+
+// Parse AIRR FlatBuffer reflection for stitchable/visible/CIKernel functions (CoreImage CIKernel SPI).
+static void nnv_parse_airr_function_reflection(NSData *metallib, NSString *funcName, NSArray **outArgs, id *outRet) {
+    if (!metallib || !funcName || metallib.length < 88) return;
+    const uint8_t *file = static_cast<const uint8_t *>(metallib.bytes);
+    const size_t length = metallib.length;
+    const char *wanted = funcName.UTF8String;
+    if (!file || !wanted || memcmp(file, "MTLB", 4) != 0) return;
+    uint64_t listAt = 0, listSz = 0;
+    memcpy(&listAt, file + 24, 8);
+    memcpy(&listSz, file + 32, 8);
+    if (listAt > length - 4 || listSz > length - listAt) return;
+    size_t ext = static_cast<size_t>(listAt + listSz);
+    if (ext + 4 <= length && memcmp(file + ext, "ENDT", 4) == 0) ext += 4;
+    uint64_t rlstAt = 0, rlstSz = 0;
+    bool haveRlst = false;
+    while (ext + 4 <= length && memcmp(file + ext, "ENDT", 4) != 0) {
+        if (ext + 6 > length) break;
+        uint16_t n = 0;
+        memcpy(&n, file + ext + 4, 2);
+        if (n > length - (ext + 6)) break;
+        if (memcmp(file + ext, "RLST", 4) == 0 && n >= 16) {
+            memcpy(&rlstAt, file + ext + 6, 8);
+            memcpy(&rlstSz, file + ext + 14, 8);
+            haveRlst = true;
+            break;
+        }
+        ext += 6 + n;
+    }
+    if (!haveRlst || rlstAt > length || rlstSz > length - rlstAt) return;
+    uint32_t fnCount = 0;
+    memcpy(&fnCount, file + listAt, 4);
+    size_t pos = static_cast<size_t>(listAt) + 4;
+    uint64_t rfltOff = 0;
+    bool haveRflt = false;
+    for (uint32_t i = 0; i < fnCount && pos + 4 <= length; i++) {
+        uint32_t sz = 0;
+        memcpy(&sz, file + pos, 4);
+        if (sz < 8 || sz > length - pos) break;
+        const size_t end = pos + sz;
+        std::string nm;
+        uint64_t r = 0;
+        bool gotR = false;
+        for (size_t t = pos + 4; t + 4 <= end && memcmp(file + t, "ENDT", 4) != 0;) {
+            if (t + 6 > end) break;
+            uint16_t n = 0;
+            memcpy(&n, file + t + 4, 2);
+            const uint8_t *v = file + t + 6;
+            if (n > end - (t + 6)) break;
+            if (memcmp(file + t, "NAME", 4) == 0) nm.assign(reinterpret_cast<const char *>(v), strnlen(reinterpret_cast<const char *>(v), n));
+            else if (memcmp(file + t, "RFLT", 4) == 0 && n >= 8) { memcpy(&r, v, 8); gotR = true; }
+            t += 6 + n;
+        }
+        if (nm == wanted && gotR) { rfltOff = r; haveRflt = true; break; }
+        pos = end;
+    }
+    if (!haveRflt || rfltOff > rlstSz || rlstSz - rfltOff < 8) return;
+    const size_t entAt = static_cast<size_t>(rlstAt + rfltOff);
+    uint32_t entSz = 0;
+    memcpy(&entSz, file + entAt, 4);
+    if (entSz < 12 || entSz > length - entAt) return;
+    const uint8_t *fb = nullptr;
+    size_t fbLen = 0;
+    for (size_t t = entAt + 4; t + 4 <= entAt + entSz && memcmp(file + t, "ENDT", 4) != 0;) {
+        if (t + 8 > entAt + entSz) break;
+        uint32_t n32 = 0;
+        memcpy(&n32, file + t + 4, 4);
+        if (n32 > entAt + entSz - (t + 8)) break;
+        if (memcmp(file + t, "RBUF", 4) == 0 && n32 >= 16) {
+            const uint8_t *p = file + t + 8;
+            for (size_t a = 4; a + 4 <= n32 && a <= 24; a++) {
+                if (memcmp(p + a, "AIRR", 4) == 0) { fb = p + (a - 4); fbLen = n32 - (a - 4); break; }
+            }
+            break;
+        }
+        t += 8 + n32;
+    }
+    if (!fb || fbLen < 32) return;
+    auto rdU16 = [&](size_t o, uint16_t &v) -> bool { if (o + 2 > fbLen) return false; memcpy(&v, fb + o, 2); return true; };
+    auto rdU32 = [&](size_t o, uint32_t &v) -> bool { if (o + 4 > fbLen) return false; memcpy(&v, fb + o, 4); return true; };
+    auto rdI32 = [&](size_t o, int32_t &v) -> bool { if (o + 4 > fbLen) return false; memcpy(&v, fb + o, 4); return true; };
+    auto fieldOff = [&](size_t tbl, size_t idx, size_t &out) -> bool {
+        int32_t soff = 0;
+        if (!rdI32(tbl, soff)) return false;
+        if (soff < 0 && static_cast<size_t>(-soff) > fbLen - tbl) return false;
+        if (soff > 0 && static_cast<size_t>(soff) > tbl) return false;
+        const size_t vt = static_cast<size_t>(static_cast<int64_t>(tbl) - static_cast<int64_t>(soff));
+        uint16_t vsz = 0;
+        if (!rdU16(vt, vsz) || vt + vsz > fbLen) return false;
+        const size_t slot = 4 + idx * 2;
+        if (slot + 2 > vsz) return false;
+        uint16_t fo = 0;
+        if (!rdU16(vt + slot, fo) || !fo || tbl + fo > fbLen) return false;
+        out = tbl + fo;
+        return true;
+    };
+    auto rdStr = [&](size_t f) -> NSString * {
+        uint32_t rel = 0;
+        if (!rdU32(f, rel) || rel > fbLen - f) return nil;
+        const size_t s = f + rel;
+        uint32_t n = 0;
+        if (!rdU32(s, n) || n > fbLen - (s + 4)) return nil;
+        return [[NSString alloc] initWithBytes:fb + s + 4 length:n encoding:NSUTF8StringEncoding];
+    };
+    uint32_t root = 0;
+    if (!rdU32(0, root) || root >= fbLen) return;
+    size_t f1 = 0;
+    if (!fieldOff(root, 1, f1)) return;
+    uint32_t vecRel = 0;
+    if (!rdU32(f1, vecRel) || vecRel > fbLen - f1) return;
+    const size_t vecAt = f1 + vecRel;
+    uint32_t nNodes = 0;
+    if (!rdU32(vecAt, nNodes) || nNodes == 0 || nNodes > 4096 || static_cast<size_t>(nNodes) * 4 > fbLen - (vecAt + 4)) return;
+    struct AirrNode { uint16_t utype; size_t sub; bool hasSub; };
+    std::vector<AirrNode> nodes(nNodes);
+    for (uint32_t i = 0; i < nNodes; i++) {
+        const size_t e = vecAt + 4 + i * 4;
+        uint32_t rel = 0;
+        if (!rdU32(e, rel) || rel > fbLen - e) return;
+        const size_t tbl = e + rel;
+        size_t nf0 = 0, nf1 = 0;
+        if (fieldOff(tbl, 0, nf0)) { uint16_t ut = 0; if (rdU16(nf0, ut)) nodes[i].utype = ut; }
+        if (fieldOff(tbl, 1, nf1)) { uint32_t sr = 0; if (rdU32(nf1, sr) && sr <= fbLen - nf1) { nodes[i].sub = nf1 + sr; nodes[i].hasSub = true; } }
+    }
+    if (!nodes[0].hasSub) return;
+    size_t sigField = 0;
+    if (!fieldOff(nodes[0].sub, 1, sigField)) return;
+    uint32_t sigRel = 0;
+    if (!rdU32(sigField, sigRel) || sigRel > fbLen - sigField) return;
+    const size_t sigTbl = sigField + sigRel;
+    Class typeCls = NSClassFromString(@"MTLTypeInternal");
+    Class structCls = NSClassFromString(@"MTLStructTypeInternal");
+    Class bindCls = NSClassFromString(@"MTLBindingInternal");
+    if (!typeCls || !structCls || !bindCls) return;
+    auto scalarBase = [](uint16_t ut) -> NSUInteger {
+        switch (ut) {
+            case 0x1002: return MTLDataTypeBool;   case 0x1003: return MTLDataTypeChar;
+            case 0x1004: return MTLDataTypeUChar;  case 0x1005: return MTLDataTypeShort;
+            case 0x1006: return MTLDataTypeUShort; case 0x1007: return MTLDataTypeInt;
+            case 0x1008: return MTLDataTypeUInt;   case 0x1009: return MTLDataTypeLong;
+            case 0x100a: return MTLDataTypeULong;  case 0x100d: return MTLDataTypeHalf;
+            case 0x100e: return MTLDataTypeFloat;  default: return MTLDataTypeNone;
+        }
+    };
+    auto makeMtlType = [&](uint32_t tidx) -> id {
+        if (tidx >= nNodes) return nil;
+        const AirrNode &nd = nodes[tidx];
+        if (nd.utype == 0x101c && nd.hasSub) {
+            size_t nf = 0;
+            NSString *sname = fieldOff(nd.sub, 3, nf) ? rdStr(nf) : nil;
+            return [[structCls alloc] initWithMembers:nullptr count:0 typeName:sname ?: @""];
+        }
+        if (nd.utype == 0x1011 && nd.hasSub) {
+            size_t ef = 0, cf = 0;
+            uint32_t eidx = 0, cnt = 0;
+            if (fieldOff(nd.sub, 3, ef) && fieldOff(nd.sub, 4, cf) && rdU32(ef, eidx) && rdU32(cf, cnt) && eidx < nNodes && cnt >= 1 && cnt <= 4) {
+                const NSUInteger base = scalarBase(nodes[eidx].utype);
+                if (base != MTLDataTypeNone) return [[typeCls alloc] initWithDataType:base + (cnt - 1)];
+            }
+        }
+        if (nd.utype == 0x1013 && nd.hasSub) {
+            size_t ef = 0, cf = 0, rf = 0;
+            uint32_t eidx = 0, cols = 0, rows = 0;
+            if (fieldOff(nd.sub, 3, ef) && fieldOff(nd.sub, 4, cf) && fieldOff(nd.sub, 5, rf) &&
+                rdU32(ef, eidx) && rdU32(cf, cols) && rdU32(rf, rows) && eidx < nNodes && cols >= 2 && cols <= 4 && rows >= 2 && rows <= 4) {
+                const uint16_t eu = nodes[eidx].utype;
+                if (eu == 0x100e) return [[typeCls alloc] initWithDataType:MTLDataTypeFloat2x2 + (cols - 2) * 3 + (rows - 2)];
+                if (eu == 0x100d) return [[typeCls alloc] initWithDataType:MTLDataTypeHalf2x2 + (cols - 2) * 3 + (rows - 2)];
+            }
+        }
+        const NSUInteger base = scalarBase(nd.utype);
+        return base != MTLDataTypeNone ? [[typeCls alloc] initWithDataType:base] : nil;
+    };
+    size_t retField = 0;
+    uint32_t retIdx = 0;
+    if (fieldOff(sigTbl, 0, retField) && rdU32(retField, retIdx)) *outRet = makeMtlType(retIdx);
+    size_t paramsField = 0;
+    uint32_t paramsRel = 0;
+    if (fieldOff(sigTbl, 1, paramsField) && rdU32(paramsField, paramsRel) && paramsRel <= fbLen - paramsField) {
+        const size_t pvec = paramsField + paramsRel;
+        uint32_t pcnt = 0;
+        if (rdU32(pvec, pcnt) && pcnt <= 256 && static_cast<size_t>(pcnt) * 4 <= fbLen - (pvec + 4)) {
+            NSMutableArray *arr = [NSMutableArray arrayWithCapacity:pcnt];
+            for (uint32_t i = 0; i < pcnt; i++) {
+                uint32_t pidx = 0;
+                if (!rdU32(pvec + 4 + i * 4, pidx) || pidx >= nNodes || !nodes[pidx].hasSub) continue;
+                size_t tf = 0, nf = 0;
+                uint32_t tidx = 0;
+                NSString *pname = fieldOff(nodes[pidx].sub, 1, nf) ? rdStr(nf) : @"";
+                id mtype = (fieldOff(nodes[pidx].sub, 0, tf) && rdU32(tf, tidx)) ? makeMtlType(tidx) : nil;
+                if (!mtype) mtype = [[typeCls alloc] initWithDataType:MTLDataTypeNone];
+                // CoreImage CIKernelReflection::reflect checks arg.type == 28 (or 18) for non-struct
+                // value parameters (float/float2/float4/etc.) and drops type == 0 (MTLBindingTypeBuffer),
+                // causing CIKernelReflection::consolidate to crash when consolidating CIKernels.
+                const NSUInteger btype = [mtype isKindOfClass:structCls] ? 0u : 28u;
+                id binding = [[bindCls alloc] initWithName:pname ?: @"" type:btype access:0 index:i active:YES arrayLength:1 typeDescription:mtype];
+                if (binding) [arr addObject:binding];
+            }
+            *outArgs = arr;
+        }
+    }
+}
 
 static BOOL nnv_extract_fc_values(NNVFunction *fn, std::vector<NmAirFuncConstValue> &outFcBuf, uint8_t *outFcHash32 = nullptr);
 
@@ -5781,6 +5993,9 @@ static BOOL nnv_extract_fc_values(NNVFunction *fn, std::vector<NmAirFuncConstVal
     fn->_hasFcMeta = _hasFcMeta;
     fn->_functionConstantsDictionary = _functionConstantsDictionary;
     fn->_declaredFcIndices = _declaredFcIndices;
+    fn->_stitchReflectionParsed = _stitchReflectionParsed;
+    fn->_stitchArguments = _stitchArguments;
+    fn->_stitchReturnType = _stitchReturnType;
     os_unfair_lock_unlock(&_fcLock);
     if (fn->_constantValues) {
         std::vector<NmAirFuncConstValue> fcTmp;
@@ -5802,14 +6017,46 @@ static BOOL nnv_extract_fc_values(NNVFunction *fn, std::vector<NmAirFuncConstVal
     os_unfair_lock_unlock(&_fcLock);
     return d;
 }
+- (void)_ensureStitchReflection {
+    os_unfair_lock_lock(&_fcLock);
+    if (_stitchReflectionParsed) {
+        os_unfair_lock_unlock(&_fcLock);
+        return;
+    }
+    _stitchReflectionParsed = YES;
+    NSData *ml = _metallibData;
+    NSString *nm = _name;
+    os_unfair_lock_unlock(&_fcLock);
+    if (ml && ml.length >= 88 && nm && nm.length > 0) {
+        NSArray *args = nil;
+        id ret = nil;
+        nnv_parse_airr_function_reflection(ml, nm, &args, &ret);
+        os_unfair_lock_lock(&_fcLock);
+        _stitchArguments = args;
+        _stitchReturnType = ret;
+        os_unfair_lock_unlock(&_fcLock);
+    }
+}
 - (void)reflectionWithOptions:(MTLPipelineOption)options completionHandler:(void (^)(id))completionHandler {
     if (completionHandler) completionHandler(nil);
 }
 - (MTLFunctionOptions)options { return _options; }
-- (NSArray<MTLAttribute *> *)arguments { return @[]; }
+- (NSArray *)arguments {
+    [self _ensureStitchReflection];
+    os_unfair_lock_lock(&_fcLock);
+    NSArray *args = _stitchArguments ?: @[];
+    os_unfair_lock_unlock(&_fcLock);
+    return args;
+}
 - (NSUInteger)patchType { return MTLPatchTypeNone; }
 - (NSArray<MTLAttribute *> *)patchControlPointAttributes { return @[]; }
-- (NSArray<MTLAttribute *> *)returnType { return nil; }
+- (id)returnType {
+    [self _ensureStitchReflection];
+    os_unfair_lock_lock(&_fcLock);
+    id ret = _stitchReturnType;
+    os_unfair_lock_unlock(&_fcLock);
+    return ret;
+}
 - (id)newArgumentEncoderWithBufferIndex:(NSUInteger)bufferIndex {
     if (bufferIndex > UINT32_MAX || !_metallibData || _metallibData.length == 0 || !_name || _name.length == 0) {
         return nil;
@@ -13908,7 +14155,7 @@ static bool nnv_is_headless_no_gpu_daemon(void) {
     }
     nnv_apply_default_ci_mps_env();
     NNVDeviceState *state = [[NNVDeviceState alloc] initWithAcceleratorPort:port];
-    if (!state) {
+    if (!state || !state->_hw) {
         return nil;
     }
     Class cls = nnv_metal_device_class();
