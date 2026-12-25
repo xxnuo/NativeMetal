@@ -1634,6 +1634,81 @@ pub extern "C" fn nnv_ffi_encode_ce_copy_bl_pitch_and_sem64(
     write_pb(&pb, out_words, max_words, out_word_count)
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NnvCeBlCopyDesc {
+    pub src_va: u64,
+    pub src_pitch: u32,
+    pub src_is_bl: i32,
+    pub src_height: u32,
+    pub _pad0: u32,
+    pub dst_va: u64,
+    pub dst_pitch: u32,
+    pub dst_is_bl: i32,
+    pub dst_height: u32,
+    pub row_bytes: u32,
+    pub rows: u32,
+    pub gob_h_log2: u32,
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nnv_ffi_encode_ce_copy_bl_pitch_batch_and_sem64(
+    out_words: *mut u32,
+    max_words: usize,
+    class_copy: u32,
+    descs: *const NnvCeBlCopyDesc,
+    count: u32,
+    sem_va: u64,
+    sem_value: u64,
+    out_word_count: *mut u32,
+) -> i32 {
+    if out_words.is_null() || descs.is_null() || count == 0 || (sem_va != 0 && (sem_va & 7) != 0) {
+        return NNV_ERR_INVALID_ARG;
+    }
+    let slice = unsafe { core::slice::from_raw_parts(descs, count as usize) };
+    let mut pb = PushBuf::new();
+    pb.set_object(SUBCH_COPY, class_copy);
+    for (idx, d) in slice.iter().enumerate() {
+        if d.row_bytes == 0 || d.rows == 0 {
+            return NNV_ERR_INVALID_ARG;
+        }
+        let is_last = idx + 1 == slice.len();
+        ce::copy_2d_layout(
+            &mut pb,
+            d.src_va,
+            d.src_pitch,
+            d.src_is_bl != 0,
+            d.src_height,
+            d.dst_va,
+            d.dst_pitch,
+            d.dst_is_bl != 0,
+            d.dst_height,
+            d.row_bytes,
+            d.rows,
+            d.gob_h_log2,
+            is_last,
+        );
+    }
+    if sem_va != 0 {
+        ce::semaphore_release_64_notify(&mut pb, sem_va, sem_value);
+    }
+    write_pb(&pb, out_words, max_words, out_word_count)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nnv_ffi_encode_3d_pass_barrier(
+    out_words: *mut u32,
+    max_words: usize,
+    out_word_count: *mut u32,
+) -> i32 {
+    if out_words.is_null() {
+        return NNV_ERR_INVALID_ARG;
+    }
+    let mut pb = PushBuf::new();
+    g3d::pass_barrier(&mut pb);
+    write_pb(&pb, out_words, max_words, out_word_count)
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn nnv_ffi_encode_ce_obj_copy_and_sem64(
     out_words: *mut u32,

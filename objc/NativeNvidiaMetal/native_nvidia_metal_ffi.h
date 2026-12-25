@@ -485,6 +485,34 @@ int32_t nnv_ffi_encode_ce_copy_bl_pitch_and_sem64(
     uint64_t sem_va,
     uint64_t sem_value,
     uint32_t *out_word_count);
+typedef struct NnvCeBlCopyDesc {
+    uint64_t src_va;
+    uint32_t src_pitch;
+    int32_t src_is_bl;
+    uint32_t src_height;
+    uint32_t _pad0;
+    uint64_t dst_va;
+    uint32_t dst_pitch;
+    int32_t dst_is_bl;
+    uint32_t dst_height;
+    uint32_t row_bytes;
+    uint32_t rows;
+    uint32_t gob_h_log2;
+} NnvCeBlCopyDesc;
+
+int32_t nnv_ffi_encode_ce_copy_bl_pitch_batch_and_sem64(
+    uint32_t *out_words,
+    size_t max_words,
+    uint32_t class_copy,
+    const NnvCeBlCopyDesc *descs,
+    uint32_t count,
+    uint64_t sem_va,
+    uint64_t sem_value,
+    uint32_t *out_word_count);
+int32_t nnv_ffi_encode_3d_pass_barrier(
+    uint32_t *out_words,
+    size_t max_words,
+    uint32_t *out_word_count);
 int32_t nnv_ffi_encode_ce_obj_copy_and_sem64(
     uint32_t *out_words,
     size_t max_words,

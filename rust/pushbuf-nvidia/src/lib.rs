@@ -144,67 +144,149 @@ pub const fn encode_gpfifo_entry(pb_va: u64, pb_dwords: u32, sync_wait: bool) ->
     (entry0, hi | len_bits | sync_bit)
 }
 
-/// Bounded NVIDIA pushbuffer command stream builder.
-#[derive(Debug, Clone, Default)]
+/// Bounded NVIDIA pushbuffer command stream builder with zero-allocation inline
+/// storage for typical draw/compute/CE pushbuffers (falls back to heap `Vec` only
+/// above 512 dwords).
+#[derive(Clone)]
 pub struct PushBuf {
-    words: Vec<u32>,
+    inline: [u32; 512],
+    inline_len: usize,
+    spill: Option<Vec<u32>>,
+}
+
+impl core::fmt::Debug for PushBuf {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("PushBuf").field("words", &self.words()).finish()
+    }
+}
+
+impl Default for PushBuf {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl PushBuf {
+    #[inline]
     pub fn new() -> Self {
-        Self { words: Vec::new() }
+        Self {
+            inline: [0u32; 512],
+            inline_len: 0,
+            spill: None,
+        }
     }
 
+    #[inline]
     pub fn with_capacity(dwords: usize) -> Self {
-        Self { words: Vec::with_capacity(dwords) }
+        if dwords <= 512 {
+            Self::new()
+        } else {
+            Self {
+                inline: [0u32; 512],
+                inline_len: 0,
+                spill: Some(Vec::with_capacity(dwords)),
+            }
+        }
     }
 
+    #[inline]
+    fn push_word(&mut self, w: u32) {
+        if let Some(ref mut v) = self.spill {
+            v.push(w);
+            return;
+        }
+        if self.inline_len < self.inline.len() {
+            self.inline[self.inline_len] = w;
+            self.inline_len += 1;
+        } else {
+            let mut v = Vec::with_capacity(self.inline.len() * 2);
+            v.extend_from_slice(&self.inline[..self.inline_len]);
+            v.push(w);
+            self.spill = Some(v);
+        }
+    }
+
+    #[inline]
+    fn extend_words(&mut self, data: &[u32]) {
+        if let Some(ref mut v) = self.spill {
+            v.extend_from_slice(data);
+            return;
+        }
+        let end = self.inline_len + data.len();
+        if end <= self.inline.len() {
+            self.inline[self.inline_len..end].copy_from_slice(data);
+            self.inline_len = end;
+        } else {
+            let mut v = Vec::with_capacity(end.max(self.inline.len() * 2));
+            v.extend_from_slice(&self.inline[..self.inline_len]);
+            v.extend_from_slice(data);
+            self.spill = Some(v);
+        }
+    }
+
+    #[inline]
     pub fn words(&self) -> &[u32] {
-        &self.words
+        match self.spill {
+            Some(ref v) => v.as_slice(),
+            None => &self.inline[..self.inline_len],
+        }
     }
 
     pub fn into_words(self) -> Vec<u32> {
-        self.words
+        match self.spill {
+            Some(v) => v,
+            None => self.inline[..self.inline_len].to_vec(),
+        }
     }
 
+    #[inline]
     pub fn len_dwords(&self) -> usize {
-        self.words.len()
+        match self.spill {
+            Some(ref v) => v.len(),
+            None => self.inline_len,
+        }
     }
 
+    #[inline]
     pub fn inc(&mut self, subch: u32, mthd: u32, data: &[u32]) {
         assert!(!data.is_empty() && data.len() <= 0x1FFF);
-        self.words.push(mthd_hdr_inc(subch, mthd, data.len() as u32));
-        self.words.extend_from_slice(data);
+        self.push_word(mthd_hdr_inc(subch, mthd, data.len() as u32));
+        self.extend_words(data);
     }
 
+    #[inline]
     pub fn mthd1(&mut self, subch: u32, mthd: u32, val: u32) {
-        self.words.push(mthd_hdr_inc(subch, mthd, 1));
-        self.words.push(val);
+        self.push_word(mthd_hdr_inc(subch, mthd, 1));
+        self.push_word(val);
     }
 
+    #[inline]
     pub fn non_inc(&mut self, subch: u32, mthd: u32, data: &[u32]) {
         assert!(!data.is_empty() && data.len() <= 0x1FFF);
-        self.words.push(mthd_hdr_non_inc(subch, mthd, data.len() as u32));
-        self.words.extend_from_slice(data);
+        self.push_word(mthd_hdr_non_inc(subch, mthd, data.len() as u32));
+        self.extend_words(data);
     }
 
+    #[inline]
     pub fn one_inc(&mut self, subch: u32, mthd: u32, data: &[u32]) {
         assert!(!data.is_empty() && data.len() <= 0x1FFF);
-        self.words.push(mthd_hdr_one_inc(subch, mthd, data.len() as u32));
-        self.words.extend_from_slice(data);
+        self.push_word(mthd_hdr_one_inc(subch, mthd, data.len() as u32));
+        self.extend_words(data);
     }
 
+    #[inline]
     pub fn immd(&mut self, subch: u32, mthd: u32, val13: u32) {
-        self.words.push(mthd_hdr_immd(subch, mthd, val13));
+        self.push_word(mthd_hdr_immd(subch, mthd, val13));
     }
 
+    #[inline]
     pub fn set_object(&mut self, subch: u32, class_id: u32) {
         self.mthd1(subch, 0x0000, class_id);
     }
 
     pub fn nop(&mut self, count: usize) {
         for _ in 0..count {
-            self.words.push(0);
+            self.push_word(0);
         }
     }
 }
@@ -879,6 +961,7 @@ pub mod compute {
 /// `NVC697`/`NVC797` 3D Engine (`clc697.h`).
 pub mod g3d {
     use super::*;
+    pub const WAIT_FOR_IDLE: u32 = 0x0110;
     pub const SET_SPA_VERSION: u32 = 0x0310;
     pub const INVALIDATE_SHADER_CACHES: u32 = 0x021c;
     pub const SET_SHADER_LOCAL_MEMORY_A: u32 = 0x0790;
@@ -1013,6 +1096,16 @@ pub mod g3d {
     pub fn invalidate_shader_caches_wfi(pb: &mut PushBuf) {
         // NVC797_INVALIDATE_SHADER_CACHES: INSTRUCTION(0) | FLUSH_DATA(2) | DATA(4) | CONSTANT(12)
         pb.mthd1(SUBCH_3D, INVALIDATE_SHADER_CACHES, (1 << 0) | (1 << 2) | (1 << 4) | (1 << 12));
+    }
+
+    /// In-band render-pass boundary barrier within a single GR pushbuffer:
+    /// drains ROP/shader writes to L2 (`WAIT_FOR_IDLE` + `INVALIDATE_SHADER_CACHES` flush/data)
+    /// and invalidates L1 texture data cache (`INVALIDATE_TEXTURE_DATA_CACHE_NO_WFI`) so a
+    /// subsequent render pass can sample the previous pass's render target without a GPFIFO flush.
+    pub fn pass_barrier(pb: &mut PushBuf) {
+        pb.mthd1(SUBCH_3D, WAIT_FOR_IDLE, 0);
+        pb.mthd1(SUBCH_3D, INVALIDATE_SHADER_CACHES, (1 << 2) | (1 << 4));
+        pb.mthd1(SUBCH_3D, INVALIDATE_TEXTURE_DATA_CACHE_NO_WFI, 0);
     }
 
     pub fn set_color_target_slot(
