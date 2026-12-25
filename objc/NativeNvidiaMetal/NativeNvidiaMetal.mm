@@ -1505,6 +1505,52 @@ struct NnvRetiredTic {
     uint64_t flushEpoch;
 };
 
+static constexpr uint32_t kNnvIoSurfaceIdleMaxEntries = 96U;
+static constexpr uint64_t kNnvIoSurfaceIdleMaxBytes   = 256ULL * 1024ULL * 1024ULL;
+static constexpr uint64_t kNnvIoSurfaceIdleTtlNs      = 2000000000ULL;
+
+static inline bool nnv_iosurface_cache_enabled(void) {
+    static const bool sEnabled = []() {
+        const char *e = getenv("NNV_IOSURFACE_CACHE");
+        return !(e && e[0] == '0');
+    }();
+    return sEnabled;
+}
+
+struct NNVIoSurfaceBoKey {
+    uint32_t surfaceId = 0;
+    uint64_t alignedAddr = 0;
+    uint64_t alignedSz = 0;
+    bool operator==(const NNVIoSurfaceBoKey &o) const noexcept {
+        return surfaceId == o.surfaceId &&
+               alignedAddr == o.alignedAddr &&
+               alignedSz == o.alignedSz;
+    }
+};
+
+struct NNVIoSurfaceBoKeyHash {
+    size_t operator()(const NNVIoSurfaceBoKey &k) const noexcept {
+        uint64_t h = static_cast<uint64_t>(k.surfaceId) * 0x9E3779B97F4A7C15ULL;
+        h ^= k.alignedAddr + 0x9E3779B97F4A7C15ULL + (h << 6U) + (h >> 2U);
+        h ^= k.alignedSz + 0x9E3779B97F4A7C15ULL + (h << 6U) + (h >> 2U);
+        return static_cast<size_t>(h);
+    }
+};
+
+struct NNVIoSurfaceBoEntry {
+    NNVIoSurfaceBoKey key{};
+    IOSurfaceRef surface = nullptr; // retained via CFRetain until evicted and BO released
+    NnvBoAlloc bo{};
+    uint32_t refCount = 0;
+    uint64_t lastGrFence = 0;
+    uint64_t lastCeFence = 0;
+    uint64_t lastUsedNs = 0;
+    NNVIoSurfaceBoEntry *idlePrev = nullptr;
+    NNVIoSurfaceBoEntry *idleNext = nullptr;
+    bool inIdleLru = false;
+    bool evicted = false;
+};
+
 struct NnvCachedStageEntry;
 
 @interface NNVDeviceState : NSObject {
@@ -1624,6 +1670,13 @@ struct NnvCachedStageEntry;
     uint64_t _compiledCacheBytes;
     NSMutableDictionary<NSString *, id> *_stitchedLibCache;
     dispatch_source_t _memPressureSource;
+    std::unordered_map<NNVIoSurfaceBoKey, std::shared_ptr<NNVIoSurfaceBoEntry>,
+                       NNVIoSurfaceBoKeyHash> _ioSurfaceBoMap;
+    NNVIoSurfaceBoEntry *_ioSurfaceIdleHead;
+    NNVIoSurfaceBoEntry *_ioSurfaceIdleTail;
+    uint32_t _ioSurfaceIdleCount;
+    uint64_t _ioSurfaceIdleBytes;
+    std::atomic<uint64_t> _ioSurfaceOldestIdleNs;
 }
 - (instancetype)initWithAcceleratorPort:(unsigned)port;
 - (bool)ensureHwRuntime;
@@ -1633,6 +1686,9 @@ struct NnvCachedStageEntry;
 - (bool)allocAndMapLargeBo:(uint64_t)bytes flags:(uint32_t)flags out:(NnvBoAlloc *)outBo outMmapPtr:(void **)outMmapPtr outMmapLen:(uint64_t *)outMmapLen;
 - (bool)importRange:(uint64_t)userAddr bytes:(uint64_t)bytes out:(NnvBoAlloc *)outBo;
 - (bool)importRange:(uint64_t)userAddr bytes:(uint64_t)bytes flags:(uint32_t)flags out:(NnvBoAlloc *)outBo;
+- (std::shared_ptr<NNVIoSurfaceBoEntry>)acquireIoSurfaceBoForSurface:(IOSurfaceRef)surface key:(const NNVIoSurfaceBoKey &)key prefaultBase:(const void *)prefaultBase prefaultBytes:(size_t)prefaultBytes outBo:(NnvBoAlloc *)outBo;
+- (void)releaseIoSurfaceBoEntry:(std::shared_ptr<NNVIoSurfaceBoEntry>)entry lastGrFence:(uint64_t)resGrFence lastCeFence:(uint64_t)resCeFence;
+- (void)sweepIoSurfaceCache:(bool)flushAll;
 - (void)pollCompletedFencesLocked;
 - (void)advanceFenceRingsLocked;
 - (void)freeBoImmediateLocked:(NnvBoAlloc *)bo;
@@ -1811,6 +1867,11 @@ static void nnv_ws_drain_pending_submits(void) {
     _tscWriteGen.store(1ULL, std::memory_order_relaxed);
     _compiledCacheBytes = 0ULL;
     _stitchedLibCache = [[NSMutableDictionary alloc] init];
+    _ioSurfaceIdleHead = nullptr;
+    _ioSurfaceIdleTail = nullptr;
+    _ioSurfaceIdleCount = 0U;
+    _ioSurfaceIdleBytes = 0ULL;
+    _ioSurfaceOldestIdleNs.store(0ULL, std::memory_order_relaxed);
     nnv_resolve_cache_dir(_cacheDir, sizeof(_cacheDir));
 
     const bool isWs = (getprogname() && strcmp(getprogname(), "WindowServer") == 0);
@@ -1907,6 +1968,7 @@ static void nnv_ws_drain_pending_submits(void) {
             }
             dropStitched = nil;
             dropCompiled.clear();
+            [strongSelf sweepIoSurfaceCache:true];
             std::shared_ptr<NmNakCompiler> dropCompiler;
             os_unfair_lock_lock(&strongSelf->_compilerLock);
             if (strongSelf->_compiler && strongSelf->_compilerActiveCompiles == 0U) {
@@ -2089,6 +2151,7 @@ static void nnv_ws_drain_pending_submits(void) {
         dispatch_sync(_completionQueue, ^{});
     }
     _completionQueue = nil;
+    std::vector<std::shared_ptr<NNVIoSurfaceBoEntry>> dropIoSurf;
     if (_hw) {
         std::unordered_map<std::array<uint8_t, 32>, std::shared_ptr<NnvCachedStageEntry>,
                            NnvNakCacheKeyHash> dropCompiled;
@@ -2102,6 +2165,23 @@ static void nnv_ws_drain_pending_submits(void) {
         NnvDeviceHandle *expected = _hw;
         gActiveKlogHw.compare_exchange_strong(expected, nullptr, std::memory_order_acq_rel);
         os_unfair_lock_lock(&_lock);
+        dropIoSurf.reserve(_ioSurfaceBoMap.size());
+        _ioSurfaceIdleHead = nullptr;
+        _ioSurfaceIdleTail = nullptr;
+        _ioSurfaceIdleCount = 0U;
+        _ioSurfaceIdleBytes = 0ULL;
+        _ioSurfaceOldestIdleNs.store(0ULL, std::memory_order_relaxed);
+        for (auto &kv : _ioSurfaceBoMap) {
+            if (kv.second) {
+                kv.second->inIdleLru = false;
+                kv.second->idlePrev = nullptr;
+                kv.second->idleNext = nullptr;
+                kv.second->evicted = true;
+                [self freeBoImmediateLocked:&kv.second->bo];
+                dropIoSurf.push_back(std::move(kv.second));
+            }
+        }
+        _ioSurfaceBoMap.clear();
         while (!_retiredBos.empty()) {
             NnvBoAlloc rbo = _retiredBos.front().bo;
             _retiredBos.pop_front();
@@ -2121,7 +2201,32 @@ static void nnv_ws_drain_pending_submits(void) {
         if (_hasGrCh) nnv_ffi_destroy_channel(_hw, _grCh.channel_handle);
         nnv_ffi_close(_hw);
         _hw = nullptr;
+    } else {
+        os_unfair_lock_lock(&_lock);
+        _ioSurfaceIdleHead = nullptr;
+        _ioSurfaceIdleTail = nullptr;
+        _ioSurfaceIdleCount = 0U;
+        _ioSurfaceIdleBytes = 0ULL;
+        _ioSurfaceOldestIdleNs.store(0ULL, std::memory_order_relaxed);
+        for (auto &kv : _ioSurfaceBoMap) {
+            if (kv.second) {
+                kv.second->inIdleLru = false;
+                kv.second->idlePrev = nullptr;
+                kv.second->idleNext = nullptr;
+                kv.second->evicted = true;
+                dropIoSurf.push_back(std::move(kv.second));
+            }
+        }
+        _ioSurfaceBoMap.clear();
+        os_unfair_lock_unlock(&_lock);
     }
+    for (auto &ev : dropIoSurf) {
+        if (ev && ev->surface) {
+            CFRelease(ev->surface);
+            ev->surface = nullptr;
+        }
+    }
+    dropIoSurf.clear();
     _compiler.reset();
     pthread_mutex_destroy(&_ceSubmitLock);
     pthread_mutex_destroy(&_grSubmitLock);
@@ -2202,6 +2307,192 @@ static void nnv_ws_drain_pending_submits(void) {
 
 - (bool)importRange:(uint64_t)userAddr bytes:(uint64_t)bytes out:(NnvBoAlloc *)outBo {
     return [self importRange:userAddr bytes:bytes flags:kNnvMemCoherent out:outBo];
+}
+
+- (void)linkIoSurfaceIdleLocked:(NNVIoSurfaceBoEntry *)e {
+    if (!e || e->inIdleLru) return;
+    e->idlePrev = _ioSurfaceIdleTail;
+    e->idleNext = nullptr;
+    if (_ioSurfaceIdleTail) {
+        _ioSurfaceIdleTail->idleNext = e;
+    } else {
+        _ioSurfaceIdleHead = e;
+    }
+    _ioSurfaceIdleTail = e;
+    e->inIdleLru = true;
+    _ioSurfaceIdleCount += 1U;
+    _ioSurfaceIdleBytes += e->bo.bytes;
+    _ioSurfaceOldestIdleNs.store(_ioSurfaceIdleHead ? _ioSurfaceIdleHead->lastUsedNs : 0ULL,
+                                 std::memory_order_relaxed);
+}
+
+- (void)unlinkIoSurfaceIdleLocked:(NNVIoSurfaceBoEntry *)e {
+    if (!e || !e->inIdleLru) return;
+    if (e->idlePrev) {
+        e->idlePrev->idleNext = e->idleNext;
+    } else {
+        _ioSurfaceIdleHead = e->idleNext;
+    }
+    if (e->idleNext) {
+        e->idleNext->idlePrev = e->idlePrev;
+    } else {
+        _ioSurfaceIdleTail = e->idlePrev;
+    }
+    e->idlePrev = nullptr;
+    e->idleNext = nullptr;
+    e->inIdleLru = false;
+    if (_ioSurfaceIdleCount > 0U) _ioSurfaceIdleCount -= 1U;
+    if (_ioSurfaceIdleBytes >= e->bo.bytes) _ioSurfaceIdleBytes -= e->bo.bytes;
+    else _ioSurfaceIdleBytes = 0ULL;
+    _ioSurfaceOldestIdleNs.store(_ioSurfaceIdleHead ? _ioSurfaceIdleHead->lastUsedNs : 0ULL,
+                                 std::memory_order_relaxed);
+}
+
+- (void)collectEvictedIoSurfaceEntriesLocked:(uint64_t)nowNs
+                                    flushAll:(bool)flushAll
+                                         out:(std::vector<std::shared_ptr<NNVIoSurfaceBoEntry>> *)outEvicted {
+    while (_ioSurfaceIdleHead != nullptr) {
+        NNVIoSurfaceBoEntry *oldest = _ioSurfaceIdleHead;
+        const bool overCount = (_ioSurfaceIdleCount > kNnvIoSurfaceIdleMaxEntries);
+        const bool overBytes = (_ioSurfaceIdleBytes > kNnvIoSurfaceIdleMaxBytes);
+        const bool expired = (nowNs > oldest->lastUsedNs) &&
+                             ((nowNs - oldest->lastUsedNs) > kNnvIoSurfaceIdleTtlNs);
+        if (!flushAll && !overCount && !overBytes && !expired) {
+            break;
+        }
+        [self unlinkIoSurfaceIdleLocked:oldest];
+        oldest->evicted = true;
+        auto it = _ioSurfaceBoMap.find(oldest->key);
+        if (it != _ioSurfaceBoMap.end() && it->second.get() == oldest) {
+            if (outEvicted) {
+                outEvicted->push_back(std::move(it->second));
+            }
+            _ioSurfaceBoMap.erase(it);
+        }
+    }
+}
+
+- (void)finalizeEvictedIoSurfaceEntries:(std::vector<std::shared_ptr<NNVIoSurfaceBoEntry>> &)evicted {
+    if (evicted.empty()) return;
+    if (_hw) {
+        os_unfair_lock_lock(&_lock);
+        for (auto &ev : evicted) {
+            if (ev && ev->bo.handle != 0) {
+                [self releaseBo:&ev->bo lastGrFence:ev->lastGrFence lastCeFence:ev->lastCeFence];
+            }
+        }
+        os_unfair_lock_unlock(&_lock);
+    }
+    for (auto &ev : evicted) {
+        if (ev && ev->surface) {
+            CFRelease(ev->surface);
+            ev->surface = nullptr;
+        }
+    }
+    evicted.clear();
+}
+
+- (std::shared_ptr<NNVIoSurfaceBoEntry>)acquireIoSurfaceBoForSurface:(IOSurfaceRef)surface
+                                                                 key:(const NNVIoSurfaceBoKey &)key
+                                                        prefaultBase:(const void *)prefaultBase
+                                                       prefaultBytes:(size_t)prefaultBytes
+                                                               outBo:(NnvBoAlloc *)outBo {
+    if (!_hw || !surface || !outBo || key.alignedAddr == 0ULL || key.alignedSz == 0ULL) {
+        return nullptr;
+    }
+    memset(outBo, 0, sizeof(*outBo));
+    const uint64_t nowNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    std::vector<std::shared_ptr<NNVIoSurfaceBoEntry>> toEvict;
+    std::shared_ptr<NNVIoSurfaceBoEntry> hit;
+
+    os_unfair_lock_lock(&_lock);
+    auto it = _ioSurfaceBoMap.find(key);
+    if (it != _ioSurfaceBoMap.end() && (key.surfaceId != 0U || it->second->surface == surface)) {
+        hit = it->second;
+        if (hit->inIdleLru) {
+            [self unlinkIoSurfaceIdleLocked:hit.get()];
+        }
+        hit->refCount += 1U;
+        hit->lastUsedNs = nowNs;
+        *outBo = hit->bo;
+    }
+    [self collectEvictedIoSurfaceEntriesLocked:nowNs flushAll:false out:&toEvict];
+    os_unfair_lock_unlock(&_lock);
+
+    [self finalizeEvictedIoSurfaceEntries:toEvict];
+    if (hit) {
+        return hit;
+    }
+
+    if (prefaultBase && prefaultBytes > 0U) {
+        nnv_prefault_iosurface_range(surface, prefaultBase, prefaultBytes);
+    }
+
+    NnvBoAlloc importedBo = {};
+    os_unfair_lock_lock(&_lock);
+    it = _ioSurfaceBoMap.find(key);
+    if (it != _ioSurfaceBoMap.end() && (key.surfaceId != 0U || it->second->surface == surface)) {
+        hit = it->second;
+        if (hit->inIdleLru) {
+            [self unlinkIoSurfaceIdleLocked:hit.get()];
+        }
+        hit->refCount += 1U;
+        hit->lastUsedNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        *outBo = hit->bo;
+        os_unfair_lock_unlock(&_lock);
+        return hit;
+    }
+    const bool ok = [self importRange:key.alignedAddr bytes:key.alignedSz out:&importedBo];
+    if (ok && importedBo.handle != 0 && importedBo.gpuVa != 0) {
+        if (it == _ioSurfaceBoMap.end()) {
+            hit = std::make_shared<NNVIoSurfaceBoEntry>();
+            hit->key = key;
+            hit->surface = surface;
+            CFRetain(hit->surface);
+            hit->bo = importedBo;
+            hit->refCount = 1U;
+            hit->lastUsedNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+            _ioSurfaceBoMap.emplace(key, hit);
+        }
+        *outBo = importedBo;
+    }
+    os_unfair_lock_unlock(&_lock);
+    return hit;
+}
+
+- (void)releaseIoSurfaceBoEntry:(std::shared_ptr<NNVIoSurfaceBoEntry>)entry
+                    lastGrFence:(uint64_t)resGrFence
+                    lastCeFence:(uint64_t)resCeFence {
+    if (!entry) return;
+    const uint64_t nowNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    std::vector<std::shared_ptr<NNVIoSurfaceBoEntry>> toEvict;
+
+    os_unfair_lock_lock(&_lock);
+    if (resGrFence > entry->lastGrFence) entry->lastGrFence = resGrFence;
+    if (resCeFence > entry->lastCeFence) entry->lastCeFence = resCeFence;
+    entry->lastUsedNs = nowNs;
+    if (!entry->evicted && _hw) {
+        if (entry->refCount > 0U) {
+            entry->refCount -= 1U;
+        }
+        if (entry->refCount == 0U && !entry->inIdleLru) {
+            [self linkIoSurfaceIdleLocked:entry.get()];
+        }
+        [self collectEvictedIoSurfaceEntriesLocked:nowNs flushAll:false out:&toEvict];
+    }
+    os_unfair_lock_unlock(&_lock);
+
+    entry.reset();
+    [self finalizeEvictedIoSurfaceEntries:toEvict];
+}
+
+- (void)sweepIoSurfaceCache:(bool)flushAll {
+    const uint64_t nowNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    std::vector<std::shared_ptr<NNVIoSurfaceBoEntry>> toEvict;
+    os_unfair_lock_lock(&_lock);
+    [self collectEvictedIoSurfaceEntriesLocked:nowNs flushAll:flushAll out:&toEvict];
+    os_unfair_lock_unlock(&_lock);
+    [self finalizeEvictedIoSurfaceEntries:toEvict];
 }
 
 - (void)pollCompletedFencesLocked {
@@ -3322,6 +3613,7 @@ static constexpr uint64_t kNnvLargeBoThreshold    = 64ULL * 1024ULL * 1024ULL;
     void *_noCopyPtr;
     void (^_noCopyDeallocator)(void *, NSUInteger);
     IOSurfaceRef _iosurface;
+    std::shared_ptr<NNVIoSurfaceBoEntry> _ioSurfaceBoEntry;
     std::atomic<uint64_t> _lastGrFence;
     std::atomic<uint64_t> _lastCeFence;
 }
@@ -3497,10 +3789,35 @@ static constexpr uint64_t kNnvLargeBoThreshold    = 64ULL * 1024ULL * 1024ULL;
         _length = sz;
         _hostFallback = base;
         if (state && base && sz > 0u) {
-            nnv_prefault_iosurface_range(surface, base, sz);
-            os_unfair_lock_lock(&state->_lock);
-            (void)[state importRange:reinterpret_cast<uint64_t>(base) bytes:sz out:&_bo];
-            os_unfair_lock_unlock(&state->_lock);
+            const uint64_t rawAddr = reinterpret_cast<uint64_t>(base);
+            const uint64_t alignedAddr = rawAddr & ~0xFFFULL;
+            const uint64_t pageDelta = rawAddr - alignedAddr;
+            const uint64_t alignedSz = nnv_align_up(static_cast<uint64_t>(sz) + pageDelta, kNnvPageSize4k);
+            if (state->_hw && nnv_iosurface_cache_enabled()) {
+                const NNVIoSurfaceBoKey key{IOSurfaceGetID(surface), alignedAddr, alignedSz};
+                _ioSurfaceBoEntry = [state acquireIoSurfaceBoForSurface:surface
+                                                                    key:key
+                                                           prefaultBase:base
+                                                          prefaultBytes:sz
+                                                                  outBo:&_bo];
+                if (_ioSurfaceBoEntry) {
+                    _boOffset = static_cast<NSUInteger>(pageDelta);
+                    _ownsBo = true;
+                    _lastGrFence.store(_ioSurfaceBoEntry->lastGrFence, std::memory_order_relaxed);
+                    _lastCeFence.store(_ioSurfaceBoEntry->lastCeFence, std::memory_order_relaxed);
+                } else {
+                    _ownsBo = false;
+                }
+            } else {
+                nnv_prefault_iosurface_range(surface, base, sz);
+                os_unfair_lock_lock(&state->_lock);
+                const bool ok = [state importRange:alignedAddr bytes:alignedSz out:&_bo];
+                os_unfair_lock_unlock(&state->_lock);
+                if (ok) {
+                    _boOffset = static_cast<NSUInteger>(pageDelta);
+                }
+                _ownsBo = ok;
+            }
         }
     }
     return self;
@@ -3539,7 +3856,16 @@ static constexpr uint64_t kNnvLargeBoThreshold    = 64ULL * 1024ULL * 1024ULL;
     NSUInteger len = _length;
     _noCopyDeallocator = nil;
     _noCopyPtr = nullptr;
-    if (_ownsBo && _state && _bo.handle != 0) {
+    if (_ioSurfaceBoEntry) {
+        auto entry = std::move(_ioSurfaceBoEntry);
+        memset(&_bo, 0, sizeof(_bo));
+        _ownsBo = false;
+        if (_state) {
+            [_state releaseIoSurfaceBoEntry:std::move(entry)
+                                lastGrFence:_lastGrFence.load(std::memory_order_acquire)
+                                lastCeFence:_lastCeFence.load(std::memory_order_acquire)];
+        }
+    } else if (_ownsBo && _state && _bo.handle != 0) {
         os_unfair_lock_lock(&_state->_lock);
         [_state releaseBo:&_bo
               lastGrFence:_lastGrFence.load(std::memory_order_acquire)
@@ -3704,6 +4030,7 @@ static inline bool nnv_fbf_direct_enabled(void) {
     bool _ownsCpu;
     IOSurfaceRef _iosurface;
     NSUInteger _iosurfacePlane;
+    std::shared_ptr<NNVIoSurfaceBoEntry> _ioSurfaceBoEntry;
     NNVTexture *_parentTexture;
     NNVBuffer *_parentBuffer;
     NnvBoAlloc _rtShadowBo;
@@ -3725,6 +4052,11 @@ static inline bool nnv_fbf_direct_enabled(void) {
     uint64_t _writeGen;
     uint64_t _shadowSyncedGen;
     uint64_t _ticSyncedGen;
+    uint64_t _ticSyncedVa;
+    uint32_t _shadowSyncedSeed;
+    uint32_t _ticSyncedSeed;
+    bool _hasShadowSyncedSeed;
+    bool _hasTicSyncedSeed;
     std::atomic<uint64_t> _lastGrFence;
     std::atomic<uint64_t> _lastCeFence;
 }
@@ -3985,15 +4317,30 @@ static inline uint32_t nnv_swizzle_for_desc(MTLTextureDescriptor *desc) {
                 prefaultLen = fullAlloc - baseOff;
             }
         }
-        nnv_prefault_iosurface_range(surface, base, prefaultLen);
         // Align base down and end up to 4096B pages for NNV_SEL_IMPORT_USER_RANGE (multi-plane / odd-height IOSurfaces).
         uint64_t rawAddr = reinterpret_cast<uint64_t>(base);
         uint64_t alignedAddr = rawAddr & ~0xFFFULL;
         uint64_t pageDelta = rawAddr - alignedAddr;
         uint64_t alignedSz = nnv_align_up(allocSz + pageDelta, kNnvPageSize4k);
-        os_unfair_lock_lock(&state->_lock);
-        bool ok = [state importRange:alignedAddr bytes:alignedSz out:&_bo];
-        os_unfair_lock_unlock(&state->_lock);
+        bool ok = false;
+        if (state->_hw && nnv_iosurface_cache_enabled()) {
+            const NNVIoSurfaceBoKey key{IOSurfaceGetID(surface), alignedAddr, alignedSz};
+            _ioSurfaceBoEntry = [state acquireIoSurfaceBoForSurface:surface
+                                                                key:key
+                                                       prefaultBase:base
+                                                      prefaultBytes:prefaultLen
+                                                              outBo:&_bo];
+            ok = (_ioSurfaceBoEntry != nullptr && _bo.handle != 0);
+            if (ok) {
+                _lastGrFence.store(_ioSurfaceBoEntry->lastGrFence, std::memory_order_relaxed);
+                _lastCeFence.store(_ioSurfaceBoEntry->lastCeFence, std::memory_order_relaxed);
+            }
+        } else {
+            nnv_prefault_iosurface_range(surface, base, prefaultLen);
+            os_unfair_lock_lock(&state->_lock);
+            ok = [state importRange:alignedAddr bytes:alignedSz out:&_bo];
+            os_unfair_lock_unlock(&state->_lock);
+        }
         if (ok) {
             _boOffset = static_cast<NSUInteger>(pageDelta);
         }
@@ -4117,7 +4464,16 @@ static inline uint32_t nnv_swizzle_for_desc(MTLTextureDescriptor *desc) {
         }
         os_unfair_lock_unlock(&_state->_lock);
     }
-    if (_ownsBo && _state && _bo.handle != 0) {
+    if (_ioSurfaceBoEntry) {
+        auto entry = std::move(_ioSurfaceBoEntry);
+        memset(&_bo, 0, sizeof(_bo));
+        _ownsBo = false;
+        if (_state) {
+            [_state releaseIoSurfaceBoEntry:std::move(entry)
+                                lastGrFence:_lastGrFence.load(std::memory_order_acquire)
+                                lastCeFence:_lastCeFence.load(std::memory_order_acquire)];
+        }
+    } else if (_ownsBo && _state && _bo.handle != 0) {
         os_unfair_lock_lock(&_state->_lock);
         [_state releaseBo:&_bo
               lastGrFence:_lastGrFence.load(std::memory_order_acquire)
@@ -4209,12 +4565,15 @@ static inline uint32_t nnv_swizzle_for_desc(MTLTextureDescriptor *desc) {
             root->_pitchShadowBo = nb;
             root->_pitchShadowPitch = dstPitch;
             root->_shadowSyncedGen = 0ULL;
+            root->_hasShadowSyncedSeed = false;
         }
         os_unfair_lock_unlock(&_state->_lock);
         if (!ok) return false;
     }
     const uint64_t curGen = __atomic_load_n(&root->_writeGen, __ATOMIC_ACQUIRE);
-    if (!root->_iosurface && root->_shadowSyncedGen >= curGen) {
+    const uint32_t curSeed = root->_iosurface ? IOSurfaceGetSeed(root->_iosurface) : 0U;
+    if (root->_shadowSyncedGen >= curGen &&
+        (!root->_iosurface || (root->_hasShadowSyncedSeed && root->_shadowSyncedSeed == curSeed))) {
         return true;
     }
     if (root->_bo.handle != 0) {
@@ -4264,6 +4623,10 @@ static inline uint32_t nnv_swizzle_for_desc(MTLTextureDescriptor *desc) {
     __asm__ volatile("dsb sy" ::: "memory");
     [_state syncBo:&root->_pitchShadowBo flags:NNV_SYNC_FLAG_FOR_GPU];
     root->_shadowSyncedGen = curGen;
+    if (root->_iosurface) {
+        root->_shadowSyncedSeed = curSeed;
+        root->_hasShadowSyncedSeed = true;
+    }
     return true;
 }
 - (bool)ensureBlockLinearShadowSyncedOnRoot:(NNVTexture *)root cmdBuf:(NNVCommandBuffer *)cmdBuf {
@@ -4296,12 +4659,15 @@ static inline uint32_t nnv_swizzle_for_desc(MTLTextureDescriptor *desc) {
             root->_blSliceStride = sliceBytes;
             memcpy(root->_blMipOffsets, mipOffs, sizeof(mipOffs));
             root->_shadowSyncedGen = 0ULL;
+            root->_hasShadowSyncedSeed = false;
         }
         os_unfair_lock_unlock(&_state->_lock);
         if (!ok) return false;
     }
     const uint64_t curGen = __atomic_load_n(&root->_writeGen, __ATOMIC_ACQUIRE);
-    if (!root->_iosurface && root->_shadowSyncedGen >= curGen) {
+    const uint32_t curSeed = root->_iosurface ? IOSurfaceGetSeed(root->_iosurface) : 0U;
+    if (root->_shadowSyncedGen >= curGen &&
+        (!root->_iosurface || (root->_hasShadowSyncedSeed && root->_shadowSyncedSeed == curSeed))) {
         return true;
     }
     // GPU Copy Engine fast path: pitch-linear -> Turing/Ampere blocklinear GOB tiling
@@ -4359,6 +4725,10 @@ static inline uint32_t nnv_swizzle_for_desc(MTLTextureDescriptor *desc) {
         }
         if (ceOk && flushCeBatch()) {
             root->_shadowSyncedGen = curGen;
+            if (root->_iosurface) {
+                root->_shadowSyncedSeed = curSeed;
+                root->_hasShadowSyncedSeed = true;
+            }
             return true;
         }
     }
@@ -4390,6 +4760,10 @@ static inline uint32_t nnv_swizzle_for_desc(MTLTextureDescriptor *desc) {
     __asm__ volatile("dsb sy" ::: "memory");
     [_state syncBo:&root->_blShadowBo flags:NNV_SYNC_FLAG_FOR_GPU];
     root->_shadowSyncedGen = curGen;
+    if (root->_iosurface) {
+        root->_shadowSyncedSeed = curSeed;
+        root->_hasShadowSyncedSeed = true;
+    }
     return true;
 }
 - (bool)canDirectPitch {
@@ -4426,7 +4800,12 @@ static inline uint32_t nnv_swizzle_for_desc(MTLTextureDescriptor *desc) {
                                 ((directVa & 31ULL) == 0ULL) && ((directPitch & 31ULL) == 0ULL);
     if (canDirectPitch) return false;
     const uint64_t curGen = __atomic_load_n(&root->_writeGen, __ATOMIC_ACQUIRE);
-    return root->_iosurface != nullptr || root->_shadowSyncedGen < curGen;
+    if (root->_shadowSyncedGen < curGen) return true;
+    if (root->_iosurface) {
+        return !root->_hasShadowSyncedSeed ||
+               root->_shadowSyncedSeed != IOSurfaceGetSeed(root->_iosurface);
+    }
+    return false;
 }
 - (uint32_t)ensureHardwareTicSlot {
     return [self ensureHardwareTicSlotWithCmdBuf:nil];
@@ -4440,6 +4819,8 @@ static inline uint32_t nnv_swizzle_for_desc(MTLTextureDescriptor *desc) {
         _primaryTicSlot = [_state allocPrimaryTicSlot];
         if (_primaryTicSlot == 0U) return 0U;
         _ticSyncedGen = 0ULL;
+        _ticSyncedVa = 0ULL;
+        _hasTicSyncedSeed = false;
     }
     const uint32_t cls3d = _state->_caps.class_3d ? _state->_caps.class_3d : kNnvClass3d;
     const bool isBc = nnv_is_bc_format(_pixelFormat);
@@ -4462,7 +4843,9 @@ static inline uint32_t nnv_swizzle_for_desc(MTLTextureDescriptor *desc) {
     tp.sample_count = static_cast<uint32_t>(std::max<NSUInteger>(1, _sampleCount));
 
     const uint64_t rootGen = __atomic_load_n(&root->_writeGen, __ATOMIC_ACQUIRE);
-    bool needWrite = (_ticSyncedGen < rootGen);
+    const uint32_t rootSeed = root->_iosurface ? IOSurfaceGetSeed(root->_iosurface) : 0U;
+    bool needWrite = (_ticSyncedGen < rootGen) ||
+                     (root->_iosurface && (!_hasTicSyncedSeed || _ticSyncedSeed != rootSeed));
 
     if (isBuf) {
         tp.mtl_pixel_format = static_cast<uint32_t>(_pixelFormat);
@@ -4496,7 +4879,7 @@ static inline uint32_t nnv_swizzle_for_desc(MTLTextureDescriptor *desc) {
         tp.depth_or_layers = 1U;
         tp.num_mips = 1U;
         tp.total_image_mips = 1U;
-        needWrite = true;
+        if (tp.gpu_va != _ticSyncedVa) needWrite = true;
     } else if ([self ensureBlockLinearShadowSyncedOnRoot:root cmdBuf:cmdBuf]) {
         const uint32_t totalMips = static_cast<uint32_t>(std::min<NSUInteger>(16, std::max<NSUInteger>(1, root->_rootMipCount ? root->_rootMipCount : root->_mipmapLevelCount)));
         const uint32_t blSlices = (_textureType == MTLTextureType3D)
@@ -4515,16 +4898,21 @@ static inline uint32_t nnv_swizzle_for_desc(MTLTextureDescriptor *desc) {
         tp.total_image_mips = totalMips;
         tp.gob_h_log2 = 0U;
         tp.gob_d_log2 = 0U;
-        needWrite = true;
+        if (tp.gpu_va != _ticSyncedVa) needWrite = true;
     } else {
         return 0U;
     }
 
-    if (needWrite || _ticSyncedGen == 0ULL) {
+    if (needWrite || _ticSyncedGen == 0ULL || tp.gpu_va != _ticSyncedVa) {
         uint32_t words[8] = {};
         if (nnv_ffi_encode_tic(&tp, words) == 0) {
             [_state writeTicSlot:_primaryTicSlot words:words];
             _ticSyncedGen = rootGen;
+            _ticSyncedVa = tp.gpu_va;
+            if (root->_iosurface) {
+                _ticSyncedSeed = rootSeed;
+                _hasTicSyncedSeed = true;
+            }
         }
     }
     return _primaryTicSlot;
@@ -4610,9 +4998,29 @@ static inline uint32_t nnv_swizzle_for_desc(MTLTextureDescriptor *desc) {
     return _bo.bytes ? static_cast<NSUInteger>(_bo.bytes) : (_bytesPerRow * _height);
 }
 
+static void nnv_heap_max_fences(id<MTLHeap> h, uint64_t *waitGr, uint64_t *waitCe);
+
 - (void)replaceRegion:(MTLRegion)region mipmapLevel:(NSUInteger)level slice:(NSUInteger)slice withBytes:(const void *)pixelBytes bytesPerRow:(NSUInteger)bytesPerRow bytesPerImage:(NSUInteger)bytesPerImage {
     if (!_cpuBase || !pixelBytes) return;
-    if (_state) [_state waitAllPendingTimeoutMs:500U];
+    if (_state) {
+        NNVTexture *root = [self rootTexture];
+        uint64_t waitGr = _lastGrFence.load(std::memory_order_acquire);
+        uint64_t waitCe = _lastCeFence.load(std::memory_order_acquire);
+        if (root && root != self) {
+            waitGr = std::max(waitGr, root->_lastGrFence.load(std::memory_order_acquire));
+            waitCe = std::max(waitCe, root->_lastCeFence.load(std::memory_order_acquire));
+        }
+        if (root && root->_parentBuffer) {
+            waitGr = std::max(waitGr, root->_parentBuffer->_lastGrFence.load(std::memory_order_acquire));
+            waitCe = std::max(waitCe, root->_parentBuffer->_lastCeFence.load(std::memory_order_acquire));
+        }
+        id<MTLHeap> h = root ? root->_heap : _heap;
+        nnv_heap_max_fences(h, &waitGr, &waitCe);
+        if (waitGr > _state->_completedGrFence.load(std::memory_order_acquire) ||
+            waitCe > _state->_completedCeFence.load(std::memory_order_acquire)) {
+            (void)[_state waitForPendingGr:waitGr ce:waitCe timeoutMs:500U];
+        }
+    }
     const bool isBc = nnv_is_bc_format(_pixelFormat);
     uint32_t bpp = nnv_bytes_per_pixel(_pixelFormat);
     uint32_t dstPitch = [self rowBytesForLevel:level];
@@ -6340,6 +6748,8 @@ struct NnvCachedStageEntry {
     uint32_t inlineTscShifted[NM_NAK_CB0_MAX_INLINE_SAMPLER_SLOTS]{};
     uint32_t inlineSamplerCount = 0;
     uint32_t fbFetchMask = 0;
+    uint32_t rwBufMask = 0;
+    uint64_t rwTexMask[2]{0ULL, 0ULL};
     char fnName[96]{};
 
     ~NnvCachedStageEntry() {
@@ -6373,6 +6783,8 @@ struct NnvCompiledStage {
     uint32_t inlineTscShifted[NM_NAK_CB0_MAX_INLINE_SAMPLER_SLOTS]{};
     uint32_t inlineSamplerCount = 0;
     uint32_t fbFetchMask = 0;
+    uint32_t rwBufMask = 0;
+    uint64_t rwTexMask[2]{0ULL, 0ULL};
     char fnName[96]{};
 };
 
@@ -6401,6 +6813,9 @@ static inline void nnv_populate_stage_from_cache(const std::shared_ptr<NnvCached
     memcpy(out->inlineTscShifted, entry->inlineTscShifted, sizeof(out->inlineTscShifted));
     out->inlineSamplerCount = entry->inlineSamplerCount;
     out->fbFetchMask = entry->fbFetchMask;
+    out->rwBufMask = entry->rwBufMask;
+    out->rwTexMask[0] = entry->rwTexMask[0];
+    out->rwTexMask[1] = entry->rwTexMask[1];
     memcpy(out->fnName, entry->fnName, sizeof(out->fnName));
 }
 
@@ -6827,6 +7242,16 @@ static bool nnv_compile_function_stage(NNVDeviceState *state,
             if (b.kind == NM_AIR_BIND_FRAMEBUFFER_FETCH && b.metal_index < 8U) {
                 out->fbFetchMask |= (1U << b.metal_index);
             }
+            if (b.kind == NM_AIR_BIND_BUFFER_DEVICE &&
+                b.metal_index < NM_NAK_CB0_MAX_BUF_SLOTS &&
+                (b.access & NM_AIR_ACCESS_WRITE) != 0U) {
+                out->rwBufMask |= (1U << b.metal_index);
+            }
+            if (b.kind == NM_AIR_BIND_TEXTURE &&
+                b.metal_index < NM_NAK_CB0_MAX_TEX_SLOTS &&
+                (b.access & NM_AIR_ACCESS_WRITE) != 0U) {
+                out->rwTexMask[b.metal_index >> 6U] |= (1ULL << (b.metal_index & 63U));
+            }
             if (b.metal_index == 31U && b.buffer_size == 400U && b.type_size > 0U) {
                 out->imageblockSampleBytes = b.type_size;
             }
@@ -6891,6 +7316,9 @@ static bool nnv_compile_function_stage(NNVDeviceState *state,
         memcpy(entry->inlineTscShifted, out->inlineTscShifted, sizeof(entry->inlineTscShifted));
         entry->inlineSamplerCount = out->inlineSamplerCount;
         entry->fbFetchMask = out->fbFetchMask;
+        entry->rwBufMask = out->rwBufMask;
+        entry->rwTexMask[0] = out->rwTexMask[0];
+        entry->rwTexMask[1] = out->rwTexMask[1];
         memcpy(entry->fnName, out->fnName, sizeof(entry->fnName));
         std::unordered_map<std::array<uint8_t, 32>, std::shared_ptr<NnvCachedStageEntry>,
                            NnvNakCacheKeyHash> evicted;
@@ -7474,6 +7902,13 @@ static inline uint64_t nnv_compute_texture_heap_bytes(MTLTextureDescriptor *desc
     }
     return self;
 }
+static void nnv_heap_max_fences(id<MTLHeap> h, uint64_t *waitGr, uint64_t *waitCe) {
+    if (h && [h isKindOfClass:[NNVHeap class]]) {
+        NNVHeap *nh = (NNVHeap *)h;
+        *waitGr = std::max(*waitGr, nh->_lastGrFence.load(std::memory_order_acquire));
+        *waitCe = std::max(*waitCe, nh->_lastCeFence.load(std::memory_order_acquire));
+    }
+}
 - (void)_initFreeList {
     os_unfair_lock_lock(&_heapLock);
     _freeRanges.clear();
@@ -7843,6 +8278,8 @@ static inline uint64_t nnv_compute_texture_heap_bytes(MTLTextureDescriptor *desc
     NSMutableArray<id<MTLDrawable>> *_drawables;
     NSMutableArray *_retainedObjects;
     NSMutableArray *_importedResources;
+    std::unordered_set<const void *> _retainedObjectSet;
+    std::unordered_set<const void *> _trackedResourceSet;
     std::vector<NnvBoAlloc> _touchedImports;
     std::vector<uint32_t> _grPendingWords;
     NnvGrStateCache _grState;
@@ -7866,6 +8303,7 @@ static inline uint64_t nnv_compute_texture_heap_bytes(MTLTextureDescriptor *desc
     uint64_t _pendingCeSem;
 }
 - (instancetype)initWithQueue:(NNVCommandQueue *)queue;
+- (void)trackResourceForFence:(id)res;
 - (void)retainObj:(id)obj;
 - (void)recordImportedBo:(const NnvBoAlloc &)bo;
 - (void)appendGrWords:(const uint32_t *)words count:(uint32_t)count uploadBytes:(uint64_t)uploadBytes uploadHalfMask:(uint32_t)halfMask;
@@ -8175,7 +8613,8 @@ static inline void nnv_write_cb0_uav_slot(uint32_t *cb0, uint32_t slot, NNVTextu
             sz64 = std::max<uint64_t>(inLens[i], 16ULL);
         } else if (bufs[i] && bufs[i]->_bo.gpuVa != 0 && (bufs[i]->_boOffset + offs[i]) < bufs[i]->_bo.bytes) {
             if (bufs[i]->_bo.handle != 0 && _state) {
-                if (_cmdBuf) [_cmdBuf recordImportedBo:bufs[i]->_bo];
+                const bool bufWritable = !stage || !stage->valid || ((stage->rwBufMask & (1U << i)) != 0U);
+                if (_cmdBuf && bufWritable) [_cmdBuf recordImportedBo:bufs[i]->_bo];
                 if ([bufs[i] storageMode] != MTLStorageModePrivate) {
                     [_state syncBo:&bufs[i]->_bo flags:NNV_SYNC_FLAG_FOR_GPU];
                 }
@@ -8194,14 +8633,18 @@ static inline void nnv_write_cb0_uav_slot(uint32_t *cb0, uint32_t slot, NNVTextu
     for (uint32_t i = 0; i < NM_NAK_CB0_MAX_TEX_SLOTS; ++i) {
         NNVTexture *t = texs[i];
         if (!t) continue;
+        const bool texWritable = (!stage || !stage->valid)
+            ? ((t->_usage & MTLTextureUsageShaderWrite) != 0U)
+            : ((stage->rwTexMask[i >> 6U] & (1ULL << (i & 63U))) != 0ULL);
         if (t->_bo.handle != 0 && _state) {
-            if (_cmdBuf) [_cmdBuf recordImportedBo:t->_bo];
+            if (_cmdBuf && texWritable) [_cmdBuf recordImportedBo:t->_bo];
             if ([t storageMode] != MTLStorageModePrivate) {
                 [_state syncBo:&t->_bo flags:NNV_SYNC_FLAG_FOR_GPU];
             }
         }
         cb0[texBase + i] = [t ensureHardwareTicSlotWithCmdBuf:_cmdBuf];
         nnv_write_cb0_uav_slot(cb0, i, t);
+        if (texWritable) [t markModified];
     }
     const uint32_t smpBase = NM_NAK_CB0_SAMPLER_OFFSET / 4U;
     for (uint32_t s = 0; s < 16U; ++s) {
@@ -8315,7 +8758,6 @@ static inline void nnv_write_cb0_uav_slot(uint32_t *cb0, uint32_t slot, NNVTextu
                           !_ztShadowLoaded;
     if (needLoad && origVa != 0ULL) {
         if (zt->_bo.handle != 0 && _state) {
-            if (_cmdBuf && zt->_bo.imported) [_cmdBuf recordImportedBo:zt->_bo];
             [_state syncBo:&zt->_bo flags:NNV_SYNC_FLAG_FOR_GPU];
         }
         [self emitCeCopyPitchBlSrc:origVa srcPitch:origPitch srcIsBl:false srcHeight:zh
@@ -8469,11 +8911,9 @@ static inline void nnv_write_cb0_uav_slot(uint32_t *cb0, uint32_t slot, NNVTextu
     if (_drawCount == 1U) {
         for (uint32_t ti = 0; ti < NM_NAK_CB0_MAX_TEX_SLOTS; ++ti) {
             if (_vsTextures[ti] && _vsTextures[ti]->_bo.imported) {
-                if (_cmdBuf) [_cmdBuf recordImportedBo:_vsTextures[ti]->_bo];
                 [_state syncBo:&_vsTextures[ti]->_bo flags:NNV_SYNC_FLAG_FOR_GPU];
             }
             if (_fsTextures[ti] && _fsTextures[ti]->_bo.imported) {
-                if (_cmdBuf) [_cmdBuf recordImportedBo:_fsTextures[ti]->_bo];
                 [_state syncBo:&_fsTextures[ti]->_bo flags:NNV_SYNC_FLAG_FOR_GPU];
             }
         }
@@ -8802,7 +9242,6 @@ static inline void nnv_write_cb0_uav_slot(uint32_t *cb0, uint32_t slot, NNVTextu
         NNVBuffer *ib = (NNVBuffer *)indexBuffer;
         if (_cmdBuf) [_cmdBuf retainObj:ib];
         if (ib->_bo.handle != 0 && _state) {
-            if (_cmdBuf) [_cmdBuf recordImportedBo:ib->_bo];
             [_state syncBo:&ib->_bo flags:NNV_SYNC_FLAG_FOR_GPU];
         }
         if (ib->_bo.gpuVa && (ib->_boOffset + indexBufferOffset) < ib->_bo.bytes) {
@@ -8942,6 +9381,7 @@ static inline void nnv_write_cb0_uav_slot(uint32_t *cb0, uint32_t slot, NNVTextu
         bool wantStore = (_depthTarget == ztTex && _depthStoreAction != MTLStoreActionDontCare) ||
                          (_stencilTarget == ztTex && _stencilStoreAction != MTLStoreActionDontCare);
         if (_usingZtShadow && wantStore && (_drawCount > 0U || _doClearDepth || _doClearStencil) && zOrigVa != 0ULL) {
+            if (ztTex->_bo.handle != 0 && _cmdBuf) [_cmdBuf recordImportedBo:ztTex->_bo];
             [self emitCeCopyPitchBlSrc:ztTex->_ztShadowBo.gpuVa srcPitch:ztTex->_ztShadowPitch srcIsBl:true srcHeight:zh
                                    dst:zOrigVa dstPitch:zOrigPitch dstIsBl:false dstHeight:zh
                               rowBytes:(zw * bpp) rows:zh];
@@ -9039,7 +9479,7 @@ static inline void nnv_write_cb0_uav_slot(uint32_t *cb0, uint32_t slot, NNVTextu
     if ([resource isKindOfClass:[NNVTexture class]]) {
         NNVTexture *t = (NNVTexture *)resource;
         if (t->_bo.handle != 0) {
-            if (_cmdBuf && (t->_bo.imported || (usage & MTLResourceUsageWrite))) [_cmdBuf recordImportedBo:t->_bo];
+            if (_cmdBuf && (usage & MTLResourceUsageWrite)) [_cmdBuf recordImportedBo:t->_bo];
             [_state syncBo:&t->_bo flags:NNV_SYNC_FLAG_FOR_GPU];
         }
         if (usage & MTLResourceUsageRead) (void)[t ensureHardwareTicSlotWithCmdBuf:_cmdBuf];
@@ -9047,7 +9487,7 @@ static inline void nnv_write_cb0_uav_slot(uint32_t *cb0, uint32_t slot, NNVTextu
     } else if ([resource isKindOfClass:[NNVBuffer class]]) {
         NNVBuffer *b = (NNVBuffer *)resource;
         if (b->_bo.handle != 0) {
-            if (_cmdBuf && (b->_bo.imported || (usage & MTLResourceUsageWrite))) [_cmdBuf recordImportedBo:b->_bo];
+            if (_cmdBuf && (usage & MTLResourceUsageWrite)) [_cmdBuf recordImportedBo:b->_bo];
             [_state syncBo:&b->_bo flags:NNV_SYNC_FLAG_FOR_GPU];
         }
     }
@@ -9232,7 +9672,8 @@ static inline void nnv_write_cb0_uav_slot(uint32_t *cb0, uint32_t slot, NNVTextu
             sz64 = std::max<uint64_t>(_inlineLen[i], 16ULL);
         } else if (_buffers[i] && _buffers[i]->_bo.gpuVa != 0 && (_buffers[i]->_boOffset + _offsets[i]) < _buffers[i]->_bo.bytes) {
             if (_buffers[i]->_bo.handle != 0) {
-                if (_cmdBuf) [_cmdBuf recordImportedBo:_buffers[i]->_bo];
+                const bool bufWritable = !stage || !stage->valid || ((stage->rwBufMask & (1U << i)) != 0U);
+                if (_cmdBuf && bufWritable) [_cmdBuf recordImportedBo:_buffers[i]->_bo];
                 [_state syncBo:&_buffers[i]->_bo flags:NNV_SYNC_FLAG_FOR_GPU];
             }
             va = _buffers[i]->_bo.gpuVa + _buffers[i]->_boOffset + _offsets[i];
@@ -9255,8 +9696,11 @@ static inline void nnv_write_cb0_uav_slot(uint32_t *cb0, uint32_t slot, NNVTextu
     for (uint32_t i = 0; i < NM_NAK_CB0_MAX_TEX_SLOTS; ++i) {
         NNVTexture *t = _textures[i];
         if (!t) continue;
+        const bool texWritable = (!stage || !stage->valid)
+            ? ((t->_usage & MTLTextureUsageShaderWrite) != 0U)
+            : ((stage->rwTexMask[i >> 6U] & (1ULL << (i & 63U))) != 0ULL);
         if (t->_bo.handle != 0) {
-            if (_cmdBuf) [_cmdBuf recordImportedBo:t->_bo];
+            if (_cmdBuf && texWritable) [_cmdBuf recordImportedBo:t->_bo];
             [_state syncBo:&t->_bo flags:NNV_SYNC_FLAG_FOR_GPU];
         }
         cb0Words[csTexBase + i] = [t ensureHardwareTicSlotWithCmdBuf:_cmdBuf];
@@ -9402,7 +9846,11 @@ static inline void nnv_write_cb0_uav_slot(uint32_t *cb0, uint32_t slot, NNVTextu
         cb->_grState.slm_total_bytes = 0ULL;
         cb->_grState.slm_bytes_per_warp = 0U;
         for (uint32_t i = 0; i < NM_NAK_CB0_MAX_TEX_SLOTS; ++i) {
-            if (_textures[i] && (_textures[i]->_usage & MTLTextureUsageShaderWrite)) {
+            if (!_textures[i]) continue;
+            const bool texWritable = (!stage || !stage->valid)
+                ? ((_textures[i]->_usage & MTLTextureUsageShaderWrite) != 0U)
+                : ((stage->rwTexMask[i >> 6U] & (1ULL << (i & 63U))) != 0ULL);
+            if (texWritable) {
                 [_textures[i] markModified];
             }
         }
@@ -9428,7 +9876,7 @@ static inline void nnv_write_cb0_uav_slot(uint32_t *cb0, uint32_t slot, NNVTextu
     if ([resource isKindOfClass:[NNVTexture class]]) {
         NNVTexture *t = (NNVTexture *)resource;
         if (t->_bo.handle != 0) {
-            if (_cmdBuf && (t->_bo.imported || (usage & MTLResourceUsageWrite))) [_cmdBuf recordImportedBo:t->_bo];
+            if (_cmdBuf && (usage & MTLResourceUsageWrite)) [_cmdBuf recordImportedBo:t->_bo];
             [_state syncBo:&t->_bo flags:NNV_SYNC_FLAG_FOR_GPU];
         }
         if (usage & MTLResourceUsageRead) (void)[t ensureHardwareTicSlotWithCmdBuf:_cmdBuf];
@@ -9436,7 +9884,7 @@ static inline void nnv_write_cb0_uav_slot(uint32_t *cb0, uint32_t slot, NNVTextu
     } else if ([resource isKindOfClass:[NNVBuffer class]]) {
         NNVBuffer *b = (NNVBuffer *)resource;
         if (b->_bo.handle != 0) {
-            if (_cmdBuf && (b->_bo.imported || (usage & MTLResourceUsageWrite))) [_cmdBuf recordImportedBo:b->_bo];
+            if (_cmdBuf && (usage & MTLResourceUsageWrite)) [_cmdBuf recordImportedBo:b->_bo];
             [_state syncBo:&b->_bo flags:NNV_SYNC_FLAG_FOR_GPU];
         }
     }
@@ -9553,7 +10001,6 @@ static inline void nnv_write_cb0_uav_slot(uint32_t *cb0, uint32_t slot, NNVTextu
     }
     if (_state && _state->_hasCeCh && _cmdBuf && src->_bo.gpuVa && dst->_bo.gpuVa) {
         if (src->_bo.handle != 0) {
-            if (src->_bo.imported) [_cmdBuf recordImportedBo:src->_bo];
             [_state syncBo:&src->_bo flags:NNV_SYNC_FLAG_FOR_GPU];
         }
         if (dst->_bo.handle != 0) {
@@ -9677,7 +10124,6 @@ static inline void nnv_write_cb0_uav_slot(uint32_t *cb0, uint32_t slot, NNVTextu
     uint64_t dstVaBase = [dst gpuVaForLevel:destinationLevel slice:destinationSlice];
     if (_state && _state->_hasCeCh && _cmdBuf && srcVaBase != 0 && dstVaBase != 0) {
         if (src->_bo.handle != 0) {
-            [_cmdBuf recordImportedBo:src->_bo];
             [_state syncBo:&src->_bo flags:NNV_SYNC_FLAG_FOR_GPU];
         }
         if (dst->_bo.handle != 0) {
@@ -9753,7 +10199,6 @@ static inline void nnv_write_cb0_uav_slot(uint32_t *cb0, uint32_t slot, NNVTextu
     uint64_t srcImgStride = sourceBytesPerImage ? sourceBytesPerImage : (static_cast<uint64_t>(srcPitch) * rows);
     if (_state && _state->_hasCeCh && _cmdBuf && src->_bo.gpuVa != 0 && dstVaBase != 0) {
         if (src->_bo.handle != 0) {
-            [_cmdBuf recordImportedBo:src->_bo];
             [_state syncBo:&src->_bo flags:NNV_SYNC_FLAG_FOR_GPU];
         }
         if (dst->_bo.handle != 0) {
@@ -9829,7 +10274,6 @@ static inline void nnv_write_cb0_uav_slot(uint32_t *cb0, uint32_t slot, NNVTextu
     uint64_t dstImgStride = destinationBytesPerImage ? destinationBytesPerImage : (static_cast<uint64_t>(dstPitch) * rows);
     if (_state && _state->_hasCeCh && _cmdBuf && srcVaBase != 0 && dst->_bo.gpuVa != 0) {
         if (src->_bo.handle != 0) {
-            [_cmdBuf recordImportedBo:src->_bo];
             [_state syncBo:&src->_bo flags:NNV_SYNC_FLAG_FOR_GPU];
         }
         if (dst->_bo.handle != 0) {
@@ -10118,38 +10562,41 @@ static inline void nnv_write_cb0_uav_slot(uint32_t *cb0, uint32_t slot, NNVTextu
     pthread_cond_destroy(&_waitCond);
     pthread_mutex_destroy(&_waitMutex);
 }
+- (void)trackResourceForFence:(id)res {
+    if (!res) return;
+    if (_trackedResourceSet.insert((__bridge const void *)res).second) {
+        [_importedResources addObject:res];
+    }
+}
 - (void)retainObj:(id)obj {
     if (!obj) return;
+    if (!_retainedObjectSet.insert((__bridge const void *)obj).second) {
+        return;
+    }
     [_retainedObjects addObject:obj];
     if ([obj isKindOfClass:[NNVBuffer class]]) {
         NNVBuffer *b = (NNVBuffer *)obj;
-        if (b->_bo.imported && [_importedResources indexOfObjectIdenticalTo:b] == NSNotFound) {
-            [_importedResources addObject:b];
-        }
+        [self trackResourceForFence:b];
         id<MTLHeap> h = b->_heap;
-        if ([h isKindOfClass:[NNVHeap class]] && ((NNVHeap *)h)->_bo.imported &&
-            [_importedResources indexOfObjectIdenticalTo:h] == NSNotFound) {
-            [_importedResources addObject:h];
+        if ([h isKindOfClass:[NNVHeap class]]) {
+            [self trackResourceForFence:h];
         }
     } else if ([obj isKindOfClass:[NNVTexture class]]) {
-        NNVTexture *root = [(NNVTexture *)obj rootTexture];
-        if (root && root->_bo.imported && [_importedResources indexOfObjectIdenticalTo:root] == NSNotFound) {
-            [_importedResources addObject:root];
+        NNVTexture *t = (NNVTexture *)obj;
+        [self trackResourceForFence:t];
+        NNVTexture *root = [t rootTexture];
+        if (root && root != t) {
+            [self trackResourceForFence:root];
         }
-        if (root && root->_parentBuffer && root->_parentBuffer->_bo.imported &&
-            [_importedResources indexOfObjectIdenticalTo:root->_parentBuffer] == NSNotFound) {
-            [_importedResources addObject:root->_parentBuffer];
+        if (root && root->_parentBuffer) {
+            [self trackResourceForFence:root->_parentBuffer];
         }
         id<MTLHeap> h = root ? root->_heap : nil;
-        if ([h isKindOfClass:[NNVHeap class]] && ((NNVHeap *)h)->_bo.imported &&
-            [_importedResources indexOfObjectIdenticalTo:h] == NSNotFound) {
-            [_importedResources addObject:h];
+        if ([h isKindOfClass:[NNVHeap class]]) {
+            [self trackResourceForFence:h];
         }
     } else if ([obj isKindOfClass:[NNVHeap class]]) {
-        NNVHeap *h = (NNVHeap *)obj;
-        if (h->_bo.imported && [_importedResources indexOfObjectIdenticalTo:h] == NSNotFound) {
-            [_importedResources addObject:h];
-        }
+        [self trackResourceForFence:obj];
     }
 }
 - (void)stampImportedResourcesForGr:(bool)useGr fence:(uint64_t)semVal {
@@ -10214,6 +10661,7 @@ static inline void nnv_write_cb0_uav_slot(uint32_t *cb0, uint32_t slot, NNVTextu
 }
 - (void)encodeWaitForEvent:(id<MTLEvent>)event value:(uint64_t)value {}
 - (void)recordImportedBo:(const NnvBoAlloc &)bo {
+    if (bo.handle == 0) return;
     for (const auto &e : _touchedImports) {
         if (e.handle == bo.handle) return;
     }
@@ -10366,7 +10814,18 @@ static inline void nnv_write_cb0_uav_slot(uint32_t *cb0, uint32_t slot, NNVTextu
         }
     }
     [_importedResources removeAllObjects];
+    _trackedResourceSet.clear();
     [_retainedObjects removeAllObjects];
+    _retainedObjectSet.clear();
+    if (_state) {
+        const uint64_t oldestIdle = _state->_ioSurfaceOldestIdleNs.load(std::memory_order_relaxed);
+        if (oldestIdle != 0ULL) {
+            const uint64_t nowNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+            if (nowNs > oldestIdle && (nowNs - oldestIdle) > kNnvIoSurfaceIdleTtlNs) {
+                [_state sweepIoSurfaceCache:false];
+            }
+        }
+    }
     for (NSDictionary *sig in _pendingSignals) {
         NNVSharedEvent *ev = sig[@"event"];
         NSNumber *val = sig[@"value"];
@@ -10576,7 +11035,9 @@ static inline void nnv_write_cb0_uav_slot(uint32_t *cb0, uint32_t slot, NNVTextu
             NNVTexture *t = (NNVTexture *)alloc;
             [self retainObj:t];
             if (t->_bo.handle != 0) {
-                [self recordImportedBo:t->_bo];
+                if ((t->_usage & MTLTextureUsageShaderWrite) != 0U) {
+                    [self recordImportedBo:t->_bo];
+                }
                 [_state syncBo:&t->_bo flags:NNV_SYNC_FLAG_FOR_GPU];
             }
             (void)[t ensureHardwareTicSlot];
