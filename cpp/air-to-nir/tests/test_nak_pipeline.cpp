@@ -910,6 +910,622 @@ int main(int argc, char **argv) {
         std::printf("[PASS] GA10B SM87 64-bit buffer addressing (>4 GiB GEP + 64-bit cb0 size bounds check)\n");
     }
 
+    // 7. Tiered Loop Unrolling (< 256 BBs -> 32u unrolls 9-tap blur TEX.B; >= 256 BBs -> 4u caps uber-shaders)
+    {
+        auto count_occ = [](const char *hay, const char *needle) -> int {
+            if (!hay || !needle) return 0;
+            std::string s(hay);
+            int c = 0;
+            size_t pos = 0, n = std::strlen(needle);
+            while ((pos = s.find(needle, pos)) != std::string::npos) {
+                ++c;
+                pos += n;
+            }
+            return c;
+        };
+
+        auto build_blur_loop_fs = [](ModBuilder &mb, uint32_t prefix_bbs) -> AirEntryPointMeta {
+            const uint32_t tv = mb.t_void();
+            const uint32_t ti1 = mb.t_int(1);
+            const uint32_t ti32 = mb.t_int(32);
+            const uint32_t tf32 = mb.t_float();
+            const uint32_t tv2 = mb.t_vec(tf32, 2);
+            const uint32_t tv4 = mb.t_vec(tf32, 4);
+            const uint32_t t_tex = mb.t_ptr(ti32, 1);
+            const uint32_t t_smp = mb.t_ptr(ti32, 2);
+
+            const uint32_t fn_samp = mb.add_func(
+                "air.sample_texture_2d.v4f32",
+                mb.t_fn(tv4, {t_tex, t_smp, tv2}), true);
+            const uint32_t c_i0 = mb.add_const_int(ti32, 0);
+            const uint32_t c_i1 = mb.add_const_int(ti32, 1);
+            const uint32_t c_i9 = mb.add_const_int(ti32, 9);
+            const uint32_t c_f0 = mb.add_const_float(tf32, 0.0f);
+            const uint32_t c_step = mb.add_const_float(tf32, 0.01f);
+            AirConstant cv0; cv0.kind = ValueKind::ConstAggregate; cv0.type_id = tv4;
+            cv0.elems = {c_f0, c_f0, c_f0, c_f0};
+            const uint32_t c_v4_zero = static_cast<uint32_t>(mb.mod.values.size());
+            mb.mod.constants.push_back(cv0);
+            mb.mod.values.push_back(AirValueRef{ValueKind::ConstAggregate, tv4,
+                                                static_cast<uint32_t>(mb.mod.constants.size() - 1u)});
+
+            const uint32_t fnt = mb.t_fn(tv4, {t_tex, t_smp, tv2});
+            const uint32_t fidx = mb.add_func(prefix_bbs >= 256u ? "uber_blur9_fs" : "blur9_fs", fnt);
+            const uint32_t loop_hdr = prefix_bbs + 1u;
+            const uint32_t exit_bb = prefix_bbs + 2u;
+            mb.begin_func_body(fidx, prefix_bbs + 3u);
+
+            const uint32_t a_tex = mb.mod.functions[fidx].arg_value_ids[0];
+            const uint32_t a_smp = mb.mod.functions[fidx].arg_value_ids[1];
+            const uint32_t a_uv  = mb.mod.functions[fidx].arg_value_ids[2];
+
+            for (uint32_t bi = 0; bi <= prefix_bbs; ++bi) {
+                AirInst br; br.kind = InstKind::Br; br.type_id = tv; br.br_is_cond = false;
+                br.br_true_bb = bi + 1u;
+                mb.emit(fidx, bi, br, false);
+            }
+
+            // loop_hdr: phi i (0, i_next), phi acc (0, acc_next)
+            AirInst phi_i; phi_i.kind = InstKind::Phi; phi_i.type_id = ti32;
+            const uint32_t v_i = mb.emit(fidx, loop_hdr, phi_i);
+            AirInst phi_acc; phi_acc.kind = InstKind::Phi; phi_acc.type_id = tv4;
+            const uint32_t v_acc = mb.emit(fidx, loop_hdr, phi_acc);
+
+            AirInst sitofp; sitofp.kind = InstKind::Cast; sitofp.opcode = 5 /* UIToFP */; sitofp.type_id = tf32;
+            sitofp.operands = {v_i};
+            const uint32_t v_if = mb.emit(fidx, loop_hdr, sitofp);
+            AirInst dx; dx.kind = InstKind::BinOp; dx.opcode = 2 /* FMUL */; dx.type_id = tf32;
+            dx.operands = {v_if, c_step};
+            const uint32_t v_dx = mb.emit(fidx, loop_hdr, dx);
+            AirInst uvx; uvx.kind = InstKind::ExtractElement; uvx.type_id = tf32;
+            uvx.operands = {a_uv, c_i0};
+            const uint32_t v_uvx = mb.emit(fidx, loop_hdr, uvx);
+            AirInst nx; nx.kind = InstKind::BinOp; nx.opcode = 0 /* FADD */; nx.type_id = tf32;
+            nx.operands = {v_uvx, v_dx};
+            const uint32_t v_nx = mb.emit(fidx, loop_hdr, nx);
+            AirInst nuv; nuv.kind = InstKind::InsertElement; nuv.type_id = tv2;
+            nuv.operands = {a_uv, v_nx, c_i0};
+            const uint32_t v_nuv = mb.emit(fidx, loop_hdr, nuv);
+
+            AirInst call; call.kind = InstKind::Call; call.type_id = tv4;
+            call.callee_val_id = mb.mod.functions[fn_samp].value_id;
+            call.operands = {a_tex, a_smp, v_nuv};
+            const uint32_t v_s = mb.emit(fidx, loop_hdr, call);
+
+            AirInst acc_n; acc_n.kind = InstKind::BinOp; acc_n.opcode = 0 /* FADD */; acc_n.type_id = tv4;
+            acc_n.operands = {v_acc, v_s};
+            const uint32_t v_acc_n = mb.emit(fidx, loop_hdr, acc_n);
+
+            AirInst inext; inext.kind = InstKind::BinOp; inext.opcode = 0 /* ADD */; inext.type_id = ti32;
+            inext.operands = {v_i, c_i1};
+            const uint32_t v_inext = mb.emit(fidx, loop_hdr, inext);
+
+            AirInst cmp; cmp.kind = InstKind::Cmp; cmp.opcode = 36 /* ULT */; cmp.type_id = ti1;
+            cmp.operands = {v_inext, c_i9};
+            const uint32_t v_cond = mb.emit(fidx, loop_hdr, cmp);
+
+            AirInst cbr; cbr.kind = InstKind::Br; cbr.type_id = tv; cbr.br_is_cond = true;
+            cbr.br_cond_val = v_cond; cbr.br_true_bb = loop_hdr; cbr.br_false_bb = exit_bb;
+            mb.emit(fidx, loop_hdr, cbr, false);
+
+            mb.mod.functions[fidx].blocks[loop_hdr].insts[0].phi = {
+                {c_i0, prefix_bbs}, {v_inext, loop_hdr}
+            };
+            mb.mod.functions[fidx].blocks[loop_hdr].insts[1].phi = {
+                {c_v4_zero, prefix_bbs}, {v_acc_n, loop_hdr}
+            };
+
+            AirInst ret; ret.kind = InstKind::Ret; ret.type_id = tv; ret.operands = {v_acc_n};
+            mb.emit(fidx, exit_bb, ret, false);
+            mb.mod.precompute_type_layouts();
+
+            AirEntryPointMeta ep;
+            ep.stage = AirStage::Fragment;
+            ep.func_name = mb.mod.functions[fidx].name;
+            ep.func_val_id = mb.mod.functions[fidx].value_id;
+            AirArgMeta at; at.arg_index = 0; at.kind = AirArgKind::Texture; at.location_index = 0; at.has_location_index = true; at.tex_dim = 2;
+            AirArgMeta as; as.arg_index = 1; as.kind = AirArgKind::Sampler; as.location_index = 0; as.has_location_index = true;
+            AirArgMeta au; au.arg_index = 2; au.kind = AirArgKind::FragmentInput; au.location_index = 0; au.has_location_index = true; au.stage_io_tag = "user(locn0)";
+            ep.inputs = {at, as, au};
+            AirOutputMeta o0; o0.kind = AirOutputKind::RenderTarget; o0.rt_index = 0;
+            ep.outputs = {o0};
+            return ep;
+        };
+
+        NmNakCompiler *comp = nullptr;
+        check_or_die(nm_nak_compiler_create(NM_AIR_CHIP_NVIDIA_GA10B, &comp) == NM_AIR_OK, "unroll comp create");
+        LoweringOptions opts;
+        opts.bindless = false;
+        opts.capture_disasm = true;
+
+        ModBuilder mb_reg;
+        AirEntryPointMeta ep_reg = build_blur_loop_fs(mb_reg, 0u);
+        NmNakCompiledShader sh_reg{};
+        check_or_die(nm::air::compile_air_module_to_nak(comp, mb_reg.mod, ep_reg, opts, &sh_reg) == NM_AIR_OK,
+                     "blur9_fs compile");
+        check_or_die(count_occ(sh_reg.asm_utf8, "tex.2d") == 9,
+                     "regular <256 BB 9-tap blur must unroll all 9 tex.2d instructions");
+        nm_nak_shader_free(&sh_reg);
+
+        ModBuilder mb_uber;
+        AirEntryPointMeta ep_uber = build_blur_loop_fs(mb_uber, 256u);
+        NmNakCompiledShader sh_uber{};
+        check_or_die(nm::air::compile_air_module_to_nak(comp, mb_uber.mod, ep_uber, opts, &sh_uber) == NM_AIR_OK,
+                     "uber_blur9_fs compile");
+        check_or_die(count_occ(sh_uber.asm_utf8, "tex.2d") == 1,
+                     "uber >=256 BB 9-tap loop must stay rolled (max_unroll_iterations=4)");
+        nm_nak_shader_free(&sh_uber);
+        nm_nak_compiler_destroy(comp);
+        std::printf("[PASS] Tiered loop unrolling: <256 BBs unrolls 9x TEX.B; >=256 BBs caps at 4\n");
+    }
+
+    // 8. Pre-Descriptor-Lowering Load/Store Vectorization (4x scalar -> 1x 128-bit .b128 load/store)
+    {
+        ModBuilder mb;
+        const uint32_t tv = mb.t_void();
+        const uint32_t ti32 = mb.t_int(32);
+        const uint32_t tf32 = mb.t_float();
+        const uint32_t tptr = mb.t_ptr(tf32, 1);
+        const uint32_t c_two_sh = mb.add_const_int(ti32, 2u);
+        const uint32_t c_idx[4] = {
+            mb.add_const_int(ti32, 0u),
+            mb.add_const_int(ti32, 1u),
+            mb.add_const_int(ti32, 2u),
+            mb.add_const_int(ti32, 3u),
+        };
+        const uint32_t c_scale = mb.add_const_float(tf32, 2.0f);
+        const uint32_t fidx = mb.add_func("vec4_scalar_coalesce_cs", mb.t_fn(tv, {tptr, tptr, ti32}));
+        mb.begin_func_body(fidx);
+        const uint32_t src_buf = mb.mod.functions[fidx].arg_value_ids[0];
+        const uint32_t dst_buf = mb.mod.functions[fidx].arg_value_ids[1];
+        const uint32_t tid = mb.mod.functions[fidx].arg_value_ids[2];
+
+        AirInst shl; shl.kind = InstKind::BinOp; shl.opcode = 7 /* SHL */; shl.type_id = ti32;
+        shl.operands = {tid, c_two_sh};
+        const uint32_t base = mb.emit(fidx, 0, shl);
+
+        uint32_t vals[4]{};
+        for (int k = 0; k < 4; ++k) {
+            AirInst idx; idx.kind = InstKind::BinOp; idx.opcode = 11 /* OR (disjoint base | k) */; idx.type_id = ti32;
+            idx.operands = {base, c_idx[k]};
+            const uint32_t elem_i = (k == 0) ? base : mb.emit(fidx, 0, idx);
+            AirInst gep; gep.kind = InstKind::Gep; gep.type_id = tptr; gep.aux_type_id = tf32;
+            gep.operands = {src_buf, elem_i};
+            const uint32_t p = mb.emit(fidx, 0, gep);
+            AirInst ld; ld.kind = InstKind::Load; ld.type_id = tf32; ld.alignment = (k == 0) ? 16u : 4u;
+            ld.operands = {p};
+            const uint32_t v = mb.emit(fidx, 0, ld);
+            AirInst mul; mul.kind = InstKind::BinOp; mul.opcode = 2 /* FMUL */; mul.type_id = tf32;
+            mul.operands = {v, c_scale};
+            vals[k] = mb.emit(fidx, 0, mul);
+        }
+        for (int k = 0; k < 4; ++k) {
+            AirInst idx; idx.kind = InstKind::BinOp; idx.opcode = 11 /* OR */; idx.type_id = ti32;
+            idx.operands = {base, c_idx[k]};
+            const uint32_t elem_i = (k == 0) ? base : mb.emit(fidx, 0, idx);
+            AirInst gep; gep.kind = InstKind::Gep; gep.type_id = tptr; gep.aux_type_id = tf32;
+            gep.operands = {dst_buf, elem_i};
+            const uint32_t p = mb.emit(fidx, 0, gep);
+            AirInst st; st.kind = InstKind::Store; st.type_id = tv; st.alignment = (k == 0) ? 16u : 4u;
+            st.operands = {p, vals[k]};
+            mb.emit(fidx, 0, st, false);
+        }
+        AirInst ret; ret.kind = InstKind::Ret; ret.type_id = tv;
+        mb.emit(fidx, 0, ret, false);
+        mb.mod.precompute_type_layouts();
+
+        AirEntryPointMeta ep;
+        ep.stage = AirStage::Compute;
+        ep.func_name = "vec4_scalar_coalesce_cs";
+        ep.func_val_id = mb.mod.functions[fidx].value_id;
+        ep.reqd_workgroup_size[0] = 32; ep.reqd_workgroup_size[1] = 1; ep.reqd_workgroup_size[2] = 1;
+        AirArgMeta a2; a2.arg_index = 2; a2.kind = AirArgKind::ThreadPosInGrid;
+        ep.inputs = {make_buf_arg(0, 0, 1, 1), make_buf_arg(1, 1, 1, 2), a2};
+
+        NmNakCompiler *comp = nullptr;
+        check_or_die(nm_nak_compiler_create(NM_AIR_CHIP_NVIDIA_GA10B, &comp) == NM_AIR_OK, "vec comp create");
+        LoweringOptions opts;
+        opts.bindless = false;
+        opts.allow_64bit_buf_offset = true;
+        opts.capture_disasm = true;
+        NmNakCompiledShader sh{};
+        check_or_die(nm::air::compile_air_module_to_nak(comp, mb.mod, ep, opts, &sh) == NM_AIR_OK,
+                     "vec4_scalar_coalesce_cs compile");
+        const std::string asms = sh.asm_utf8 ? sh.asm_utf8 : "";
+        check_or_die(asms.find("ld.global") != std::string::npos && asms.find(".b128") != std::string::npos,
+                     "4 scalar loads must vectorize into 128-bit .b128 global load before bounds check");
+        check_or_die(asms.find("st.global.a64") != std::string::npos &&
+                     asms.rfind(".b128") != asms.find(".b128"),
+                     "4 scalar stores must vectorize into 128-bit .b128 global store");
+        nm_nak_shader_free(&sh);
+        nm_nak_compiler_destroy(comp);
+        std::printf("[PASS] Pre-descriptor-lowering load/store vectorization: 4x scalar -> LDG.128 + STG.128\n");
+    }
+
+    // 9. SM87 Native FP16 (HFMA2) + mediump stage IO/sysvals + fs_key.uses_underestimate=false + NNV_DISABLE_FP16
+    {
+        ModBuilder mb;
+        const uint32_t tv = mb.t_void();
+        const uint32_t ti1 = mb.t_int(1);
+        const uint32_t ti32 = mb.t_int(32);
+        const uint32_t tf16 = mb.t_half();
+        const uint32_t tv2h = mb.t_vec(tf16, 2);
+        const uint32_t tv4h = mb.t_vec(tf16, 4);
+        const uint32_t c_i0 = mb.add_const_int(ti32, 0);
+        const uint32_t c_i1 = mb.add_const_int(ti32, 1);
+        const uint32_t c_h_zero = mb.add_const_half_zero(tf16);
+        AirConstant cv0; cv0.kind = ValueKind::ConstAggregate; cv0.type_id = tv4h;
+        cv0.elems = {c_h_zero, c_h_zero, c_h_zero, c_h_zero};
+        const uint32_t c_v4h_zero = static_cast<uint32_t>(mb.mod.values.size());
+        mb.mod.constants.push_back(cv0);
+        mb.mod.values.push_back(AirValueRef{ValueKind::ConstAggregate, tv4h,
+                                            static_cast<uint32_t>(mb.mod.constants.size() - 1u)});
+
+        // Fragment shader with half4 varying, half2 [[point_coord]], half4 [[position]], bool [[front_facing]] -> half4 [[color(0)]]
+        const uint32_t fidx = mb.add_func("fp16_hfma2_io_fs", mb.t_fn(tv4h, {tv4h, tv2h, tv4h, ti1}));
+        mb.begin_func_body(fidx);
+        const uint32_t a_col = mb.mod.functions[fidx].arg_value_ids[0];
+        const uint32_t a_pt  = mb.mod.functions[fidx].arg_value_ids[1];
+        const uint32_t a_pos = mb.mod.functions[fidx].arg_value_ids[2];
+        const uint32_t a_ff  = mb.mod.functions[fidx].arg_value_ids[3];
+
+        AirInst ptx; ptx.kind = InstKind::ExtractElement; ptx.type_id = tf16; ptx.operands = {a_pt, c_i0};
+        const uint32_t v_ptx = mb.emit(fidx, 0, ptx);
+        AirInst pty; pty.kind = InstKind::ExtractElement; pty.type_id = tf16; pty.operands = {a_pt, c_i1};
+        const uint32_t v_pty = mb.emit(fidx, 0, pty);
+        AirInst ins0; ins0.kind = InstKind::InsertElement; ins0.type_id = tv4h; ins0.operands = {a_pos, v_ptx, c_i0};
+        const uint32_t v_p0 = mb.emit(fidx, 0, ins0);
+        AirInst ins1; ins1.kind = InstKind::InsertElement; ins1.type_id = tv4h; ins1.operands = {v_p0, v_pty, c_i1};
+        const uint32_t v_p1 = mb.emit(fidx, 0, ins1);
+
+        AirInst mul; mul.kind = InstKind::BinOp; mul.opcode = 2 /* FMUL */; mul.type_id = tv4h;
+        mul.operands = {a_col, v_p1};
+        const uint32_t v_mul = mb.emit(fidx, 0, mul);
+        AirInst add; add.kind = InstKind::BinOp; add.opcode = 0 /* FADD */; add.type_id = tv4h;
+        add.operands = {v_mul, a_pos};
+        const uint32_t v_fma = mb.emit(fidx, 0, add);
+
+        AirInst sel; sel.kind = InstKind::Select; sel.type_id = tv4h;
+        sel.operands = {a_ff, v_fma, c_v4h_zero};
+        const uint32_t v_out = mb.emit(fidx, 0, sel);
+
+        AirInst ret; ret.kind = InstKind::Ret; ret.type_id = tv; ret.operands = {v_out};
+        mb.emit(fidx, 0, ret, false);
+        mb.mod.precompute_type_layouts();
+
+        AirEntryPointMeta ep;
+        ep.stage = AirStage::Fragment;
+        ep.func_name = "fp16_hfma2_io_fs";
+        ep.func_val_id = mb.mod.functions[fidx].value_id;
+        AirArgMeta i0; i0.arg_index = 0; i0.kind = AirArgKind::FragmentInput; i0.location_index = 0; i0.has_location_index = true; i0.stage_io_tag = "user(locn0)";
+        AirArgMeta i1; i1.arg_index = 1; i1.kind = AirArgKind::PointCoord;
+        AirArgMeta i2; i2.arg_index = 2; i2.kind = AirArgKind::Position;
+        AirArgMeta i3; i3.arg_index = 3; i3.kind = AirArgKind::FrontFacing;
+        ep.inputs = {i0, i1, i2, i3};
+        AirOutputMeta o0; o0.kind = AirOutputKind::RenderTarget; o0.rt_index = 0;
+        ep.outputs = {o0};
+
+        NmNakCompiler *comp = nullptr;
+        check_or_die(nm_nak_compiler_create(NM_AIR_CHIP_NVIDIA_GA10B, &comp) == NM_AIR_OK, "fp16 comp create");
+        unsetenv("NNV_DISABLE_FP16");
+        LoweringOptions opts_f16;
+        opts_f16.bindless = false;
+        opts_f16.allow_fp16 = (getenv("NNV_DISABLE_FP16") == nullptr);
+        opts_f16.capture_disasm = true;
+        NmNakCompiledShader sh16{};
+        check_or_die(nm::air::compile_air_module_to_nak(comp, mb.mod, ep, opts_f16, &sh16) == NM_AIR_OK,
+                     "fp16_hfma2_io_fs compile (FP16)");
+        const std::string asm16 = sh16.asm_utf8 ? sh16.asm_utf8 : "";
+        check_or_die(asm16.find("hfma2") != std::string::npos, "SM87 FP16 FS must emit packed hfma2");
+        // SPH bit 611 is uses_underestimate (word 611 / 32 = 19, bit 611 % 32 = 3).
+        check_or_die(((sh16.meta.sph_hdr[611u / 32u] >> (611u % 32u)) & 1u) == 0u,
+                     "SPH bit 611 (uses_underestimate) must be 0");
+        nm_nak_shader_free(&sh16);
+
+        const std::string rev_f16 = nm_nak_compiler_revision();
+        setenv("NNV_DISABLE_FP16", "1", 1);
+        const std::string rev_f32 = nm_nak_compiler_revision();
+        check_or_die(rev_f16 != rev_f32, "NNV_DISABLE_FP16 must invalidate FP16 revision/cache key");
+        LoweringOptions opts_f32 = opts_f16;
+        opts_f32.allow_fp16 = (getenv("NNV_DISABLE_FP16") == nullptr);
+        check_or_die(!opts_f32.allow_fp16, "NNV_DISABLE_FP16 disables allow_fp16");
+        NmNakCompiledShader sh32{};
+        check_or_die(nm::air::compile_air_module_to_nak(comp, mb.mod, ep, opts_f32, &sh32) == NM_AIR_OK,
+                     "fp16_hfma2_io_fs compile (FP32 fallback)");
+        check_or_die(std::string(sh32.asm_utf8 ? sh32.asm_utf8 : "").find("hfma2") == std::string::npos,
+                     "NNV_DISABLE_FP16=1 must not emit hfma2");
+        nm_nak_shader_free(&sh32);
+        unsetenv("NNV_DISABLE_FP16");
+        nm_nak_compiler_destroy(comp);
+        std::printf("[PASS] GA10B SM87 native FP16 HFMA2 + mediump stage IO/sysvals + SPH underestimate=0\n");
+    }
+
+    // 10. O(1) MTLB Function-Level Cache Key (isolated per function HASH + headerless fallback)
+    {
+        std::vector<uint8_t> other_v1(nm_test_fixture::kBcFcSpecialized,
+                                      nm_test_fixture::kBcFcSpecialized + sizeof(nm_test_fixture::kBcFcSpecialized));
+        std::vector<uint8_t> other_v2 = other_v1;
+        other_v2.insert(other_v2.end(), 4096u, 0xA5u); // Different size & different SHA-256!
+
+        const auto mtlb_a = nm_test_fixture::build_synthetic_mtlb({
+            {"target_fs", 1, nm_test_fixture::kBcFcSpecialized, sizeof(nm_test_fixture::kBcFcSpecialized), true},
+            {"unrelated_fs", 1, other_v1.data(), other_v1.size(), true},
+        });
+        const auto mtlb_b = nm_test_fixture::build_synthetic_mtlb({
+            {"target_fs", 1, nm_test_fixture::kBcFcSpecialized, sizeof(nm_test_fixture::kBcFcSpecialized), true},
+            {"unrelated_fs", 1, other_v2.data(), other_v2.size(), true},
+        });
+        check_or_die(mtlb_a.size() != mtlb_b.size(), "synthetic MTLBs must differ in total size");
+
+        NmAirCompileRequest req_a{};
+        req_a.metallib_bytes = mtlb_a.data();
+        req_a.metallib_size = mtlb_a.size();
+        req_a.function_name = "target_fs";
+
+        NmAirCompileRequest req_b = req_a;
+        req_b.metallib_bytes = mtlb_b.data();
+        req_b.metallib_size = mtlb_b.size();
+
+        NmAirCacheKey ka{}, kb{};
+        check_or_die(nm_nak_cache_compute_key(NM_AIR_CHIP_NVIDIA_GA10B, &req_a, &ka) == NM_AIR_OK, "key a");
+        check_or_die(nm_nak_cache_compute_key(NM_AIR_CHIP_NVIDIA_GA10B, &req_b, &kb) == NM_AIR_OK, "key b");
+        check_or_die(std::memcmp(ka.bytes, kb.bytes, 32) == 0 && std::strcmp(ka.hex, kb.hex) == 0,
+                     "O(1) MTLB cache key must depend on target function HASH, not unrelated functions");
+
+        // Linked function HASH extraction & isolation
+        NmAirLinkedFunction lf_a{};
+        lf_a.symbol_name = "vis_helper";
+        lf_a.entry_name = "target_fs";
+        lf_a.metallib_bytes = mtlb_a.data();
+        lf_a.metallib_size = mtlb_a.size();
+        NmAirLinkedFunction lf_b = lf_a;
+        lf_b.metallib_bytes = mtlb_b.data();
+        lf_b.metallib_size = mtlb_b.size();
+        NmAirLinkedFunction lf_diff = lf_b;
+        lf_diff.entry_name = "unrelated_fs";
+
+        req_a.linked_functions = &lf_a;
+        req_a.linked_function_count = 1u;
+        req_b.linked_functions = &lf_b;
+        req_b.linked_function_count = 1u;
+        NmAirCacheKey kla{}, klb{}, kld{};
+        check_or_die(nm_nak_cache_compute_key(NM_AIR_CHIP_NVIDIA_GA10B, &req_a, &kla) == NM_AIR_OK, "lkey a");
+        check_or_die(nm_nak_cache_compute_key(NM_AIR_CHIP_NVIDIA_GA10B, &req_b, &klb) == NM_AIR_OK, "lkey b");
+        check_or_die(std::memcmp(kla.bytes, klb.bytes, 32) == 0,
+                     "linked function cache key must use O(1) per-function MTLB HASH");
+        req_b.linked_functions = &lf_diff;
+        check_or_die(nm_nak_cache_compute_key(NM_AIR_CHIP_NVIDIA_GA10B, &req_b, &kld) == NM_AIR_OK, "lkey diff");
+        check_or_die(std::memcmp(kla.bytes, kld.bytes, 32) != 0,
+                     "different linked function HASH must produce distinct cache key");
+
+        // Headerless MTLB fallback (emit_hash = false -> wrapper slice SHA-256 matches HASH tag & stays per-fn isolated!)
+        const auto mtlb_no_hash_a = nm_test_fixture::build_synthetic_mtlb({
+            {"target_fs", 1, nm_test_fixture::kBcFcSpecialized, sizeof(nm_test_fixture::kBcFcSpecialized), false},
+            {"unrelated_fs", 1, other_v1.data(), other_v1.size(), false},
+        });
+        const auto mtlb_no_hash_b = nm_test_fixture::build_synthetic_mtlb({
+            {"target_fs", 1, nm_test_fixture::kBcFcSpecialized, sizeof(nm_test_fixture::kBcFcSpecialized), false},
+            {"unrelated_fs", 1, other_v2.data(), other_v2.size(), false},
+        });
+        NmAirCompileRequest req_nh_a{};
+        req_nh_a.metallib_bytes = mtlb_no_hash_a.data();
+        req_nh_a.metallib_size = mtlb_no_hash_a.size();
+        req_nh_a.function_name = "target_fs";
+        NmAirCompileRequest req_nh_b = req_nh_a;
+        req_nh_b.metallib_bytes = mtlb_no_hash_b.data();
+        req_nh_b.metallib_size = mtlb_no_hash_b.size();
+        NmAirCacheKey knh_a{}, knh_b{};
+        check_or_die(nm_nak_cache_compute_key(NM_AIR_CHIP_NVIDIA_GA10B, &req_nh_a, &knh_a) == NM_AIR_OK, "key no_hash a");
+        check_or_die(nm_nak_cache_compute_key(NM_AIR_CHIP_NVIDIA_GA10B, &req_nh_b, &knh_b) == NM_AIR_OK, "key no_hash b");
+        check_or_die(std::memcmp(ka.bytes, knh_a.bytes, 32) == 0 && std::memcmp(knh_a.bytes, knh_b.bytes, 32) == 0,
+                     "headerless MTLB fallback must match HASH-tagged digest and remain per-function isolated");
+
+        // Non-MTLB raw bitcode fallback in metallib_bytes
+        NmAirCompileRequest req_raw{};
+        req_raw.metallib_bytes = nm_test_fixture::kBcFcSpecialized;
+        req_raw.metallib_size = sizeof(nm_test_fixture::kBcFcSpecialized);
+        req_raw.function_name = "fc_spec_fs";
+        NmAirCacheKey kraw{};
+        check_or_die(nm_nak_cache_compute_key(NM_AIR_CHIP_NVIDIA_GA10B, &req_raw, &kraw) == NM_AIR_OK, "key raw fallback");
+        std::printf("[PASS] O(1) MTLB function-level HASH cache key + linked HASH + headerless/raw fallback\n");
+    }
+
+    // 11. Sandbox-Compatible `/com.apple.metal/` Flat Disk Cache (`functions<u64>.data`)
+    {
+        const auto mtlb = nm_test_fixture::build_synthetic_mtlb({
+            {"fc_spec_fs", 1, nm_test_fixture::kBcFcSpecialized, sizeof(nm_test_fixture::kBcFcSpecialized), true},
+        });
+        NmAirFuncConstValue fc{};
+        fc.index = 0; fc.type = NM_AIR_FC_UINT32; fc.size = 4;
+        const uint32_t fc_val = 1u;
+        std::memcpy(fc.data, &fc_val, 4);
+
+        NmAirCompileRequest req{};
+        req.metallib_bytes = mtlb.data();
+        req.metallib_size = mtlb.size();
+        req.function_name = "fc_spec_fs";
+        req.func_constants = &fc;
+        req.func_constant_count = 1u;
+
+        const std::filesystem::path sb_dir =
+            "/home/xxnuo/projects/UniXNU/.tmp/test-sandbox-cache/com.apple.metal/NativeNvidiaMetal";
+        std::filesystem::remove_all(sb_dir.parent_path().parent_path());
+        std::filesystem::create_directories(sb_dir);
+
+        NmNakCompiler *comp = nullptr;
+        check_or_die(nm_nak_compiler_create(NM_AIR_CHIP_NVIDIA_GA10B, &comp) == NM_AIR_OK, "sb comp create");
+        NmNakCompiledShader s1{}, s2{};
+        int hit1 = -1, hit2 = -1;
+        check_or_die(nm_nak_compile_cached(comp, sb_dir.c_str(), &req, &s1, &hit1) == NM_AIR_OK && hit1 == 0,
+                     "sandbox first compile miss");
+        check_or_die(nm_nak_compile_cached(comp, sb_dir.c_str(), &req, &s2, &hit2) == NM_AIR_OK && hit2 == 1,
+                     "sandbox second compile hit");
+        check_or_die(s1.sass_byte_count == s2.sass_byte_count &&
+                     std::memcmp(s1.sass_bytes, s2.sass_bytes, s1.sass_byte_count) == 0,
+                     "sandbox cache bit-exact");
+
+        size_t flat_data_files = 0;
+        for (const auto &dent : std::filesystem::directory_iterator(sb_dir)) {
+            check_or_die(!dent.is_directory(), "sandbox cache dir must not create nested subdirectories");
+            const std::string fn = dent.path().filename().string();
+            check_or_die(fn.rfind("functions", 0) == 0 && fn.size() > 14 &&
+                         fn.compare(fn.size() - 5, 5, ".data") == 0,
+                         "sandbox cache file must match functions<u64>.data");
+            ++flat_data_files;
+        }
+        check_or_die(flat_data_files == 1u && !has_tmp_orphan(sb_dir.string()),
+                     "sandbox cache must contain 1 flat functions<u64>.data file and 0 tmp orphans");
+        nm_nak_shader_free(&s1);
+        nm_nak_shader_free(&s2);
+        nm_nak_compiler_destroy(comp);
+        std::filesystem::remove_all(sb_dir.parent_path().parent_path());
+        std::printf("[PASS] Sandbox /com.apple.metal/ flat functions<u64>.data disk cache\n");
+    }
+
+    // 12. Block-Linear UAV Addressing (Turing/Ampere 512B GOB bijection + image_store & image_atomic SASS)
+    {
+        auto rust_turing_gob_byte_offset = [](uint32_t lx, uint32_t ly) -> uint32_t {
+            return ((lx >> 5u) << 8u) | ((ly & 4u) << 5u) | ((lx & 16u) << 2u) |
+                   ((ly & 3u) << 4u) | (lx & 15u);
+        };
+        auto nak_uav_2d_byte_offset = [](uint32_t px, uint32_t py, uint32_t bpp, uint32_t w3) -> uint32_t {
+            const uint32_t pitch_bytes = w3 & 0xFFFF0u;
+            const uint32_t bl_mode = w3 & 0xFu;
+            const uint32_t bx = px * bpp;
+            const uint32_t pitch_off = py * pitch_bytes + bx;
+            if (bl_mode == 0u) return pitch_off;
+            const uint32_t gob_h_log2 = (bl_mode - 1u) & 0x7u;
+            const uint32_t w_gobs = pitch_bytes >> 6u;
+            const uint32_t gob_x = bx >> 6u;
+            const uint32_t gob_y = py >> 3u;
+            const uint32_t block_y = gob_y >> gob_h_log2;
+            const uint32_t sub_gob_y = gob_y & ((1u << gob_h_log2) - 1u);
+            const uint32_t gob_idx = ((block_y * w_gobs + gob_x) << gob_h_log2) + sub_gob_y;
+            const uint32_t in_gob = ((bx & 0x20u) << 3u) | ((py & 0x04u) << 5u) |
+                                    ((bx & 0x10u) << 2u) | ((py & 0x03u) << 4u) | (bx & 0x0Fu);
+            return (gob_idx << 9u) | in_gob;
+        };
+
+        // 12a. Verify 100% bit-exact bijection against pushbuf-nvidia::pack_gob_turing_2d across all 512B GOB bytes
+        std::vector<bool> seen(512u, false);
+        const uint32_t w3_1gob = (128u & 0xFFFF0u) | 1u | (7u << 20u) | (3u << 26u); // pitch=128B (2 GOBs), bl_mode=1 (gob_h_log2=0), fmt=7, layers=3
+        for (uint32_t ly = 0; ly < 8u; ++ly) {
+            for (uint32_t lx = 0; lx < 64u; ++lx) {
+                const uint32_t off = nak_uav_2d_byte_offset(lx, ly, 1u, w3_1gob);
+                check_or_die(off == rust_turing_gob_byte_offset(lx, ly),
+                             "Turing/Ampere 512B GOB offset must match pushbuf-nvidia::turing_gob_byte_offset");
+                check_or_die(off < 512u && !seen[off], "512B GOB mapping must be a bijection");
+                seen[off] = true;
+            }
+        }
+        // Verify multi-GOB block heights (gob_h_log2 = 0..4) & natural alignment for all bpp = {1,2,4,8,16}
+        for (uint32_t bpp : {1u, 2u, 4u, 8u, 16u}) {
+            for (uint32_t gh = 0; gh <= 4u; ++gh) {
+                const uint32_t pitch_b = 256u * bpp; // 64B-aligned
+                const uint32_t w3_bl = (pitch_b & 0xFFFF0u) | (gh + 1u) | (13u << 20u) | (2u << 26u);
+                const uint32_t w3_pl = (pitch_b & 0xFFFF0u) | 0u | (13u << 20u) | (2u << 26u);
+                for (uint32_t y : {0u, 1u, 5u, 7u, 8u, 15u, 31u, 63u}) {
+                    for (uint32_t x : {0u, 1u, 3u, 7u, 16u, 33u, 127u}) {
+                        const uint32_t bl_off = nak_uav_2d_byte_offset(x, y, bpp, w3_bl);
+                        const uint32_t pl_off = nak_uav_2d_byte_offset(x, y, bpp, w3_pl);
+                        check_or_die((bl_off % bpp) == 0u, "BL UAV pixel offset must preserve natural bpp alignment");
+                        check_or_die(pl_off == y * pitch_b + x * bpp, "bl_mode==0 must preserve exact pitch-linear offset");
+                    }
+                }
+            }
+        }
+
+        // 12b. Compile CS with 2D image_store + 2D image_atomic -> SM87 SASS
+        ModBuilder mb;
+        const uint32_t tv = mb.t_void();
+        const uint32_t ti32 = mb.t_int(32);
+        const uint32_t tv2i = mb.t_vec(ti32, 2);
+        const uint32_t tv4i = mb.t_vec(ti32, 4);
+        const uint32_t tf16 = mb.t_half();
+        const uint32_t tv4h = mb.t_vec(tf16, 4);
+        const uint32_t t_tex = mb.t_ptr(ti32, 1);
+
+        const uint32_t fn_wr = mb.add_func(
+            "air.write_texture_2d.v4f16", mb.t_fn(tv, {t_tex, tv2i, tv4h}), true);
+        const uint32_t fn_at = mb.add_func(
+            "air.atomic_fetch_add_explicit_texture_2d.u.v4i32", mb.t_fn(tv4i, {t_tex, tv2i, tv4i}), true);
+        const uint32_t c_i0 = mb.add_const_int(ti32, 0);
+        const uint32_t c_i1 = mb.add_const_int(ti32, 1);
+        const uint32_t c_hz = mb.add_const_half_zero(tf16);
+        AirConstant cv4i; cv4i.kind = ValueKind::ConstAggregate; cv4i.type_id = tv4i;
+        cv4i.elems = {c_i1, c_i0, c_i0, c_i0};
+        const uint32_t c_v4i_one = static_cast<uint32_t>(mb.mod.values.size());
+        mb.mod.constants.push_back(cv4i);
+        mb.mod.values.push_back(AirValueRef{ValueKind::ConstAggregate, tv4i,
+                                            static_cast<uint32_t>(mb.mod.constants.size() - 1u)});
+        AirConstant cv4h; cv4h.kind = ValueKind::ConstAggregate; cv4h.type_id = tv4h;
+        cv4h.elems = {c_hz, c_hz, c_hz, c_hz};
+        const uint32_t c_v4h_zero = static_cast<uint32_t>(mb.mod.values.size());
+        mb.mod.constants.push_back(cv4h);
+        mb.mod.values.push_back(AirValueRef{ValueKind::ConstAggregate, tv4h,
+                                            static_cast<uint32_t>(mb.mod.constants.size() - 1u)});
+
+        const uint32_t fidx = mb.add_func("bl_uav_store_atomic_cs", mb.t_fn(tv, {t_tex, t_tex, tv2i}));
+        mb.begin_func_body(fidx);
+        const uint32_t tex_wr = mb.mod.functions[fidx].arg_value_ids[0];
+        const uint32_t tex_at = mb.mod.functions[fidx].arg_value_ids[1];
+        const uint32_t coord  = mb.mod.functions[fidx].arg_value_ids[2];
+
+        AirInst c_at; c_at.kind = InstKind::Call; c_at.type_id = tv4i;
+        c_at.callee_val_id = mb.mod.functions[fn_at].value_id;
+        c_at.operands = {tex_at, coord, c_v4i_one};
+        const uint32_t prev_v = mb.emit(fidx, 0, c_at);
+
+        AirInst ex0; ex0.kind = InstKind::ExtractElement; ex0.type_id = ti32; ex0.operands = {prev_v, c_i0};
+        const uint32_t prev_x = mb.emit(fidx, 0, ex0);
+        AirInst u2h; u2h.kind = InstKind::Cast; u2h.opcode = 5 /* UIToFP */; u2h.type_id = tf16; u2h.operands = {prev_x};
+        const uint32_t prev_h = mb.emit(fidx, 0, u2h);
+        AirInst ins; ins.kind = InstKind::InsertElement; ins.type_id = tv4h; ins.operands = {c_v4h_zero, prev_h, c_i0};
+        const uint32_t color_h = mb.emit(fidx, 0, ins);
+
+        AirInst c_wr; c_wr.kind = InstKind::Call; c_wr.type_id = tv;
+        c_wr.callee_val_id = mb.mod.functions[fn_wr].value_id;
+        c_wr.operands = {tex_wr, coord, color_h};
+        mb.emit(fidx, 0, c_wr, false);
+
+        AirInst ret; ret.kind = InstKind::Ret; ret.type_id = tv;
+        mb.emit(fidx, 0, ret, false);
+        mb.mod.precompute_type_layouts();
+
+        AirEntryPointMeta ep;
+        ep.stage = AirStage::Compute;
+        ep.func_name = "bl_uav_store_atomic_cs";
+        ep.func_val_id = mb.mod.functions[fidx].value_id;
+        ep.reqd_workgroup_size[0] = 8; ep.reqd_workgroup_size[1] = 8; ep.reqd_workgroup_size[2] = 1;
+        AirArgMeta t0; t0.arg_index = 0; t0.kind = AirArgKind::Texture; t0.location_index = 0; t0.has_location_index = true; t0.tex_dim = 2; t0.access = 2;
+        AirArgMeta t1; t1.arg_index = 1; t1.kind = AirArgKind::Texture; t1.location_index = 1; t1.has_location_index = true; t1.tex_dim = 2; t1.access = 3;
+        AirArgMeta g2; g2.arg_index = 2; g2.kind = AirArgKind::ThreadPosInGrid;
+        ep.inputs = {t0, t1, g2};
+
+        NmNakCompiler *comp = nullptr;
+        check_or_die(nm_nak_compiler_create(NM_AIR_CHIP_NVIDIA_GA10B, &comp) == NM_AIR_OK, "bl uav comp create");
+        LoweringOptions opts;
+        opts.bindless = false;
+        opts.allow_fp16 = true;
+        opts.capture_disasm = true;
+        NmNakCompiledShader sh{};
+        check_or_die(nm::air::compile_air_module_to_nak(comp, mb.mod, ep, opts, &sh) == NM_AIR_OK,
+                     "bl_uav_store_atomic_cs compile");
+        const std::string asms = sh.asm_utf8 ? sh.asm_utf8 : "";
+        check_or_die(asms.find("atom.add.u32.global") != std::string::npos ||
+                     asms.find("atom.global") != std::string::npos ||
+                     asms.find("red.add.u32.global") != std::string::npos,
+                     "2D BL UAV image_atomic must emit global atomic");
+        check_or_die(asms.find("st.global") != std::string::npos,
+                     "2D BL UAV image_store must emit global store");
+        check_or_die(asms.find("0xffff0") != std::string::npos,
+                     "2D BL UAV addressing must mask pitch_bytes = w3 & 0xFFFF0");
+        check_or_die(sh.meta.num_spills_to_mem == 0, "2D BL UAV CS must compile with 0 register spills");
+        nm_nak_shader_free(&sh);
+        nm_nak_compiler_destroy(comp);
+        std::printf("[PASS] GA10B SM87 Block-Linear 512B GOB UAV addressing (image_store + image_atomic)\n");
+    }
+
     std::printf("ALL NAK PIPELINE TESTS PASSED\n");
     return 0;
 }

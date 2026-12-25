@@ -268,6 +268,14 @@ typedef struct NnvColorTargetDesc {
     uint32_t blend_alpha_op;
     uint32_t blend_src_a;
     uint32_t blend_dst_a;
+    uint32_t is_blocklinear;
+    uint32_t gob_h_log2;
+    uint32_t gob_d_log2;
+    uint32_t is_3d;
+    uint32_t width_el;
+    uint32_t height_aligned;
+    uint32_t array_pitch_dwords;
+    uint32_t layer_index;
 } NnvColorTargetDesc;
 
 typedef struct NnvStencilFaceDesc {
@@ -381,6 +389,48 @@ typedef struct NnvDraw3dParams {
     NnvZtTargetDesc zt;
 } NnvDraw3dParams;
 
+typedef struct NnvCachedColorTarget {
+    uint64_t va;
+    uint32_t pitch_bytes;
+    uint32_t width_el;
+    uint32_t height;
+    uint32_t height_aligned;
+    uint32_t depth;
+    uint32_t hw_fmt;
+    uint32_t is_blocklinear;
+    uint32_t is_3d;
+    uint32_t gob_h_log2;
+    uint32_t gob_d_log2;
+    uint32_t array_pitch_dwords;
+    uint32_t layer_index;
+    uint32_t blend_eq[6];
+    uint32_t write_mask;
+    uint32_t flags;
+} NnvCachedColorTarget;
+
+typedef struct NnvCachedZtTarget {
+    uint64_t va;
+    uint32_t width_el;
+    uint32_t height;
+    uint32_t hw_zt_fmt;
+    uint32_t gob_h_log2;
+    uint32_t array_pitch_dwords;
+    uint32_t layer_index;
+} NnvCachedZtTarget;
+
+typedef struct NnvCachedDepthStencil {
+    uint32_t depth_test_enable;
+    uint32_t depth_write_enable;
+    uint32_t depth_compare_func;
+    uint32_t stencil_test_enable;
+    uint32_t two_sided_stencil;
+    uint32_t stencil_ref_front;
+    uint32_t stencil_ref_back;
+    uint32_t valid;
+    NnvStencilFaceDesc front_stencil;
+    NnvStencilFaceDesc back_stencil;
+} NnvCachedDepthStencil;
+
 typedef struct NnvGrStateCache {
     uint32_t initialized;
     uint32_t class_3d;
@@ -412,6 +462,40 @@ typedef struct NnvGrStateCache {
     uint32_t depth_bias_valid;
     uint32_t compute_since_3d;
     uint32_t reserved1;
+    uint32_t active_rt_count;
+    uint32_t ct_select;
+    uint32_t ct_select_valid;
+    uint32_t zt_select;
+    uint32_t zt_select_valid;
+    uint32_t zt_valid;
+    uint32_t blend_per_target;
+    uint32_t blend_per_target_valid;
+    uint32_t single_ct_write_disabled;
+    uint32_t surface_clip_valid;
+    uint32_t surface_clip_w;
+    uint32_t surface_clip_h;
+    uint32_t viewport[6];
+    uint32_t viewport_valid;
+    uint32_t scissor_valid;
+    uint32_t scissor[4];
+    uint32_t stream_active_mask;
+    uint32_t attrib_active_mask;
+    uint32_t attribs[16];
+    NnvCachedColorTarget rts[8];
+    NnvCachedZtTarget zt;
+    NnvCachedDepthStencil ds;
+    NnvVertexStreamDesc streams[32];
+    uint32_t compute_initialized;
+    uint32_t class_compute;
+    uint64_t compute_tic_pool_va;
+    uint64_t compute_tsc_pool_va;
+    uint32_t compute_tic_max_index;
+    uint32_t compute_tsc_max_index;
+    uint64_t compute_tic_gen;
+    uint64_t compute_tsc_gen;
+    uint64_t compute_slm_va;
+    uint32_t compute_slm_bytes_per_tpc;
+    uint32_t threed_since_compute;
 } NnvGrStateCache;
 
 int32_t nnv_ffi_encode_3d_draw_ex_stateful(
@@ -498,6 +582,11 @@ typedef struct NnvCeBlCopyDesc {
     uint32_t row_bytes;
     uint32_t rows;
     uint32_t gob_h_log2;
+    uint32_t dst_gob_h_log2_plus1;
+    uint32_t src_origin_x_bytes;
+    uint32_t src_origin_y;
+    uint32_t dst_origin_x_bytes;
+    uint32_t dst_origin_y;
 } NnvCeBlCopyDesc;
 
 int32_t nnv_ffi_encode_ce_copy_bl_pitch_batch_and_sem64(
@@ -532,6 +621,33 @@ int32_t nnv_ffi_encode_ce_obj_fill_and_sem64(
     uint32_t pattern,
     uint64_t sem_va,
     uint64_t sem_value,
+    uint32_t *out_word_count);
+int32_t nnv_ffi_patch_and_encode_compute_qmd3_stateful(
+    uint32_t *qmd_words_inout,
+    uint64_t prog_va,
+    uint32_t grid_x,
+    uint32_t grid_y,
+    uint32_t grid_z,
+    uint64_t cb0_va,
+    uint32_t cb0_size_bytes,
+    uint64_t qmd_va,
+    uint32_t class_compute,
+    uint32_t class_3d,
+    uint64_t slm_va,
+    uint64_t slm_total_bytes,
+    uint32_t slm_bytes_per_warp,
+    uint32_t slm_bytes_per_tpc,
+    uint64_t tic_pool_va,
+    uint32_t tic_max_index,
+    uint64_t tsc_pool_va,
+    uint32_t tsc_max_index,
+    uint64_t sem_va,
+    uint64_t sem_value,
+    NnvGrStateCache *state_cache,
+    uint64_t tic_gen,
+    uint64_t tsc_gen,
+    uint32_t *out_words,
+    size_t max_words,
     uint32_t *out_word_count);
 int32_t nnv_ffi_patch_and_encode_compute_qmd3_ex(
     uint32_t *qmd_words_inout,
@@ -640,6 +756,17 @@ typedef struct NnvTicParams {
 int32_t nnv_ffi_encode_tsc(const NnvTscParams *params, uint32_t *out_words8);
 int32_t nnv_ffi_encode_null_tic(uint32_t class_3d, uint64_t zero_page_va, uint32_t *out_words8);
 int32_t nnv_ffi_encode_tic(const NnvTicParams *params, uint32_t *out_words8);
+uint32_t nnv_ffi_choose_gob_h_log2(uint32_t height_rows, uint32_t max_log2);
+uint64_t nnv_ffi_bl_mip_level_layout(
+    uint32_t width_bytes,
+    uint32_t height_rows,
+    uint32_t depth_slices,
+    uint32_t base_gob_h_log2,
+    uint32_t base_gob_d_log2,
+    uint32_t *out_mip_gob_h_log2,
+    uint32_t *out_mip_gob_d_log2,
+    uint32_t *out_w_gobs,
+    uint32_t *out_h_gobs_aligned);
 uint64_t nnv_ffi_gob_level_size_bytes(uint32_t width_bytes, uint32_t height_rows, uint32_t depth_slices);
 int32_t nnv_ffi_pack_gob_turing_2d(
     const uint8_t *src_linear,
