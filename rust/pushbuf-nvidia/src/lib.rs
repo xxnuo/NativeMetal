@@ -2947,9 +2947,12 @@ pub mod tex {
             323 => same_ty(COMP_R32_G32_B32_A32, B097_UINT, CB97_UINT, rgb1_i, false, true),
             324 => same_ty(COMP_R32_G32_B32_A32, B097_SINT, CB97_SINT, rgb1_i, false, true),
             325 => same_ty(COMP_R32_G32_B32_A32, B097_FLOAT, CB97_FLOAT, rgb1_f, false, false),
-            // Extended-range XR10 shadows decode to RGBA16F on CPU; fallback BGRA10_XR / BGR10_XR -> linear A2B10G10R10.
+            // Extended-range XR10 (552..555) are physically backed by linear RGBA16Float
+            // (0-ULP bit-exact range [-0.753, +1.251]); BGR10_XR (554/555) forces alpha=1.0.
+            // 550/551 (RGB10A8_2P_XR10) keep legacy 10-bit A2B10G10R10 plane-0 mapping.
             552 | 553 => same_ty(COMP_R16_G16_B16_A16, B097_FLOAT, CB97_FLOAT, rgba_f, false, false),
-            550 | 551 | 554 | 555 => same_ty(COMP_A2B10G10R10, B097_UNORM, CB97_UNORM, bgra_f, false, false),
+            554 | 555 => same_ty(COMP_R16_G16_B16_A16, B097_FLOAT, CB97_FLOAT, rgb1_f, false, false),
+            550 | 551 => same_ty(COMP_A2B10G10R10, B097_UNORM, CB97_UNORM, bgra_f, false, false),
             _ => same_ty(COMP_A8B8G8R8, B097_UNORM, CB97_UNORM, bgra_f, false, false),
         }
     }
@@ -3601,6 +3604,58 @@ mod tests {
         assert_eq!(tex::get_bits(&tic_bl_gb, 160, 176), 31);
         assert_eq!(tex::get_bits(&tic_bl_gb, 177, 191), 7);
         assert_eq!(tex::get_bits(&tic_bl_gb, 228, 231), 2);
+
+        // Verify Extended XR10 (552..555) TIC encoding uses RGBA16Float with alpha=1.0 for BGR10_XR (554/555).
+        let tic_bgra10_xr = tex::encode_tic(&tex::TicParams {
+            class_3d: AMPERE_B,
+            mtl_pixel_format: 552, // BGRA10_XR
+            tex_kind: tex::TEX_KIND_2D_PITCH,
+            nv_tex_type: tex::NV_TEX_TYPE_TWO_D_NO_MIPMAP,
+            gpu_va: 0x0000_0001_0000_0080,
+            pitch_bytes: 1024,
+            width: 128,
+            height: 64,
+            depth_or_layers: 1,
+            base_mip: 0,
+            num_mips: 1,
+            total_image_mips: 1,
+            swizzle12: 0x1688,
+            sample_count: 1,
+            gob_h_log2: 0,
+            gob_d_log2: 0,
+        });
+        assert_eq!(tex::get_bits(&tic_bgra10_xr, 0, 6), 0x03); // COMP_R16_G16_B16_A16
+        assert_eq!(tex::get_bits(&tic_bgra10_xr, 7, 9), 7); // B097_FLOAT
+        assert_eq!(tex::get_bits(&tic_bgra10_xr, 19, 21), 2); // SRC_R
+        assert_eq!(tex::get_bits(&tic_bgra10_xr, 22, 24), 3); // SRC_G
+        assert_eq!(tex::get_bits(&tic_bgra10_xr, 25, 27), 4); // SRC_B
+        assert_eq!(tex::get_bits(&tic_bgra10_xr, 28, 30), 5); // SRC_A
+
+        let tic_bgr10_xr_srgb = tex::encode_tic(&tex::TicParams {
+            class_3d: AMPERE_B,
+            mtl_pixel_format: 555, // BGR10_XR_sRGB
+            tex_kind: tex::TEX_KIND_2D_PITCH,
+            nv_tex_type: tex::NV_TEX_TYPE_TWO_D_NO_MIPMAP,
+            gpu_va: 0x0000_0001_0000_0080,
+            pitch_bytes: 1024,
+            width: 128,
+            height: 64,
+            depth_or_layers: 1,
+            base_mip: 0,
+            num_mips: 1,
+            total_image_mips: 1,
+            swizzle12: 0x1688,
+            sample_count: 1,
+            gob_h_log2: 0,
+            gob_d_log2: 0,
+        });
+        assert_eq!(tex::get_bits(&tic_bgr10_xr_srgb, 0, 6), 0x03); // COMP_R16_G16_B16_A16
+        assert_eq!(tex::get_bits(&tic_bgr10_xr_srgb, 7, 9), 7); // B097_FLOAT
+        assert_eq!(tex::get_bits(&tic_bgr10_xr_srgb, 19, 21), 2); // SRC_R
+        assert_eq!(tex::get_bits(&tic_bgr10_xr_srgb, 22, 24), 3); // SRC_G
+        assert_eq!(tex::get_bits(&tic_bgr10_xr_srgb, 25, 27), 4); // SRC_B
+        assert_eq!(tex::get_bits(&tic_bgr10_xr_srgb, 28, 30), 7); // SRC_ONE_FLOAT
+        assert_eq!(tex::get_bits(&tic_bgr10_xr_srgb, 150, 150), 0); // linear FP16 backing
 
         // Verify TuringColor2D GOB round-trip across a 96x12 byte image (2x2 GOBs = 2048 bytes).
         let (wb, h) = (96usize, 12usize);
