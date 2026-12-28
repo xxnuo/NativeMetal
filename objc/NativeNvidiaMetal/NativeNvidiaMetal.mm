@@ -1768,6 +1768,8 @@ struct NNVIoSurfaceBoEntry {
 };
 
 struct NnvCachedStageEntry;
+static void nnv_hot_nak_cache_purge(void);
+static void nnv_hot_msl_cache_purge(void);
 
 @interface NNVDeviceState : NSObject {
 @public
@@ -1867,8 +1869,12 @@ struct NnvCachedStageEntry;
     uint32_t _defaultWaitTimeoutMs;
     std::atomic<bool> _irqWaitDisabled;
     std::atomic<bool> _l2InvalPending;
+    std::atomic<bool> _tearingDown;
+    std::atomic<bool> _builtinSassWarmStarted;
+    std::atomic<bool> _builtinPsoWarmStarted;
     std::atomic<bool> _blitCopyWarmStarted;
     os_unfair_lock _blitCopyLock;
+    bool _blitCopyCompileAttempted;
     id<MTLComputePipelineState> _blitCopyPso;
     os_unfair_lock _mipGenLock;
     bool _mipGenCompileAttempted;
@@ -1937,6 +1943,7 @@ struct NnvCachedStageEntry;
 - (void)writePbAtOffLocked:(uint64_t)off aligned:(uint64_t)aligned acqWords:(const uint32_t *)acqWords acqCount:(uint32_t)acqCount prependL2Inval:(bool)prependL2Inval words:(const uint32_t *)words count:(uint32_t)count tailWords:(const uint32_t *)tailWords tailCount:(uint32_t)tailCount outVa:(uint64_t *)outVa outCount:(uint32_t *)outCount;
 - (void)stampPbHalfFencesLocked:(uint64_t)off aligned:(uint64_t)aligned useGr:(bool)useGr semVal:(uint64_t)semVal;
 - (void)syncDirtyUploadAndPoolsLocked;
+- (void)warmBuiltinPipelinesAsync;
 - (void)warmBlitCopyPsoAsync;
 - (id<MTLComputePipelineState>)blitCopyPsoIfReady;
 - (uint64_t)uploadHalfRemaining;
@@ -2008,6 +2015,102 @@ static void nnv_ws_drain_pending_submits(void) {
     }
 }
 
+static inline bool nnv_gpu_mipgen_enabled(void) {
+    static const bool sEnabled = []() {
+        const char *e = getenv("NNV_GPU_MIPGEN");
+        return !(e && e[0] == '0');
+    }();
+    return sEnabled;
+}
+
+static inline bool nnv_prewarm_pipelines_enabled(void) {
+    static const bool sEnabled = []() {
+        const char *e = getenv("NNV_PREWARM_PIPELINES");
+        return !(e && e[0] == '0');
+    }();
+    return sEnabled;
+}
+
+static NSString *nnv_builtin_blit_copy_msl(void) {
+    return
+        @"#include <metal_stdlib>\n"
+        @"using namespace metal;\n"
+        @"kernel void nnv_blit_copy_u4(device const uint4 *src [[buffer(0)]],\n"
+        @"                             device uint4 *dst [[buffer(1)]],\n"
+        @"                             constant uint &n4 [[buffer(2)]],\n"
+        @"                             uint tgid [[threadgroup_position_in_grid]],\n"
+        @"                             uint lid [[thread_position_in_threadgroup]]) {\n"
+        @"    uint base = tgid * 1024u + lid;\n"
+        @"    if (base + 768u < n4) {\n"
+        @"        uint4 a = src[base];\n"
+        @"        uint4 b = src[base + 256u];\n"
+        @"        uint4 c = src[base + 512u];\n"
+        @"        uint4 d = src[base + 768u];\n"
+        @"        dst[base]        = a;\n"
+        @"        dst[base + 256u] = b;\n"
+        @"        dst[base + 512u] = c;\n"
+        @"        dst[base + 768u] = d;\n"
+        @"    } else {\n"
+        @"        if (base < n4)        dst[base]        = src[base];\n"
+        @"        if (base + 256u < n4) dst[base + 256u] = src[base + 256u];\n"
+        @"        if (base + 512u < n4) dst[base + 512u] = src[base + 512u];\n"
+        @"        if (base + 768u < n4) dst[base + 768u] = src[base + 768u];\n"
+        @"    }\n"
+        @"}\n";
+}
+
+static NSString *nnv_builtin_mipgen_msl(void) {
+    return
+        @"#include <metal_stdlib>\n"
+        @"using namespace metal;\n"
+        @"struct NnvMipParams {\n"
+        @"    uint dst_w;\n"
+        @"    uint dst_h;\n"
+        @"    uint dst_d;\n"
+        @"    uint is_srgb;\n"
+        @"    float inv_w;\n"
+        @"    float inv_h;\n"
+        @"    float inv_d;\n"
+        @"    float _pad;\n"
+        @"};\n"
+        @"static inline float nnv_lin2srgb(float c) {\n"
+        @"    c = clamp(c, 0.0f, 1.0f);\n"
+        @"    return (c <= 0.0031308f) ? (c * 12.92f) : (1.055f * pow(c, 1.0f / 2.4f) - 0.055f);\n"
+        @"}\n"
+        @"kernel void nnv_mipgen_2d(texture2d<float, access::sample> src [[texture(0)]],\n"
+        @"                          texture2d<float, access::write> dst [[texture(1)]],\n"
+        @"                          constant NnvMipParams &p [[buffer(0)]],\n"
+        @"                          uint2 gid [[thread_position_in_grid]]) {\n"
+        @"    if (gid.x >= p.dst_w || gid.y >= p.dst_h) return;\n"
+        @"    constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::linear);\n"
+        @"    float2 uv = (float2(gid) + 0.5f) * float2(p.inv_w, p.inv_h);\n"
+        @"    float4 c = src.sample(s, uv, level(0.0f));\n"
+        @"    if (p.is_srgb != 0u) {\n"
+        @"        c.x = nnv_lin2srgb(c.x);\n"
+        @"        c.y = nnv_lin2srgb(c.y);\n"
+        @"        c.z = nnv_lin2srgb(c.z);\n"
+        @"    }\n"
+        @"    dst.write(c, gid);\n"
+        @"}\n"
+        @"kernel void nnv_mipgen_3d(texture3d<float, access::sample> src [[texture(0)]],\n"
+        @"                          texture3d<float, access::write> dst [[texture(1)]],\n"
+        @"                          constant NnvMipParams &p [[buffer(0)]],\n"
+        @"                          uint3 gid [[thread_position_in_grid]]) {\n"
+        @"    if (gid.x >= p.dst_w || gid.y >= p.dst_h || gid.z >= p.dst_d) return;\n"
+        @"    constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::linear);\n"
+        @"    float3 uvw = (float3(gid) + 0.5f) * float3(p.inv_w, p.inv_h, p.inv_d);\n"
+        @"    float4 c = src.sample(s, uvw, level(0.0f));\n"
+        @"    if (p.is_srgb != 0u) {\n"
+        @"        c.x = nnv_lin2srgb(c.x);\n"
+        @"        c.y = nnv_lin2srgb(c.y);\n"
+        @"        c.z = nnv_lin2srgb(c.z);\n"
+        @"    }\n"
+        @"    dst.write(c, gid);\n"
+        @"}\n";
+}
+
+static void nnv_prewarm_function_sass_only(NNVDeviceState *state, id<MTLFunction> mtlFn);
+
 @implementation NNVDeviceState
 
 - (instancetype)initWithAcceleratorPort:(unsigned)port {
@@ -2074,8 +2177,12 @@ static void nnv_ws_drain_pending_submits(void) {
     _defaultWaitTimeoutMs = std::clamp<uint32_t>(defTo, 500U, 60000U);
     _irqWaitDisabled.store(getenv("NNV_FORCE_POLL") != nullptr, std::memory_order_relaxed);
     _l2InvalPending.store(false, std::memory_order_relaxed);
+    _tearingDown.store(false, std::memory_order_relaxed);
+    _builtinSassWarmStarted.store(false, std::memory_order_relaxed);
+    _builtinPsoWarmStarted.store(false, std::memory_order_relaxed);
     _blitCopyWarmStarted.store(false, std::memory_order_relaxed);
     _blitCopyLock = OS_UNFAIR_LOCK_INIT;
+    _blitCopyCompileAttempted = false;
     _blitCopyPso = nil;
     _mipGenLock = OS_UNFAIR_LOCK_INIT;
     _mipGenCompileAttempted = false;
@@ -2206,6 +2313,8 @@ static void nnv_ws_drain_pending_submits(void) {
             }
             dropStitched = nil;
             dropCompiled.clear();
+            nnv_hot_nak_cache_purge();
+            nnv_hot_msl_cache_purge();
             [strongSelf sweepIoSurfaceCache:true];
             std::shared_ptr<NmNakCompiler> dropCompiler;
             os_unfair_lock_lock(&strongSelf->_compilerLock);
@@ -2228,6 +2337,7 @@ static void nnv_ws_drain_pending_submits(void) {
         return false;
     }
     os_unfair_lock_lock(&_runtimeLock);
+    bool justInitializedGr = false;
     if (!_runtimeReady.load(std::memory_order_relaxed)) {
         const bool isWs = (getprogname() && strcmp(getprogname(), "WindowServer") == 0);
         const bool isSmallHelper = !isWs && nnv_is_small_helper_proc();
@@ -2342,9 +2452,13 @@ static void nnv_ws_drain_pending_submits(void) {
                  (unsigned long long)_semBo.gpuVa, (unsigned long long)_pbBo.gpuVa,
                  (unsigned long long)_scratchZeroBo.gpuVa, (unsigned long long)_uploadBo.gpuVa);
         _runtimeReady.store(true, std::memory_order_release);
+        justInitializedGr = _hasGrCh;
     }
     const bool ready = _hasGrCh || _hasCeCh;
     os_unfair_lock_unlock(&_runtimeLock);
+    if (justInitializedGr && !_tearingDown.load(std::memory_order_acquire)) {
+        [self warmBuiltinPipelinesAsync];
+    }
     return ready;
 }
 
@@ -2385,6 +2499,7 @@ static void nnv_ws_drain_pending_submits(void) {
 }
 
 - (void)dealloc {
+    _tearingDown.store(true, std::memory_order_release);
     if (_memPressureSource) {
         dispatch_source_cancel(_memPressureSource);
         _memPressureSource = nil;
@@ -2398,9 +2513,25 @@ static void nnv_ws_drain_pending_submits(void) {
     }
     _completionQueue = nil;
     std::vector<std::shared_ptr<NNVIoSurfaceBoEntry>> dropIoSurf;
+    __attribute__((objc_precise_lifetime)) id<MTLComputePipelineState> dropBlitPso = nil;
+    __attribute__((objc_precise_lifetime)) id<MTLComputePipelineState> dropMip2dPso = nil;
+    __attribute__((objc_precise_lifetime)) id<MTLComputePipelineState> dropMip3dPso = nil;
+    os_unfair_lock_lock(&_blitCopyLock);
+    dropBlitPso = _blitCopyPso;
     _blitCopyPso = nil;
+    os_unfair_lock_unlock(&_blitCopyLock);
+    os_unfair_lock_lock(&_mipGenLock);
+    dropMip2dPso = _mipGen2dPso;
+    dropMip3dPso = _mipGen3dPso;
     _mipGen2dPso = nil;
     _mipGen3dPso = nil;
+    os_unfair_lock_unlock(&_mipGenLock);
+    (void)dropBlitPso;
+    (void)dropMip2dPso;
+    (void)dropMip3dPso;
+    dropBlitPso = nil;
+    dropMip2dPso = nil;
+    dropMip3dPso = nil;
     if (_hw) {
         std::unordered_map<std::array<uint8_t, 32>, std::shared_ptr<NnvCachedStageEntry>,
                            NnvNakCacheKeyHash> dropCompiled;
@@ -3931,55 +4062,143 @@ static constexpr uint32_t kNnvRtFlagActive = 1U << 1;
     os_unfair_lock_unlock(&_lock);
 }
 
-- (void)warmBlitCopyPsoAsync {
-    if (_disableComputeBlit) return;
-    if (_blitCopyWarmStarted.exchange(true, std::memory_order_acq_rel)) return;
-    id<MTLDevice> dev = _device;
-    if (!dev) return;
-    __weak NNVDeviceState *weakSelf = self;
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-        NNVDeviceState *st = weakSelf;
-        if (!st) return;
-        id<MTLDevice> d = st->_device;
-        if (!d) return;
-        static NSString *const kCopySrc =
-            @"#include <metal_stdlib>\n"
-            @"using namespace metal;\n"
-            @"kernel void nnv_blit_copy_u4(device const uint4 *src [[buffer(0)]],\n"
-            @"                             device uint4 *dst [[buffer(1)]],\n"
-            @"                             constant uint &n4 [[buffer(2)]],\n"
-            @"                             uint tgid [[threadgroup_position_in_grid]],\n"
-            @"                             uint lid [[thread_position_in_threadgroup]]) {\n"
-            @"    uint base = tgid * 1024u + lid;\n"
-            @"    if (base + 768u < n4) {\n"
-            @"        uint4 a = src[base];\n"
-            @"        uint4 b = src[base + 256u];\n"
-            @"        uint4 c = src[base + 512u];\n"
-            @"        uint4 d = src[base + 768u];\n"
-            @"        dst[base]        = a;\n"
-            @"        dst[base + 256u] = b;\n"
-            @"        dst[base + 512u] = c;\n"
-            @"        dst[base + 768u] = d;\n"
-            @"    } else {\n"
-            @"        if (base < n4)        dst[base]        = src[base];\n"
-            @"        if (base + 256u < n4) dst[base + 256u] = src[base + 256u];\n"
-            @"        if (base + 512u < n4) dst[base + 512u] = src[base + 512u];\n"
-            @"        if (base + 768u < n4) dst[base + 768u] = src[base + 768u];\n"
-            @"    }\n"
-            @"}\n";
-        NSError *err = nil;
-        id<MTLLibrary> lib = [d newLibraryWithSource:kCopySrc options:nil error:&err];
-        id<MTLFunction> fn = lib ? [lib newFunctionWithName:@"nnv_blit_copy_u4"] : nil;
-        id<MTLComputePipelineState> pso = fn ? [d newComputePipelineStateWithFunction:fn error:&err] : nil;
-        if (pso) {
-            os_unfair_lock_lock(&st->_blitCopyLock);
-            st->_blitCopyPso = pso;
-            os_unfair_lock_unlock(&st->_blitCopyLock);
+- (void)_installBlitCopyPsoFromLibrary:(id<MTLLibrary>)preloadedLib device:(id<MTLDevice>)dev {
+    if (_disableComputeBlit || !dev || _tearingDown.load(std::memory_order_acquire)) return;
+    os_unfair_lock_lock(&_blitCopyLock);
+    const bool alreadyDone = _blitCopyCompileAttempted;
+    os_unfair_lock_unlock(&_blitCopyLock);
+    if (alreadyDone) return;
+
+    NSError *err = nil;
+    id<MTLLibrary> lib = preloadedLib ?: [dev newLibraryWithSource:nnv_builtin_blit_copy_msl() options:nil error:&err];
+    if (_tearingDown.load(std::memory_order_acquire)) return;
+    id<MTLFunction> fn = lib ? [lib newFunctionWithName:@"nnv_blit_copy_u4"] : nil;
+    id<MTLComputePipelineState> pso = fn ? [dev newComputePipelineStateWithFunction:fn error:&err] : nil;
+
+    bool installed = false;
+    bool hadPso = (pso != nil);
+    os_unfair_lock_lock(&_blitCopyLock);
+    if (!_blitCopyCompileAttempted && !_tearingDown.load(std::memory_order_acquire)) {
+        _blitCopyPso = pso;
+        _blitCopyCompileAttempted = true;
+        pso = nil; // ownership transferred; never release under os_unfair_lock
+        installed = true;
+    }
+    os_unfair_lock_unlock(&_blitCopyLock);
+    pso = nil;
+    if (installed) {
+        if (hadPso) {
             nnv_klog("blit copy uint4 compute PSO ready");
         } else {
             nnv_klog("blit copy uint4 compute PSO fallback to CE");
         }
+    }
+}
+
+- (void)_installMipGenPsosFromLibrary:(id<MTLLibrary>)preloadedLib device:(id<MTLDevice>)dev {
+    if (!dev || _tearingDown.load(std::memory_order_acquire)) return;
+    os_unfair_lock_lock(&_mipGenLock);
+    const bool alreadyDone = _mipGenCompileAttempted;
+    os_unfair_lock_unlock(&_mipGenLock);
+    if (alreadyDone) return;
+
+    NSError *err = nil;
+    id<MTLLibrary> lib = preloadedLib ?: [dev newLibraryWithSource:nnv_builtin_mipgen_msl() options:nil error:&err];
+    if (_tearingDown.load(std::memory_order_acquire)) return;
+    id<MTLFunction> fn2d = lib ? [lib newFunctionWithName:@"nnv_mipgen_2d"] : nil;
+    id<MTLFunction> fn3d = lib ? [lib newFunctionWithName:@"nnv_mipgen_3d"] : nil;
+    id<MTLComputePipelineState> pso2d = fn2d ? [dev newComputePipelineStateWithFunction:fn2d error:&err] : nil;
+    id<MTLComputePipelineState> pso3d = fn3d ? [dev newComputePipelineStateWithFunction:fn3d error:&err] : nil;
+
+    os_unfair_lock_lock(&_mipGenLock);
+    if (!_mipGenCompileAttempted && !_tearingDown.load(std::memory_order_acquire)) {
+        _mipGen2dPso = pso2d;
+        _mipGen3dPso = pso3d;
+        _mipGenCompileAttempted = true;
+        pso2d = nil; // ownership transferred; never release under os_unfair_lock
+        pso3d = nil;
+    }
+    os_unfair_lock_unlock(&_mipGenLock);
+    pso2d = nil;
+    pso3d = nil;
+}
+
+- (void)warmBuiltinPipelinesAsync {
+    if (!_hw || _tearingDown.load(std::memory_order_acquire) || !nnv_prewarm_pipelines_enabled()) {
+        return;
+    }
+    const bool wantBlit = !_disableComputeBlit;
+    const bool wantMip = nnv_gpu_mipgen_enabled();
+    if (!wantBlit && !wantMip) return;
+
+    const bool hwReady = _runtimeReady.load(std::memory_order_acquire);
+    if (hwReady) {
+        if (!_hasGrCh) return;
+        if (_builtinPsoWarmStarted.exchange(true, std::memory_order_acq_rel)) return;
+    } else {
+        if (_builtinSassWarmStarted.exchange(true, std::memory_order_acq_rel)) return;
+    }
+
+    __weak NNVDeviceState *weakSelf = self;
+    __weak id weakDev = _device;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        @autoreleasepool {
+            NNVDeviceState *st = weakSelf;
+            id<MTLDevice> d = weakDev;
+            if (!st || !d || !st->_hw || st->_tearingDown.load(std::memory_order_acquire)) {
+                return;
+            }
+            NSError *err = nil;
+            id<MTLLibrary> copyLib = (!st->_disableComputeBlit)
+                ? [d newLibraryWithSource:nnv_builtin_blit_copy_msl() options:nil error:&err]
+                : nil;
+            if (st->_tearingDown.load(std::memory_order_acquire)) return;
+            id<MTLLibrary> mipLib = nnv_gpu_mipgen_enabled()
+                ? [d newLibraryWithSource:nnv_builtin_mipgen_msl() options:nil error:&err]
+                : nil;
+            if (st->_tearingDown.load(std::memory_order_acquire)) return;
+
+            if (st->_runtimeReady.load(std::memory_order_acquire)) {
+                if (st->_hasGrCh) {
+                    st->_builtinPsoWarmStarted.store(true, std::memory_order_release);
+                    if (copyLib) [st _installBlitCopyPsoFromLibrary:copyLib device:d];
+                    if (mipLib) [st _installMipGenPsosFromLibrary:mipLib device:d];
+                }
+                return;
+            }
+
+            // Hardware channels not yet created: warm in-memory hot SASS LRU + .nmnak disk cache
+            // without allocating GPU channels or pushbuffers.
+            if (copyLib) {
+                id<MTLFunction> fnCopy = [copyLib newFunctionWithName:@"nnv_blit_copy_u4"];
+                if (fnCopy) nnv_prewarm_function_sass_only(st, fnCopy);
+            }
+            if (mipLib && !st->_tearingDown.load(std::memory_order_acquire)) {
+                id<MTLFunction> fn2d = [mipLib newFunctionWithName:@"nnv_mipgen_2d"];
+                id<MTLFunction> fn3d = [mipLib newFunctionWithName:@"nnv_mipgen_3d"];
+                if (fn2d) nnv_prewarm_function_sass_only(st, fn2d);
+                if (fn3d) nnv_prewarm_function_sass_only(st, fn3d);
+            }
+
+            // If foreground initialized HW runtime while we were warming SASS, materialize PSOs now.
+            if (!st->_tearingDown.load(std::memory_order_acquire) &&
+                st->_runtimeReady.load(std::memory_order_acquire) &&
+                st->_hasGrCh &&
+                !st->_builtinPsoWarmStarted.exchange(true, std::memory_order_acq_rel)) {
+                if (copyLib) [st _installBlitCopyPsoFromLibrary:copyLib device:d];
+                if (mipLib) [st _installMipGenPsosFromLibrary:mipLib device:d];
+            }
+        }
     });
+}
+
+- (void)warmBlitCopyPsoAsync {
+    if (_disableComputeBlit) return;
+    if (_blitCopyWarmStarted.exchange(true, std::memory_order_acq_rel)) {
+        // Still allow Stage B PSO materialization if only Stage A SASS prewarm ran earlier.
+        if (_builtinPsoWarmStarted.load(std::memory_order_acquire)) return;
+    }
+    [self warmBuiltinPipelinesAsync];
 }
 
 - (id<MTLComputePipelineState>)blitCopyPsoIfReady {
@@ -4000,69 +4219,10 @@ static constexpr uint32_t kNnvRtFlagActive = 1U << 1;
     os_unfair_lock_unlock(&_mipGenLock);
 
     id<MTLDevice> dev = _device;
-    if (!dev) return nil;
-
-    static NSString *const kMipGenSrc =
-        @"#include <metal_stdlib>\n"
-        @"using namespace metal;\n"
-        @"struct NnvMipParams {\n"
-        @"    uint dst_w;\n"
-        @"    uint dst_h;\n"
-        @"    uint dst_d;\n"
-        @"    uint is_srgb;\n"
-        @"    float inv_w;\n"
-        @"    float inv_h;\n"
-        @"    float inv_d;\n"
-        @"    float _pad;\n"
-        @"};\n"
-        @"static inline float nnv_lin2srgb(float c) {\n"
-        @"    c = clamp(c, 0.0f, 1.0f);\n"
-        @"    return (c <= 0.0031308f) ? (c * 12.92f) : (1.055f * pow(c, 1.0f / 2.4f) - 0.055f);\n"
-        @"}\n"
-        @"kernel void nnv_mipgen_2d(texture2d<float, access::sample> src [[texture(0)]],\n"
-        @"                          texture2d<float, access::write> dst [[texture(1)]],\n"
-        @"                          constant NnvMipParams &p [[buffer(0)]],\n"
-        @"                          uint2 gid [[thread_position_in_grid]]) {\n"
-        @"    if (gid.x >= p.dst_w || gid.y >= p.dst_h) return;\n"
-        @"    constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::linear);\n"
-        @"    float2 uv = (float2(gid) + 0.5f) * float2(p.inv_w, p.inv_h);\n"
-        @"    float4 c = src.sample(s, uv, level(0.0f));\n"
-        @"    if (p.is_srgb != 0u) {\n"
-        @"        c.x = nnv_lin2srgb(c.x);\n"
-        @"        c.y = nnv_lin2srgb(c.y);\n"
-        @"        c.z = nnv_lin2srgb(c.z);\n"
-        @"    }\n"
-        @"    dst.write(c, gid);\n"
-        @"}\n"
-        @"kernel void nnv_mipgen_3d(texture3d<float, access::sample> src [[texture(0)]],\n"
-        @"                          texture3d<float, access::write> dst [[texture(1)]],\n"
-        @"                          constant NnvMipParams &p [[buffer(0)]],\n"
-        @"                          uint3 gid [[thread_position_in_grid]]) {\n"
-        @"    if (gid.x >= p.dst_w || gid.y >= p.dst_h || gid.z >= p.dst_d) return;\n"
-        @"    constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::linear);\n"
-        @"    float3 uvw = (float3(gid) + 0.5f) * float3(p.inv_w, p.inv_h, p.inv_d);\n"
-        @"    float4 c = src.sample(s, uvw, level(0.0f));\n"
-        @"    if (p.is_srgb != 0u) {\n"
-        @"        c.x = nnv_lin2srgb(c.x);\n"
-        @"        c.y = nnv_lin2srgb(c.y);\n"
-        @"        c.z = nnv_lin2srgb(c.z);\n"
-        @"    }\n"
-        @"    dst.write(c, gid);\n"
-        @"}\n";
-
-    NSError *err = nil;
-    id<MTLLibrary> lib = [dev newLibraryWithSource:kMipGenSrc options:nil error:&err];
-    id<MTLFunction> fn2d = lib ? [lib newFunctionWithName:@"nnv_mipgen_2d"] : nil;
-    id<MTLFunction> fn3d = lib ? [lib newFunctionWithName:@"nnv_mipgen_3d"] : nil;
-    id<MTLComputePipelineState> pso2d = fn2d ? [dev newComputePipelineStateWithFunction:fn2d error:&err] : nil;
-    id<MTLComputePipelineState> pso3d = fn3d ? [dev newComputePipelineStateWithFunction:fn3d error:&err] : nil;
+    if (!dev || _tearingDown.load(std::memory_order_acquire)) return nil;
+    [self _installMipGenPsosFromLibrary:nil device:dev];
 
     os_unfair_lock_lock(&_mipGenLock);
-    if (!_mipGenCompileAttempted) {
-        _mipGen2dPso = pso2d;
-        _mipGen3dPso = pso3d;
-        _mipGenCompileAttempted = true;
-    }
     id<MTLComputePipelineState> ret = is3d ? _mipGen3dPso : _mipGen2dPso;
     os_unfair_lock_unlock(&_mipGenLock);
     return ret;
@@ -4497,14 +4657,6 @@ static inline bool nnv_native_bl_enabled(void) {
 static inline bool nnv_demand_barrier_enabled(void) {
     static const bool sEnabled = []() {
         const char *e = getenv("NNV_DEMAND_BARRIER");
-        return !(e && e[0] == '0');
-    }();
-    return sEnabled;
-}
-
-static inline bool nnv_gpu_mipgen_enabled(void) {
-    static const bool sEnabled = []() {
-        const char *e = getenv("NNV_GPU_MIPGEN");
         return !(e && e[0] == '0');
     }();
     return sEnabled;
@@ -7521,6 +7673,281 @@ static inline void nnv_populate_stage_from_cache(const std::shared_ptr<NnvCached
     memcpy(out->fnName, entry->fnName, sizeof(out->fnName));
 }
 
+// ============================================================================
+// Process-Wide os_unfair_lock Hot In-Memory .nmnak SASS + Metadata LRU Cache
+// ============================================================================
+// Sits directly in front of the on-disk .nmnak v3 cache (`nm_nak_cache_load`) so
+// repeated pipeline creations across contexts, layers, or multiple NNVDeviceStates
+// hit RAM in sub-microseconds with zero open/fstat/read syscalls, zero SHA-256
+// verification, and zero heap allocation/deallocation while holding os_unfair_lock.
+static constexpr uint32_t kNnvHotNakCacheMaxEntries     = 512U;
+static constexpr uint32_t kNnvHotNakCacheBuckets        = 1024U;
+static constexpr size_t   kNnvHotNakCacheMaxBytes       = 32ULL * 1024ULL * 1024ULL;
+static constexpr size_t   kNnvHotNakCacheMaxSingleBytes = 4ULL * 1024ULL * 1024ULL;
+static constexpr uint16_t kNnvHotNakNilIdx              = 0xFFFFU;
+
+struct NnvHotNakBlobEntry {
+    NmNakCompiledShader shader{};
+    size_t approxBytes = 0U;
+    ~NnvHotNakBlobEntry() {
+        nm_nak_shader_free(&shader);
+    }
+};
+
+struct NnvHotNakSlot {
+    uint32_t chipId = 0U;
+    std::array<uint8_t, 32> key{};
+    std::shared_ptr<const NnvHotNakBlobEntry> blob;
+    uint16_t lruPrev = kNnvHotNakNilIdx;
+    uint16_t lruNext = kNnvHotNakNilIdx;
+    uint16_t hashNext = kNnvHotNakNilIdx;
+    bool occupied = false;
+};
+
+struct NnvHotNakTable {
+    NnvHotNakSlot slots[kNnvHotNakCacheMaxEntries]{};
+    uint16_t buckets[kNnvHotNakCacheBuckets];
+    uint16_t freeList[kNnvHotNakCacheMaxEntries];
+    uint32_t freeCount = kNnvHotNakCacheMaxEntries;
+    uint16_t lruHead = kNnvHotNakNilIdx;
+    uint16_t lruTail = kNnvHotNakNilIdx;
+    uint32_t count = 0U;
+    size_t totalBytes = 0U;
+
+    NnvHotNakTable() {
+        for (uint32_t i = 0U; i < kNnvHotNakCacheBuckets; ++i) {
+            buckets[i] = kNnvHotNakNilIdx;
+        }
+        for (uint32_t i = 0U; i < kNnvHotNakCacheMaxEntries; ++i) {
+            freeList[i] = static_cast<uint16_t>(kNnvHotNakCacheMaxEntries - 1U - i);
+        }
+    }
+};
+
+static os_unfair_lock gHotNakCacheLock = OS_UNFAIR_LOCK_INIT;
+
+static NnvHotNakTable *nnv_hot_nak_table(void) {
+    static NnvHotNakTable *sTable = nullptr;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        const char *e = getenv("NNV_HOT_SHADER_CACHE");
+        if (!(e && e[0] == '0')) {
+            sTable = new (std::nothrow) NnvHotNakTable();
+        }
+    });
+    return sTable;
+}
+
+static inline uint32_t nnv_hot_nak_bucket(uint32_t chipId, const std::array<uint8_t, 32> &key) {
+    uint64_t h = 0ULL;
+    std::memcpy(&h, key.data(), sizeof(h));
+    h ^= static_cast<uint64_t>(chipId) * 0x9E3779B97F4A7C15ULL;
+    return static_cast<uint32_t>((h ^ (h >> 32U)) & (kNnvHotNakCacheBuckets - 1U));
+}
+
+static inline void nnv_hot_nak_lru_detach(NnvHotNakTable *t, uint16_t idx) {
+    NnvHotNakSlot &s = t->slots[idx];
+    if (s.lruPrev != kNnvHotNakNilIdx) {
+        t->slots[s.lruPrev].lruNext = s.lruNext;
+    } else {
+        t->lruHead = s.lruNext;
+    }
+    if (s.lruNext != kNnvHotNakNilIdx) {
+        t->slots[s.lruNext].lruPrev = s.lruPrev;
+    } else {
+        t->lruTail = s.lruPrev;
+    }
+    s.lruPrev = kNnvHotNakNilIdx;
+    s.lruNext = kNnvHotNakNilIdx;
+}
+
+static inline void nnv_hot_nak_lru_push_front(NnvHotNakTable *t, uint16_t idx) {
+    NnvHotNakSlot &s = t->slots[idx];
+    s.lruPrev = kNnvHotNakNilIdx;
+    s.lruNext = t->lruHead;
+    if (t->lruHead != kNnvHotNakNilIdx) {
+        t->slots[t->lruHead].lruPrev = idx;
+    } else {
+        t->lruTail = idx;
+    }
+    t->lruHead = idx;
+}
+
+static inline void nnv_hot_nak_hash_unlink(NnvHotNakTable *t, uint16_t idx) {
+    NnvHotNakSlot &s = t->slots[idx];
+    const uint32_t b = nnv_hot_nak_bucket(s.chipId, s.key);
+    uint16_t *link = &t->buckets[b];
+    while (*link != kNnvHotNakNilIdx) {
+        if (*link == idx) {
+            *link = s.hashNext;
+            s.hashNext = kNnvHotNakNilIdx;
+            return;
+        }
+        link = &t->slots[*link].hashNext;
+    }
+}
+
+static inline std::shared_ptr<const NnvHotNakBlobEntry> nnv_hot_nak_evict_slot(NnvHotNakTable *t, uint16_t idx) {
+    nnv_hot_nak_lru_detach(t, idx);
+    nnv_hot_nak_hash_unlink(t, idx);
+    NnvHotNakSlot &s = t->slots[idx];
+    std::shared_ptr<const NnvHotNakBlobEntry> old = std::move(s.blob);
+    if (old && t->totalBytes >= old->approxBytes) {
+        t->totalBytes -= old->approxBytes;
+    } else {
+        t->totalBytes = 0U;
+    }
+    s.occupied = false;
+    s.chipId = 0U;
+    if (t->count > 0U) t->count -= 1U;
+    t->freeList[t->freeCount++] = idx;
+    return old;
+}
+
+static inline uint16_t nnv_hot_nak_find_locked(NnvHotNakTable *t, uint32_t chipId,
+                                               const std::array<uint8_t, 32> &key) {
+    const uint32_t b = nnv_hot_nak_bucket(chipId, key);
+    uint16_t cur = t->buckets[b];
+    while (cur != kNnvHotNakNilIdx) {
+        const NnvHotNakSlot &s = t->slots[cur];
+        if (s.occupied && s.chipId == chipId && s.key == key) {
+            return cur;
+        }
+        cur = s.hashNext;
+    }
+    return kNnvHotNakNilIdx;
+}
+
+static bool nnv_hot_nak_cache_has(uint32_t chipId, const std::array<uint8_t, 32> &key) {
+    NnvHotNakTable *t = nnv_hot_nak_table();
+    if (!t) return false;
+    os_unfair_lock_lock(&gHotNakCacheLock);
+    const uint16_t idx = nnv_hot_nak_find_locked(t, chipId, key);
+    if (idx != kNnvHotNakNilIdx && t->lruHead != idx) {
+        nnv_hot_nak_lru_detach(t, idx);
+        nnv_hot_nak_lru_push_front(t, idx);
+    }
+    os_unfair_lock_unlock(&gHotNakCacheLock);
+    return idx != kNnvHotNakNilIdx;
+}
+
+static bool nnv_hot_nak_cache_lookup(uint32_t chipId,
+                                     const std::array<uint8_t, 32> &key,
+                                     NmNakCompiledShader *outCompiled) {
+    if (!outCompiled) return false;
+    NnvHotNakTable *t = nnv_hot_nak_table();
+    if (!t) return false;
+    std::shared_ptr<const NnvHotNakBlobEntry> hit;
+    os_unfair_lock_lock(&gHotNakCacheLock);
+    const uint16_t idx = nnv_hot_nak_find_locked(t, chipId, key);
+    if (idx != kNnvHotNakNilIdx) {
+        if (t->lruHead != idx) {
+            nnv_hot_nak_lru_detach(t, idx);
+            nnv_hot_nak_lru_push_front(t, idx);
+        }
+        hit = t->slots[idx].blob;
+    }
+    os_unfair_lock_unlock(&gHotNakCacheLock);
+    if (!hit) return false;
+    return nm_nak_shader_clone(&hit->shader, outCompiled) == NM_AIR_OK;
+}
+
+static void nnv_hot_nak_cache_store(uint32_t chipId,
+                                    const std::array<uint8_t, 32> &key,
+                                    const NmNakCompiledShader &src) {
+    if (!src.sass_bytes || src.sass_byte_count == 0U) return;
+    NnvHotNakTable *t = nnv_hot_nak_table();
+    if (!t) return;
+    const size_t approxBytes =
+        sizeof(NnvHotNakBlobEntry) + src.sass_byte_count +
+        static_cast<size_t>(src.binding_count) * sizeof(NmAirBinding) +
+        static_cast<size_t>(src.input_count + src.output_count) * sizeof(NmAirIoSlot) +
+        static_cast<size_t>(src.func_constant_count) * sizeof(NmAirFuncConstInfo) +
+        static_cast<size_t>(src.inline_sampler_count) * sizeof(NmAirInlineSamplerInfo);
+    if (approxBytes > kNnvHotNakCacheMaxSingleBytes || approxBytes > kNnvHotNakCacheMaxBytes) {
+        return;
+    }
+    if (nnv_hot_nak_cache_has(chipId, key)) {
+        return;
+    }
+
+    auto entry = std::make_shared<NnvHotNakBlobEntry>();
+    if (nm_nak_shader_clone(&src, &entry->shader) != NM_AIR_OK) {
+        return;
+    }
+    entry->approxBytes = approxBytes;
+
+    for (;;) {
+        std::shared_ptr<const NnvHotNakBlobEntry> dropBatch[16];
+        uint32_t dropCnt = 0U;
+        bool done = false;
+
+        os_unfair_lock_lock(&gHotNakCacheLock);
+        const uint16_t existing = nnv_hot_nak_find_locked(t, chipId, key);
+        if (existing != kNnvHotNakNilIdx) {
+            if (t->lruHead != existing) {
+                nnv_hot_nak_lru_detach(t, existing);
+                nnv_hot_nak_lru_push_front(t, existing);
+            }
+            done = true;
+        } else {
+            while ((t->count >= kNnvHotNakCacheMaxEntries ||
+                    (t->count > 0U && t->totalBytes + approxBytes > kNnvHotNakCacheMaxBytes)) &&
+                   t->lruTail != kNnvHotNakNilIdx &&
+                   dropCnt < 16U) {
+                dropBatch[dropCnt++] = nnv_hot_nak_evict_slot(t, t->lruTail);
+            }
+            if (t->count < kNnvHotNakCacheMaxEntries &&
+                (t->count == 0U || t->totalBytes + approxBytes <= kNnvHotNakCacheMaxBytes) &&
+                t->freeCount > 0U) {
+                const uint16_t slotIdx = t->freeList[--t->freeCount];
+                const uint32_t b = nnv_hot_nak_bucket(chipId, key);
+                NnvHotNakSlot &s = t->slots[slotIdx];
+                s.chipId = chipId;
+                s.key = key;
+                s.blob = std::move(entry);
+                s.occupied = true;
+                s.hashNext = t->buckets[b];
+                t->buckets[b] = slotIdx;
+                nnv_hot_nak_lru_push_front(t, slotIdx);
+                t->count += 1U;
+                t->totalBytes += approxBytes;
+                done = true;
+            } else if (t->lruTail == kNnvHotNakNilIdx) {
+                done = true;
+            }
+        }
+        os_unfair_lock_unlock(&gHotNakCacheLock);
+
+        // Release evicted blobs outside os_unfair_lock.
+        for (uint32_t i = 0U; i < dropCnt; ++i) {
+            dropBatch[i].reset();
+        }
+        if (done) break;
+    }
+    entry.reset();
+}
+
+static void nnv_hot_nak_cache_purge(void) {
+    NnvHotNakTable *t = nnv_hot_nak_table();
+    if (!t) return;
+    for (;;) {
+        std::shared_ptr<const NnvHotNakBlobEntry> dropBatch[32];
+        uint32_t dropCnt = 0U;
+        bool empty = false;
+        os_unfair_lock_lock(&gHotNakCacheLock);
+        while (t->lruTail != kNnvHotNakNilIdx && dropCnt < 32U) {
+            dropBatch[dropCnt++] = nnv_hot_nak_evict_slot(t, t->lruTail);
+        }
+        empty = (t->count == 0U || t->lruTail == kNnvHotNakNilIdx);
+        os_unfair_lock_unlock(&gHotNakCacheLock);
+        for (uint32_t i = 0U; i < dropCnt; ++i) {
+            dropBatch[i].reset();
+        }
+        if (empty) break;
+    }
+}
+
 // SM 8.7 (GA10B) CTA register-file budget helpers (matches Mesa nak/ir.rs:9820-9842):
 // 65,536 32-bit GPRs per SM across 4 subpartitions; warps allocate in multiples of 4 (128 threads),
 // GPRs allocate in multiples of 8 per thread. Exceeding 65,536 triggers MPC_HWW_ESR on all TPCs.
@@ -7828,7 +8255,15 @@ static bool nnv_compile_function_stage(NNVDeviceState *state,
 
     std::shared_ptr<NnvNakInFlightCompile> flight;
     bool isOwner = true;
-    if (haveKey) {
+    NmAirStatus st = NM_AIR_ERR_BACKEND_UNAVAILABLE;
+    // Tier-2 hot in-process memory LRU cache in front of .nmnak disk cache:
+    // serves repeated pipeline creations across contexts/layers/devices directly from RAM
+    // without open/fstat/read syscalls, SHA-256 verification, or NmNakCompiler creation.
+    const bool hotRamHit = haveKey && nnv_hot_nak_cache_lookup(chipId, keyArr, &compiled);
+    if (hotRamHit) {
+        st = NM_AIR_OK;
+        cacheHit = 2;
+    } else if (haveKey) {
         std::lock_guard<std::mutex> flk(state->_nakInFlightMu);
         auto it = state->_nakInFlight.find(keyArr);
         if (it != state->_nakInFlight.end()) {
@@ -7842,60 +8277,76 @@ static bool nnv_compile_function_stage(NNVDeviceState *state,
         }
     }
 
-    NmAirStatus st = NM_AIR_ERR_BACKEND_UNAVAILABLE;
-    if (!isOwner && flight) {
-        {
-            std::unique_lock<std::mutex> ulk(flight->mu);
-            flight->cv.wait(ulk, [&] { return flight->done; });
-            st = flight->status;
-            cacheHit = flight->cacheHit;
-            if (st == NM_AIR_OK) {
-                st = nm_nak_shader_clone(&flight->result, &compiled);
-            } else if (flight->result.error_detail_utf8) {
-                compiled.error_detail_utf8 = strdup(flight->result.error_detail_utf8);
-            }
-        }
-        std::lock_guard<std::mutex> flk(state->_nakInFlightMu);
-        if (flight->waiters > 0U) {
-            flight->waiters -= 1U;
-        }
-    } else {
-        std::shared_ptr<NmNakCompiler> comp = [state acquireCompiler];
-        if (comp) {
-            gTlsCompilingFn = req.function_name;
-            st = nm_nak_compile_cached_linked_with_key(
-                comp.get(), state->_cacheDir, &req, vsVaryings, vsVaryingCount,
-                haveKey ? &cacheKey : nullptr, &compiled, &cacheHit);
-            gTlsCompilingFn = nullptr;
-            [state releaseCompiler:std::move(comp) dropOnIdle:releaseCompilerAfter];
-        }
-        if (haveKey && flight) {
-            bool hasWaiters = false;
+    if (!hotRamHit) {
+        if (!isOwner && flight) {
             {
-                std::lock_guard<std::mutex> flk(state->_nakInFlightMu);
-                auto it = state->_nakInFlight.find(keyArr);
-                if (it != state->_nakInFlight.end() && it->second == flight) {
-                    state->_nakInFlight.erase(it);
+                std::unique_lock<std::mutex> ulk(flight->mu);
+                flight->cv.wait(ulk, [&] { return flight->done; });
+                st = flight->status;
+                cacheHit = flight->cacheHit;
+                if (st == NM_AIR_OK) {
+                    st = nm_nak_shader_clone(&flight->result, &compiled);
+                } else if (flight->result.error_detail_utf8) {
+                    compiled.error_detail_utf8 = strdup(flight->result.error_detail_utf8);
                 }
-                hasWaiters = (flight->waiters > 0U);
             }
-            {
-                std::lock_guard<std::mutex> ulk(flight->mu);
-                flight->status = st;
-                flight->cacheHit = cacheHit;
-                if (hasWaiters) {
-                    if (st == NM_AIR_OK) {
-                        NmAirStatus cst = nm_nak_shader_clone(&compiled, &flight->result);
-                        if (cst != NM_AIR_OK) {
-                            flight->status = cst;
+            std::lock_guard<std::mutex> flk(state->_nakInFlightMu);
+            if (flight->waiters > 0U) {
+                flight->waiters -= 1U;
+            }
+        } else {
+            if (haveKey && nnv_hot_nak_cache_lookup(chipId, keyArr, &compiled)) {
+                st = NM_AIR_OK;
+                cacheHit = 2;
+            } else if (haveKey && state->_cacheDir[0] != '\0' &&
+                       nm_nak_cache_load(state->_cacheDir, chipId, &cacheKey, &compiled) == NM_AIR_CACHE_HIT) {
+                st = NM_AIR_OK;
+                cacheHit = 1;
+                nnv_hot_nak_cache_store(chipId, keyArr, compiled);
+            } else {
+                std::shared_ptr<NmNakCompiler> comp = [state acquireCompiler];
+                if (comp) {
+                    gTlsCompilingFn = req.function_name;
+                    st = nm_nak_compile_linked(
+                        comp.get(), &req, vsVaryings, vsVaryingCount, &compiled);
+                    gTlsCompilingFn = nullptr;
+                    [state releaseCompiler:std::move(comp) dropOnIdle:releaseCompilerAfter];
+                    if (st == NM_AIR_OK && haveKey) {
+                        if (state->_cacheDir[0] != '\0') {
+                            (void)nm_nak_cache_store(state->_cacheDir, &cacheKey, &compiled);
                         }
-                    } else if (compiled.error_detail_utf8) {
-                        flight->result.error_detail_utf8 = strdup(compiled.error_detail_utf8);
+                        nnv_hot_nak_cache_store(chipId, keyArr, compiled);
                     }
                 }
-                flight->done = true;
             }
-            flight->cv.notify_all();
+            if (haveKey && flight) {
+                bool hasWaiters = false;
+                {
+                    std::lock_guard<std::mutex> flk(state->_nakInFlightMu);
+                    auto it = state->_nakInFlight.find(keyArr);
+                    if (it != state->_nakInFlight.end() && it->second == flight) {
+                        state->_nakInFlight.erase(it);
+                    }
+                    hasWaiters = (flight->waiters > 0U);
+                }
+                {
+                    std::lock_guard<std::mutex> ulk(flight->mu);
+                    flight->status = st;
+                    flight->cacheHit = cacheHit;
+                    if (hasWaiters) {
+                        if (st == NM_AIR_OK) {
+                            NmAirStatus cst = nm_nak_shader_clone(&compiled, &flight->result);
+                            if (cst != NM_AIR_OK) {
+                                flight->status = cst;
+                            }
+                        } else if (compiled.error_detail_utf8) {
+                            flight->result.error_detail_utf8 = strdup(compiled.error_detail_utf8);
+                        }
+                    }
+                    flight->done = true;
+                }
+                flight->cv.notify_all();
+            }
         }
     }
 
@@ -8051,6 +8502,106 @@ static bool nnv_compile_function_stage(NNVDeviceState *state,
     }
     nm_nak_shader_free(&compiled);
     return out->valid;
+}
+
+static void nnv_prewarm_function_sass_only(NNVDeviceState *state, id<MTLFunction> mtlFn) {
+    if (!state || !mtlFn || state->_tearingDown.load(std::memory_order_acquire)) return;
+    if (![mtlFn isKindOfClass:[NNVFunction class]]) return;
+    NNVFunction *fn = (NNVFunction *)mtlFn;
+    if (!fn->_metallibData || fn->_metallibData.length == 0 ||
+        !fn->_name || fn->_name.length == 0) {
+        return;
+    }
+
+    NmAirCompileRequest req = {};
+    const uint8_t *fnBytes = static_cast<const uint8_t *>(fn->_metallibData.bytes);
+    const size_t fnLen = fn->_metallibData.length;
+    if (nnv_is_raw_llvm_bitcode(fnBytes, fnLen)) {
+        req.bitcode_bytes = fnBytes;
+        req.bitcode_size = fnLen;
+    } else {
+        req.metallib_bytes = fnBytes;
+        req.metallib_size = fnLen;
+    }
+    req.function_name = fn->_name.UTF8String;
+    req.flags = NM_AIR_FLAG_SINGLE_SAMPLE;
+
+    const uint32_t chipId = state->_caps.chip_id ? state->_caps.chip_id : NM_AIR_CHIP_NVIDIA_GA10B;
+    NmAirCacheKey cacheKey{};
+    if (nm_nak_cache_compute_key_linked(chipId, &req, nullptr, 0U, &cacheKey) != NM_AIR_OK) {
+        return;
+    }
+    std::array<uint8_t, 32> keyArr{};
+    std::memcpy(keyArr.data(), cacheKey.bytes, 32U);
+    if (nnv_hot_nak_cache_has(chipId, keyArr)) {
+        return;
+    }
+
+    std::shared_ptr<NnvNakInFlightCompile> flight;
+    {
+        std::lock_guard<std::mutex> flk(state->_nakInFlightMu);
+        if (state->_nakInFlight.find(keyArr) != state->_nakInFlight.end()) {
+            return;
+        }
+        flight = std::make_shared<NnvNakInFlightCompile>();
+        state->_nakInFlight.emplace(keyArr, flight);
+    }
+
+    NmNakCompiledShader compiled = {};
+    NmAirStatus st = NM_AIR_ERR_BACKEND_UNAVAILABLE;
+    int cacheHit = 0;
+    if (nnv_hot_nak_cache_lookup(chipId, keyArr, &compiled)) {
+        st = NM_AIR_OK;
+        cacheHit = 2;
+    } else if (state->_cacheDir[0] != '\0' &&
+               nm_nak_cache_load(state->_cacheDir, chipId, &cacheKey, &compiled) == NM_AIR_CACHE_HIT) {
+        st = NM_AIR_OK;
+        cacheHit = 1;
+        nnv_hot_nak_cache_store(chipId, keyArr, compiled);
+    } else if (!state->_tearingDown.load(std::memory_order_acquire)) {
+        const bool releaseCompilerAfter = nnv_is_small_helper_proc();
+        std::shared_ptr<NmNakCompiler> comp = [state acquireCompiler];
+        if (comp) {
+            gTlsCompilingFn = req.function_name;
+            st = nm_nak_compile_linked(comp.get(), &req, nullptr, 0U, &compiled);
+            gTlsCompilingFn = nullptr;
+            [state releaseCompiler:std::move(comp) dropOnIdle:releaseCompilerAfter];
+            if (st == NM_AIR_OK) {
+                if (state->_cacheDir[0] != '\0') {
+                    (void)nm_nak_cache_store(state->_cacheDir, &cacheKey, &compiled);
+                }
+                nnv_hot_nak_cache_store(chipId, keyArr, compiled);
+            }
+        }
+    }
+
+    bool hasWaiters = false;
+    {
+        std::lock_guard<std::mutex> flk(state->_nakInFlightMu);
+        auto it = state->_nakInFlight.find(keyArr);
+        if (it != state->_nakInFlight.end() && it->second == flight) {
+            state->_nakInFlight.erase(it);
+        }
+        hasWaiters = (flight->waiters > 0U);
+    }
+    {
+        std::lock_guard<std::mutex> ulk(flight->mu);
+        flight->status = st;
+        flight->cacheHit = cacheHit;
+        if (hasWaiters) {
+            if (st == NM_AIR_OK) {
+                NmAirStatus cst = nm_nak_shader_clone(&compiled, &flight->result);
+                if (cst != NM_AIR_OK) {
+                    flight->status = cst;
+                }
+            } else if (compiled.error_detail_utf8) {
+                flight->result.error_detail_utf8 = strdup(compiled.error_detail_utf8);
+            }
+        }
+        flight->done = true;
+    }
+    flight->cv.notify_all();
+    nm_nak_shader_free(&compiled);
 }
 
 // ============================================================================
@@ -13617,6 +14168,226 @@ static NSString *nnv_msl_cache_path_and_digest(NSString *cacheKeyArgs,
     return [cacheDir stringByAppendingPathComponent:[NSString stringWithFormat:@"%s.mtlb", hex]];
 }
 
+// ============================================================================
+// Process-Wide os_unfair_lock Hot In-Memory MSL->MTLB LRU Cache
+// ============================================================================
+static constexpr uint32_t kNnvHotMslCacheMaxEntries     = 128U;
+static constexpr uint32_t kNnvHotMslCacheBuckets        = 256U;
+static constexpr size_t   kNnvHotMslCacheMaxBytes       = 16ULL * 1024ULL * 1024ULL;
+static constexpr size_t   kNnvHotMslCacheMaxSingleBytes = 2ULL * 1024ULL * 1024ULL;
+static constexpr uint16_t kNnvHotMslNilIdx              = 0xFFFFU;
+
+struct NnvHotMslSlot {
+    std::array<uint8_t, CC_SHA256_DIGEST_LENGTH> digest{};
+    NSData *mtlbData = nil;
+    uint16_t lruPrev = kNnvHotMslNilIdx;
+    uint16_t lruNext = kNnvHotMslNilIdx;
+    uint16_t hashNext = kNnvHotMslNilIdx;
+    bool occupied = false;
+};
+
+struct NnvHotMslTable {
+    NnvHotMslSlot slots[kNnvHotMslCacheMaxEntries]{};
+    uint16_t buckets[kNnvHotMslCacheBuckets];
+    uint16_t freeList[kNnvHotMslCacheMaxEntries];
+    uint32_t freeCount = kNnvHotMslCacheMaxEntries;
+    uint16_t lruHead = kNnvHotMslNilIdx;
+    uint16_t lruTail = kNnvHotMslNilIdx;
+    uint32_t count = 0U;
+    size_t totalBytes = 0U;
+
+    NnvHotMslTable() {
+        for (uint32_t i = 0U; i < kNnvHotMslCacheBuckets; ++i) {
+            buckets[i] = kNnvHotMslNilIdx;
+        }
+        for (uint32_t i = 0U; i < kNnvHotMslCacheMaxEntries; ++i) {
+            freeList[i] = static_cast<uint16_t>(kNnvHotMslCacheMaxEntries - 1U - i);
+        }
+    }
+};
+
+static os_unfair_lock gHotMslCacheLock = OS_UNFAIR_LOCK_INIT;
+
+static NnvHotMslTable *nnv_hot_msl_table(void) {
+    static NnvHotMslTable *sTable = nullptr;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        const char *e = getenv("NNV_HOT_SHADER_CACHE");
+        if (!(e && e[0] == '0')) {
+            sTable = new (std::nothrow) NnvHotMslTable();
+        }
+    });
+    return sTable;
+}
+
+static inline uint32_t nnv_hot_msl_bucket(const uint8_t digest[CC_SHA256_DIGEST_LENGTH]) {
+    uint64_t h = 0ULL;
+    std::memcpy(&h, digest, sizeof(h));
+    return static_cast<uint32_t>((h ^ (h >> 32U)) & (kNnvHotMslCacheBuckets - 1U));
+}
+
+static inline void nnv_hot_msl_lru_detach(NnvHotMslTable *t, uint16_t idx) {
+    NnvHotMslSlot &s = t->slots[idx];
+    if (s.lruPrev != kNnvHotMslNilIdx) {
+        t->slots[s.lruPrev].lruNext = s.lruNext;
+    } else {
+        t->lruHead = s.lruNext;
+    }
+    if (s.lruNext != kNnvHotMslNilIdx) {
+        t->slots[s.lruNext].lruPrev = s.lruPrev;
+    } else {
+        t->lruTail = s.lruPrev;
+    }
+    s.lruPrev = kNnvHotMslNilIdx;
+    s.lruNext = kNnvHotMslNilIdx;
+}
+
+static inline void nnv_hot_msl_lru_push_front(NnvHotMslTable *t, uint16_t idx) {
+    NnvHotMslSlot &s = t->slots[idx];
+    s.lruPrev = kNnvHotMslNilIdx;
+    s.lruNext = t->lruHead;
+    if (t->lruHead != kNnvHotMslNilIdx) {
+        t->slots[t->lruHead].lruPrev = idx;
+    } else {
+        t->lruTail = idx;
+    }
+    t->lruHead = idx;
+}
+
+static inline NSData *nnv_hot_msl_evict_slot(NnvHotMslTable *t, uint16_t idx) {
+    nnv_hot_msl_lru_detach(t, idx);
+    NnvHotMslSlot &s = t->slots[idx];
+    const uint32_t b = nnv_hot_msl_bucket(s.digest.data());
+    uint16_t *link = &t->buckets[b];
+    while (*link != kNnvHotMslNilIdx) {
+        if (*link == idx) {
+            *link = s.hashNext;
+            s.hashNext = kNnvHotMslNilIdx;
+            break;
+        }
+        link = &t->slots[*link].hashNext;
+    }
+    NSData *old = s.mtlbData;
+    s.mtlbData = nil;
+    if (old && t->totalBytes >= old.length) {
+        t->totalBytes -= old.length;
+    } else {
+        t->totalBytes = 0U;
+    }
+    s.occupied = false;
+    if (t->count > 0U) t->count -= 1U;
+    t->freeList[t->freeCount++] = idx;
+    return old;
+}
+
+static NSData *nnv_hot_msl_cache_lookup(const uint8_t digest[CC_SHA256_DIGEST_LENGTH]) {
+    NnvHotMslTable *t = nnv_hot_msl_table();
+    if (!t || !digest) return nil;
+    NSData *hit = nil;
+    os_unfair_lock_lock(&gHotMslCacheLock);
+    const uint32_t b = nnv_hot_msl_bucket(digest);
+    uint16_t cur = t->buckets[b];
+    while (cur != kNnvHotMslNilIdx) {
+        const NnvHotMslSlot &s = t->slots[cur];
+        if (s.occupied && std::memcmp(s.digest.data(), digest, CC_SHA256_DIGEST_LENGTH) == 0) {
+            if (t->lruHead != cur) {
+                nnv_hot_msl_lru_detach(t, cur);
+                nnv_hot_msl_lru_push_front(t, cur);
+            }
+            hit = s.mtlbData;
+            break;
+        }
+        cur = s.hashNext;
+    }
+    os_unfair_lock_unlock(&gHotMslCacheLock);
+    return hit;
+}
+
+static void nnv_hot_msl_cache_store(const uint8_t digest[CC_SHA256_DIGEST_LENGTH], NSData *mtlb) {
+    if (!digest || !mtlb || mtlb.length < 4U) return;
+    if (mtlb.length > kNnvHotMslCacheMaxSingleBytes || mtlb.length > kNnvHotMslCacheMaxBytes) return;
+    NnvHotMslTable *t = nnv_hot_msl_table();
+    if (!t) return;
+    if (nnv_hot_msl_cache_lookup(digest) != nil) return;
+    NSData *owned = [NSData dataWithBytes:mtlb.bytes length:mtlb.length];
+    if (!owned) return;
+    const size_t bytes = owned.length;
+
+    for (;;) {
+        __attribute__((objc_precise_lifetime)) NSData *dropBatch[16] = {};
+        uint32_t dropCnt = 0U;
+        bool done = false;
+
+        os_unfair_lock_lock(&gHotMslCacheLock);
+        const uint32_t b = nnv_hot_msl_bucket(digest);
+        uint16_t cur = t->buckets[b];
+        while (cur != kNnvHotMslNilIdx) {
+            if (t->slots[cur].occupied &&
+                std::memcmp(t->slots[cur].digest.data(), digest, CC_SHA256_DIGEST_LENGTH) == 0) {
+                if (t->lruHead != cur) {
+                    nnv_hot_msl_lru_detach(t, cur);
+                    nnv_hot_msl_lru_push_front(t, cur);
+                }
+                done = true;
+                break;
+            }
+            cur = t->slots[cur].hashNext;
+        }
+        if (!done) {
+            while ((t->count >= kNnvHotMslCacheMaxEntries ||
+                    (t->count > 0U && t->totalBytes + bytes > kNnvHotMslCacheMaxBytes)) &&
+                   t->lruTail != kNnvHotMslNilIdx &&
+                   dropCnt < 16U) {
+                dropBatch[dropCnt++] = nnv_hot_msl_evict_slot(t, t->lruTail);
+            }
+            if (t->count < kNnvHotMslCacheMaxEntries &&
+                (t->count == 0U || t->totalBytes + bytes <= kNnvHotMslCacheMaxBytes) &&
+                t->freeCount > 0U) {
+                const uint16_t slotIdx = t->freeList[--t->freeCount];
+                NnvHotMslSlot &s = t->slots[slotIdx];
+                std::memcpy(s.digest.data(), digest, CC_SHA256_DIGEST_LENGTH);
+                s.mtlbData = owned;
+                owned = nil;
+                s.occupied = true;
+                s.hashNext = t->buckets[b];
+                t->buckets[b] = slotIdx;
+                nnv_hot_msl_lru_push_front(t, slotIdx);
+                t->count += 1U;
+                t->totalBytes += bytes;
+                done = true;
+            } else if (t->lruTail == kNnvHotMslNilIdx) {
+                done = true;
+            }
+        }
+        os_unfair_lock_unlock(&gHotMslCacheLock);
+        for (uint32_t i = 0U; i < dropCnt; ++i) {
+            dropBatch[i] = nil;
+        }
+        if (done) break;
+    }
+    owned = nil;
+}
+
+static void nnv_hot_msl_cache_purge(void) {
+    NnvHotMslTable *t = nnv_hot_msl_table();
+    if (!t) return;
+    for (;;) {
+        __attribute__((objc_precise_lifetime)) NSData *dropBatch[32] = {};
+        uint32_t dropCnt = 0U;
+        bool empty = false;
+        os_unfair_lock_lock(&gHotMslCacheLock);
+        while (t->lruTail != kNnvHotMslNilIdx && dropCnt < 32U) {
+            dropBatch[dropCnt++] = nnv_hot_msl_evict_slot(t, t->lruTail);
+        }
+        empty = (t->count == 0U || t->lruTail == kNnvHotMslNilIdx);
+        os_unfair_lock_unlock(&gHotMslCacheLock);
+        for (uint32_t i = 0U; i < dropCnt; ++i) {
+            dropBatch[i] = nil;
+        }
+        if (empty) break;
+    }
+}
+
 static NNVStitchGraphData *nnv_flatten_stitch_graph(MTLFunctionStitchingGraph *graph,
                                                     NSArray<NNVFunction *> *functions,
                                                     uint8_t outHash32[32],
@@ -15072,6 +15843,28 @@ static_assert(sizeof(NnvImageFilterArgumentSPI) == 24 && sizeof(NnvImageFilterFu
         uint8_t cacheDigest[CC_SHA256_DIGEST_LENGTH] = {0};
         BOOL metalNaming = NO;
         NSString *cachePath = nnv_msl_cache_path_and_digest(cacheKeyArgs, srcUtf8, cacheDigest, &metalNaming);
+        if (!cachePath) {
+            // Compute digest even when disk cache is disabled so in-memory MSL LRU cache still works.
+            CC_SHA256_CTX ctx;
+            CC_SHA256_Init(&ctx);
+            static const char kTag[] = "nnv-msl-v2\0";
+            CC_SHA256_Update(&ctx, kTag, (CC_LONG)sizeof(kTag));
+            const std::string &osVer = nnv_kern_osversion();
+            CC_SHA256_Update(&ctx, osVer.c_str(), (CC_LONG)(osVer.size() + 1u));
+            if (cacheKeyArgs) {
+                const char *a = cacheKeyArgs.UTF8String;
+                if (a) CC_SHA256_Update(&ctx, a, (CC_LONG)(strlen(a) + 1));
+            }
+            CC_SHA256_Update(&ctx, srcUtf8.bytes, (CC_LONG)srcUtf8.length);
+            CC_SHA256_Final(cacheDigest, &ctx);
+        }
+        if (NSData *ramMtlb = nnv_hot_msl_cache_lookup(cacheDigest)) {
+            NSError *ramErr = nil;
+            id<MTLLibrary> ramLib = [self _newLibraryFromMetallibNSData:ramMtlb error:&ramErr];
+            if (ramLib) {
+                return ramLib;
+            }
+        }
         if (cachePath.length > 0u) {
             NSData *cached = [NSData dataWithContentsOfFile:cachePath options:NSDataReadingMappedIfSafe error:nil];
             if (cached) {
@@ -15093,6 +15886,7 @@ static_assert(sizeof(NnvImageFilterArgumentSPI) == 24 && sizeof(NnvImageFilterFu
                     ? [self _newLibraryFromMetallibNSData:cachedMtlb error:&cacheErr]
                     : nil;
                 if (cachedLib) {
+                    nnv_hot_msl_cache_store(cacheDigest, cachedMtlb);
                     return cachedLib;
                 }
                 (void)unlink(cachePath.fileSystemRepresentation);
@@ -15142,6 +15936,9 @@ static_assert(sizeof(NnvImageFilterArgumentSPI) == 24 && sizeof(NnvImageFilterFu
             if (lib) {
                 if (warnings.length > 0u) {
                     nnv_klog("newLibraryWithSource warnings: %.180s", warnings.UTF8String ?: "");
+                }
+                if (memcmp(metallib.bytes, "MTLB", 4) == 0) {
+                    nnv_hot_msl_cache_store(cacheDigest, metallib);
                 }
                 if (memcmp(metallib.bytes, "MTLB", 4) == 0 && cachePath.length > 0u) {
                     const char *finalFs = cachePath.fileSystemRepresentation;
@@ -16222,6 +17019,7 @@ static bool nnv_is_headless_no_gpu_daemon(void) {
     }
     nnv_apply_default_ca_prefs();
     nnv_fill_base_limits(deviceObj);
+    [state warmBuiltinPipelinesAsync];
     nnv_klog("NNVMetalDevice init OK port=%u proc=%s pid=%d", port, getprogname() ?: "?", (int)getpid());
     os_log(nnv_log(), "NativeNvidiaMetal: returning NNVMetalDevice for port=%u", port);
     return (NativeNvidiaMetalDevice *)deviceObj;
