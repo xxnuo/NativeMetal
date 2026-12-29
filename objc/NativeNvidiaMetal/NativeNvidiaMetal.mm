@@ -4934,7 +4934,7 @@ struct NnvYcbcrCscParams {
 static_assert(sizeof(NnvYcbcrCscParams) == 64, "NnvYcbcrCscParams must be 64 bytes");
 
 @class NNVTexture;
-static void nnv_refresh_ycbcr_rgb_texture(NNVTexture *tex, NNVCommandBuffer *callerCb);
+static void nnv_refresh_ycbcr_rgb_texture(NNVTexture *tex, NNVCommandBuffer *callerCb, uint32_t pinHalfMask = 0U);
 
 @interface NNVYcbcrRgbEntry : NSObject {
 @public
@@ -5472,6 +5472,7 @@ static inline uint32_t nnv_swizzle_for_desc(MTLTextureDescriptor *desc) {
         _pixelFormat = rgbMtlFmt;
         _ycbcrLogicalFormat = (rawMtlFmt >= 500ULL && rawMtlFmt <= 505ULL)
             ? desc.pixelFormat : (MTLPixelFormat)0;
+        _swizzle12 = 0x1688U;
         _storageMode = rgbTex->_storageMode;
         _bytesPerRow = rgbTex->_bytesPerRow;
         _mipOffsets[0] = 0ULL;
@@ -5867,6 +5868,9 @@ static inline uint32_t nnv_swizzle_for_desc(MTLTextureDescriptor *desc) {
 - (instancetype)initViewFromBuffer:(NNVBuffer *)buf descriptor:(MTLTextureDescriptor *)desc offset:(NSUInteger)offset bytesPerRow:(NSUInteger)bytesPerRow {
     self = [super init];
     if (!self || !buf || !desc) return nil;
+    // XR10 formats (552..555) are backed by 8 B/px RGBA16Float internally while BGR10_XR
+    // exposes 4 B/px to callers; reject linear buffer-backed views to prevent stride mismatch.
+    if (nnv_is_xr10_mtl_format(desc.pixelFormat)) return nil;
     _state = buf->_state;
     _device = buf->_device;
     _parentBuffer = buf;
@@ -10679,11 +10683,19 @@ static inline void nnv_populate_color_target_layout(
         [_cmdBuf addGrBatchUploadBytes:nnv_align_up(length, 16ULL)];
     }
 }
+- (uint32_t)liveInlineHalfMask {
+    uint32_t mask = 0U;
+    for (uint32_t i = 0U; i < 32U; ++i) {
+        if (_vsInlineVa[i] != 0ULL) mask |= _vsInlineHalfMask[i];
+        if (_fsInlineVa[i] != 0ULL) mask |= _fsInlineHalfMask[i];
+    }
+    return mask;
+}
 - (void)setVertexTexture:(id<MTLTexture>)texture atIndex:(NSUInteger)index {
     if (index < NM_NAK_CB0_MAX_TEX_SLOTS) {
         NNVTexture *t = [texture isKindOfClass:[NNVTexture class]] ? (NNVTexture *)texture : nil;
         if (t && __builtin_expect(t->_hasIosurfaceBacking, 0)) {
-            if (t->_ycbcrSourceY) nnv_refresh_ycbcr_rgb_texture(t, _cmdBuf);
+            if (t->_ycbcrSourceY) nnv_refresh_ycbcr_rgb_texture(t, _cmdBuf, [self liveInlineHalfMask]);
             else if (t->_isXr10Shadow) [t ensureXr10ShadowUploadedWithCmdBuf:_cmdBuf];
         }
         _vsTextures[index] = t;
@@ -10696,7 +10708,7 @@ static inline void nnv_populate_color_target_layout(
     if (index < NM_NAK_CB0_MAX_TEX_SLOTS) {
         NNVTexture *t = [texture isKindOfClass:[NNVTexture class]] ? (NNVTexture *)texture : nil;
         if (t && __builtin_expect(t->_hasIosurfaceBacking, 0)) {
-            if (t->_ycbcrSourceY) nnv_refresh_ycbcr_rgb_texture(t, _cmdBuf);
+            if (t->_ycbcrSourceY) nnv_refresh_ycbcr_rgb_texture(t, _cmdBuf, [self liveInlineHalfMask]);
             else if (t->_isXr10Shadow) [t ensureXr10ShadowUploadedWithCmdBuf:_cmdBuf];
         }
         _fsTextures[index] = t;
@@ -12106,7 +12118,7 @@ static inline void nnv_populate_color_target_layout(
     if ([resource isKindOfClass:[NNVTexture class]]) {
         NNVTexture *t = (NNVTexture *)resource;
         if (__builtin_expect(t->_hasIosurfaceBacking, 0)) {
-            if (t->_ycbcrSourceY) nnv_refresh_ycbcr_rgb_texture(t, _cmdBuf);
+            if (t->_ycbcrSourceY) nnv_refresh_ycbcr_rgb_texture(t, _cmdBuf, [self liveInlineHalfMask]);
             else if (t->_isXr10Shadow && (usage & MTLResourceUsageRead)) [t ensureXr10ShadowUploadedWithCmdBuf:_cmdBuf];
         }
         NNVTexture *root = [t rootTexture];
@@ -12254,11 +12266,18 @@ static inline void nnv_populate_color_target_layout(
         [self setBuffer:(buffers ? buffers[i] : nil) offset:(offsets ? offsets[i] : 0) atIndex:(range.location + i)];
     }
 }
+- (uint32_t)liveInlineHalfMask {
+    uint32_t mask = 0U;
+    for (uint32_t i = 0U; i < 32U; ++i) {
+        if (_inlineVa[i] != 0ULL) mask |= _inlineHalfMask[i];
+    }
+    return mask;
+}
 - (void)setTexture:(id<MTLTexture>)texture atIndex:(NSUInteger)index {
     if (index < NM_NAK_CB0_MAX_TEX_SLOTS) {
         NNVTexture *t = [texture isKindOfClass:[NNVTexture class]] ? (NNVTexture *)texture : nil;
         if (t && __builtin_expect(t->_hasIosurfaceBacking, 0)) {
-            if (t->_ycbcrSourceY) nnv_refresh_ycbcr_rgb_texture(t, _cmdBuf);
+            if (t->_ycbcrSourceY) nnv_refresh_ycbcr_rgb_texture(t, _cmdBuf, [self liveInlineHalfMask]);
             else if (t->_isXr10Shadow) [t ensureXr10ShadowUploadedWithCmdBuf:_cmdBuf];
         }
         _textures[index] = t;
@@ -12607,7 +12626,7 @@ static inline void nnv_populate_color_target_layout(
     if ([resource isKindOfClass:[NNVTexture class]]) {
         NNVTexture *t = (NNVTexture *)resource;
         if (__builtin_expect(t->_hasIosurfaceBacking, 0)) {
-            if (t->_ycbcrSourceY) nnv_refresh_ycbcr_rgb_texture(t, _cmdBuf);
+            if (t->_ycbcrSourceY) nnv_refresh_ycbcr_rgb_texture(t, _cmdBuf, [self liveInlineHalfMask]);
             else if (t->_isXr10Shadow && (usage & MTLResourceUsageRead)) [t ensureXr10ShadowUploadedWithCmdBuf:_cmdBuf];
         }
         NNVTexture *root = [t rootTexture];
@@ -14489,7 +14508,7 @@ static inline uint32_t nnv_ycbcr_csc_params_for_iosurface(IOSurfaceRef surf,
     return (matId << 4U) | (isP010 ? 2U : 0U) | (isFull ? 1U : 0U);
 }
 
-static void nnv_refresh_ycbcr_rgb_texture(NNVTexture *tex, NNVCommandBuffer *callerCb) {
+static void nnv_refresh_ycbcr_rgb_texture(NNVTexture *tex, NNVCommandBuffer *callerCb, uint32_t pinHalfMask) {
     if (!tex || !tex->_ycbcrSourceY || !tex->_ycbcrSourceUV || !tex->_ycbcrRgbEntry || !tex->_iosurface) {
         return;
     }
@@ -14518,6 +14537,29 @@ static void nnv_refresh_ycbcr_rgb_texture(NNVTexture *tex, NNVCommandBuffer *cal
     if (!pso) return;
     id<MTLCommandQueue> q = [st internalYcbcrQueue];
     if (!q) return;
+
+    // Keep caller's unflushed inline upload half(ves) pinned across mid-encoder flushGrBatch +
+    // internalYcbcrQueue compute submission so _uploadBo cannot rotate and overwrite set*Bytes data.
+    struct ScopedUploadPin {
+        NNVDeviceState *state;
+        uint32_t mask;
+        ScopedUploadPin(NNVDeviceState *s, uint32_t m) : state(s), mask(m & 3U) {
+            if (state && mask != 0U) {
+                os_unfair_lock_lock(&state->_lock);
+                if (mask & 1U) state->_uploadHalfRefs[0]++;
+                if (mask & 2U) state->_uploadHalfRefs[1]++;
+                os_unfair_lock_unlock(&state->_lock);
+            }
+        }
+        ~ScopedUploadPin() {
+            if (state && mask != 0U) {
+                os_unfair_lock_lock(&state->_lock);
+                if ((mask & 1U) && state->_uploadHalfRefs[0] > 0U) state->_uploadHalfRefs[0]--;
+                if ((mask & 2U) && state->_uploadHalfRefs[1] > 0U) state->_uploadHalfRefs[1]--;
+                os_unfair_lock_unlock(&state->_lock);
+            }
+        }
+    } uploadPin(st, pinHalfMask);
 
     NnvYcbcrCscParams params{};
     const OSType fourcc = IOSurfaceGetPixelFormat(tex->_iosurface);
@@ -16381,16 +16423,16 @@ static_assert(sizeof(NnvImageFilterArgumentSPI) == 24 && sizeof(NnvImageFilterFu
         }
         case MTLGPUFamilyApple1:
         case MTLGPUFamilyApple2: {
-            // In WindowServer, Metal's MTLPixelFormatGetInfoForDevice(dev, 552..555) requires
-            // Apple1 & Apple2 to return non-zero blockBytes (4 for 'w30r'/BGR10_XR, 8 for
-            // 'w40a'/BGRA10_XR) so WindowServer composites Display P3 Extended XR10 layers
-            // instead of dropping them. Scoped strictly to WindowServer (making Apple1..3 monotonic).
+            // Keep Apple1/Apple2 disabled by default in WindowServer on GA10B (IMR):
+            // reporting Apple1/Apple2 causes QuartzCore to abandon macOS's native zero-copy
+            // 2-plane R8Unorm+RG8Unorm video path and switch to Apple single-texture YCbCr
+            // (500..505) + Apple1/2 compositor paths, producing black video/wallpaper and
+            // cursor-redraw corruption. Keep opt-in via NNV_ENABLE_WS_APPLE2=1 for testing.
             static const BOOL sWsApple12 = []() {
                 const char *prog = getprogname();
                 if (!prog || strcmp(prog, "WindowServer") != 0) return NO;
-                const char *dis = getenv("NNV_DISABLE_WS_APPLE2");
-                if (dis && dis[0] != '\0' && dis[0] != '0') return NO;
-                return YES;
+                const char *en = getenv("NNV_ENABLE_WS_APPLE2");
+                return (en && en[0] == '1') ? YES : NO;
             }();
             if (sWsApple12) return YES;
             static const bool sApple7 = (getenv("NNV_TEST_APPLE7") != nullptr && getenv("NNV_TEST_APPLE7")[0] == '1');
